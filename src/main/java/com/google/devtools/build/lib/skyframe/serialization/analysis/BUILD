@@ -727,6 +727,7 @@ java_library(
         "//src/test/java/com/google/devtools/build/lib/skyframe:__pkg__",
         "//src/test/java/com/google/devtools/build/lib/skyframe/config:__pkg__",
         "//src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:__pkg__",
+        "//src/test/java/com/google/devtools/build/lib/skywalker:__pkg__",
     ],
     deps = [
         "//src/main/java/com/google/devtools/build/lib/analysis:platform_options",

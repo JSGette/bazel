@@ -87,6 +87,7 @@ import com.google.devtools.build.lib.skyframe.BuildResultListener;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.CoverageReportValue;
 import com.google.devtools.build.lib.skyframe.RepositoryMappingValue.RepositoryMappingResolutionException;
+import com.google.devtools.build.lib.skyframe.SkyWalkerRequest;
 import com.google.devtools.build.lib.skyframe.SkyframeAnalysisAndExecutionResult;
 import com.google.devtools.build.lib.skyframe.SkyframeAnalysisResult;
 import com.google.devtools.build.lib.skyframe.SkyframeBuildView;
@@ -348,6 +349,14 @@ public class BuildView {
     }
 
     var configurationKey = topLevelConfig.getKey();
+    SkyWalkerRequest skyWalkerRequest = skyframeExecutor.getSkyWalkerRequest();
+    if (skyWalkerRequest != null) {
+      skyWalkerRequest.configure(
+          configurationKey,
+          topLevelOptions,
+          skipIncompatibleExplicitTargets,
+          viewOptions.getExtraActionTopLevelOnly());
+    }
     ImmutableList<ConfiguredTargetKey> topLevelCtKeys =
         labelToTargetMap.keySet().stream()
             .map(
@@ -416,7 +425,8 @@ public class BuildView {
                     .mode()
                     .isSyncUpload(),
                 buildDriverKeyTestContext,
-                buildRequestOptions.getSkymeldAnalysisOverlapPercentage());
+                buildRequestOptions.getSkymeldAnalysisOverlapPercentage(),
+                skyWalkerRequest);
       } else {
         skyframeAnalysisResult =
             skyframeBuildView.configureTargets(
@@ -439,6 +449,10 @@ public class BuildView {
       skyframeBuildView.clearInvalidatedActionLookupKeys();
     }
 
+    if (skyWalkerRequest != null) {
+      loadingResult = skyWalkerRequest.loadingResult();
+      labelToTargetMap = skyWalkerRequest.targets(skyframeAnalysisResult.getWalkableGraph());
+    }
     int numTargetsToAnalyze = labelToTargetMap.size();
     int numSuccessful = skyframeAnalysisResult.getConfiguredTargets().size();
     if (0 < numSuccessful && numSuccessful < numTargetsToAnalyze) {

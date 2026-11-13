@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "projection": "Real recorded candidate06 native BEP events: only required expansion/target/completion/stream fields retained, preserving event order and IDs. No fabricated correction of aborted placeholder.",
+  "expected_patterns": [
+    "//chain:n3",
+    "//diamond:top",
+    "//unused:requested"
+  ],
+  "expected_labels": [
+    "//chain:n3",
+    "//diamond:top",
+    "//unused:requested"
+  ],
+  "recordings": {
+    "fork_off": {
+      "original_sha256": "732bf24175021c9f08980dda617d74f26ee788f6702c7fb1a1a393a62b3a2cae",
+      "source": "/mnt/skywalker-20261113/evidence/m0-candidate06-cold_application/b000-fork_off/measured/bep.jsonl",
+      "events": [
+        {
+          "id": {
+            "pattern": {
+              "pattern": [
+                "//chain:n3",
+                "//diamond:top",
+                "//unused:requested"
+              ]
+            }
+          },
+          "children": [
+            {
+              "targetConfigured": {
+                "label": "//chain:n3"
+              }
+            },
+            {
+              "targetConfigured": {
+                "label": "//diamond:top"
+              }
+            },
+            {
+              "targetConfigured": {
+                "label": "//unused:requested"
+              }
+            }
+          ],
+          "expanded": {}
+        },
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//unused:requested"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//unused:requested",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "requested_only rule"
+          }
+        },
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//diamond:top"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//diamond:top",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "genrule rule"
+          }
+        },
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//chain:n3"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//chain:n3",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "genrule rule"
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//unused:requested",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "0"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//diamond:top",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "1"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//chain:n3",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "2"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "buildFinished": {}
+          },
+          "children": [
+            {
+              "buildToolLogs": {}
+            },
+            {
+              "buildMetrics": {}
+            }
+          ],
+          "finished": {
+            "overallSuccess": true,
+            "finishTimeMillis": "1794606056148",
+            "exitCode": {
+              "name": "SUCCESS"
+            },
+            "finishTime": "2026-11-13T21:40:56.148Z"
+          }
+        },
+        {
+          "id": {
+            "buildMetrics": {}
+          },
+          "lastMessage": true
+        }
+      ]
+    },
+    "skywalker": {
+      "original_sha256": "ba518cda4042276def259ec93dd19e03fc0c469f4d1c2365435804f0b16e5940",
+      "source": "/mnt/skywalker-20261113/evidence/m0-candidate06-cold_application/b000-skywalker/measured/bep.jsonl",
+      "events": [
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//unused:requested"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//unused:requested",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "requested_only rule"
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//unused:requested",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "0"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//diamond:top"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//diamond:top",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "genrule rule"
+          }
+        },
+        {
+          "id": {
+            "targetConfigured": {
+              "label": "//chain:n3"
+            }
+          },
+          "children": [
+            {
+              "targetCompleted": {
+                "label": "//chain:n3",
+                "configuration": {
+                  "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+                }
+              }
+            }
+          ],
+          "configured": {
+            "targetKind": "genrule rule"
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//diamond:top",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "1"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "targetCompleted": {
+              "label": "//chain:n3",
+              "configuration": {
+                "id": "95933608bd7bba2ecebef57be3a2b183aa02e334c330a8d09d9a47d4d0d8b026"
+              }
+            }
+          },
+          "completed": {
+            "success": true,
+            "outputGroup": [
+              {
+                "name": "default",
+                "fileSets": [
+                  {
+                    "id": "2"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": {
+            "buildFinished": {}
+          },
+          "children": [
+            {
+              "buildToolLogs": {}
+            },
+            {
+              "buildMetrics": {}
+            }
+          ],
+          "finished": {
+            "overallSuccess": true,
+            "finishTimeMillis": "1794606034386",
+            "exitCode": {
+              "name": "SUCCESS"
+            },
+            "finishTime": "2026-11-13T21:40:34.386Z"
+          }
+        },
+        {
+          "id": {
+            "pattern": {
+              "pattern": [
+                "//chain:n3",
+                "//diamond:top",
+                "//unused:requested"
+              ]
+            }
+          },
+          "aborted": {}
+        },
+        {
+          "id": {
+            "buildMetrics": {}
+          },
+          "lastMessage": true
+        }
+      ]
+    }
+  }
+}

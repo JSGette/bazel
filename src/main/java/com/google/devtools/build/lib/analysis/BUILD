@@ -527,6 +527,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_analysis_and_execution_result",
         "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_analysis_result",
         "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skywalker_request",
         "//src/main/java/com/google/devtools/build/lib/skyframe:target_pattern_phase_value",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis:default_platform_configuration_provider",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis:dependencies_provider",

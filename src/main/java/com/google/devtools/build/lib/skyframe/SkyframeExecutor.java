@@ -801,6 +801,17 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     this.compressionService = compressionService;
   }
 
+  @Nullable private SkyWalkerRequest skyWalkerRequest;
+
+  @Nullable
+  public SkyWalkerRequest getSkyWalkerRequest() {
+    return skyWalkerRequest;
+  }
+
+  public void setSkyWalkerRequest(@Nullable SkyWalkerRequest request) {
+    this.skyWalkerRequest = request;
+  }
+
   private ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions() {
     this.actionRewindStrategy =
         new ActionRewindStrategy(
@@ -811,6 +822,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     // We don't check for duplicates in order to allow extraSkyfunctions to override existing
     // entries.
     Map<SkyFunctionName, SkyFunction> map = new HashMap<>();
+    map.put(SkyWalkerRequest.NAME, (key, env) -> ((SkyWalkerRequest) key).compute(env));
+    map.put(SkyWalkerDirectoryFunction.NAME, new SkyWalkerDirectoryFunction(directories));
     // IF YOU ADD A NEW SKYFUNCTION: If your Skyfunction can be used transitively by package
     // loading, make sure to register it in AbstractPackageLoader as well.
     map.put(SkyFunctions.PRECOMPUTED, new PrecomputedFunction());
@@ -2645,6 +2658,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       Set<BuildDriverKey> buildDriverCTKeys,
       Set<BuildDriverKey> buildDriverAspectKeys,
       ImmutableList<Artifact> workspaceStatusArtifacts,
+      @Nullable SkyWalkerRequest skyWalkerRequest,
       boolean keepGoing,
       int executionParallelism,
       QuiescingExecutor executor)
@@ -2668,7 +2682,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             .build();
     return memoizingEvaluator.evaluate(
         Iterables.concat(
-            buildDriverCTKeys, buildDriverAspectKeys, Artifact.keys(workspaceStatusArtifacts)),
+            skyWalkerRequest == null ? buildDriverCTKeys : ImmutableList.of(skyWalkerRequest),
+            buildDriverAspectKeys,
+            Artifact.keys(workspaceStatusArtifacts)),
         evaluationContext);
   }
 
@@ -3852,16 +3868,17 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         // For non-incremental builds, do a parallel sweep over the whole graph.
         memoizingEvaluator
             .getInMemoryGraph()
-            .parallelForEach(e -> {
-              if (!isAnalysisPhaseActionLookupKey(e.getKey()) || !e.isDone()) {
-                return;
-              }
-              SkyValue value = e.getValue();
-              if (value == null) {
-                return; // Error.
-              }
-              alvTraversal.accumulate((ActionLookupKey) e.getKey(), value);
-            });
+            .parallelForEach(
+                e -> {
+                  if (!isAnalysisPhaseActionLookupKey(e.getKey()) || !e.isDone()) {
+                    return;
+                  }
+                  SkyValue value = e.getValue();
+                  if (value == null) {
+                    return; // Error.
+                  }
+                  alvTraversal.accumulate((ActionLookupKey) e.getKey(), value);
+                });
       } else {
         // When incrementality is enabled, traverse the analysis graph top-down. This is slower, but
         // is necessary to avoid collecting nodes that are in the graph from a previous build, but
@@ -4298,8 +4315,6 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     incrementalBuildMonitor.accrue(changedKeysWithNewValues.keySet());
   }
 
-
-
   private static final int MAX_NUMBER_OF_CHANGED_KEYS_TO_LOG = 10;
 
   private static void logDiffInfo(
@@ -4699,7 +4714,6 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       return (UnloadedToolchainContext) memoizingEvaluator.getExistingValue(key);
     }
   }
-
 
   /**
    * Defines configuration for the diff checking and the progress message shown during a slow diff

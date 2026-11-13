@@ -447,6 +447,10 @@ class UiStateTracker {
     additionalMessage = "";
   }
 
+  synchronized void mainRepoMappingReady(RepositoryMapping mapping) {
+    mainRepositoryMapping = checkNotNull(mapping);
+  }
+
   void loadingStarted(LoadingPhaseStartedEvent event) {
     packageProgressReceiver = event.getPackageProgressReceiver();
     status = packageProgressReceiver != null ? null : "Loading";

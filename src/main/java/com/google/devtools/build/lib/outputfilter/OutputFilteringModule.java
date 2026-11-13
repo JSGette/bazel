@@ -22,6 +22,9 @@ import com.google.devtools.build.lib.events.OutputFilter.RegexOutputFilter;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.lib.server.FailureDetails;
+import com.google.devtools.build.lib.util.AbruptExitException;
+import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
@@ -29,9 +32,7 @@ import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import java.util.regex.Pattern;
 
-/**
- * Blaze module implementing output filtering.
- */
+/** Blaze module implementing output filtering. */
 public final class OutputFilteringModule extends BlazeModule {
   /** Options controlling output filtering. */
   @OptionsClass
@@ -67,7 +68,28 @@ public final class OutputFilteringModule extends BlazeModule {
   }
 
   @Override
-  public void beforeCommand(CommandEnvironment env) {
+  public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+    BuildRequestOptions requestOptions = env.getOptions().getOptions(BuildRequestOptions.class);
+    Options moduleOptions = env.getOptions().getOptions(Options.class);
+    if (requestOptions != null
+        && requestOptions.getSkyWalker()
+        && requestOptions.getOutputFilter() == null
+        && moduleOptions != null
+        && (moduleOptions.getAutoOutputFilter() == AutoOutputFilter.PACKAGES
+            || moduleOptions.getAutoOutputFilter() == AutoOutputFilter.SUBPACKAGES)) {
+      throw new AbruptExitException(
+          DetailedExitCode.of(
+              FailureDetails.FailureDetail.newBuilder()
+                  .setMessage(
+                      "SkyWalker cannot use --auto_output_filter=packages or subpackages before"
+                          + " target discovery completes. Set --output_filter=<regex>, choose"
+                          + " --auto_output_filter=all or none, or disable"
+                          + " --experimental_skywalker.")
+                  .setCommand(
+                      FailureDetails.Command.newBuilder()
+                          .setCode(FailureDetails.Command.Code.OPTIONS_PARSE_FAILURE))
+                  .build()));
+    }
     this.env = env;
     env.getEventBus().register(this);
   }
@@ -94,7 +116,17 @@ public final class OutputFilteringModule extends BlazeModule {
       // the command line (which are included by all auto output filters).
       env.getReporter().setOutputFilter(RegexOutputFilter.forPattern(outputFilter));
     } else {
-      this.autoOutputFilter = env.getOptions().getOptions(Options.class).getAutoOutputFilter();
+      Options moduleOptions = env.getOptions().getOptions(Options.class);
+      this.autoOutputFilter = moduleOptions == null ? null : moduleOptions.getAutoOutputFilter();
+      if (requestOptions != null
+          && requestOptions.getSkyWalker()
+          && (autoOutputFilter == AutoOutputFilter.ALL
+              || autoOutputFilter == AutoOutputFilter.NONE)) {
+        // Actions can finish before target discovery. These filters do not depend on target labels;
+        // the target-dependent modes are rejected by beforeCommand unless a regex overrides them.
+        env.getReporter().setOutputFilter(autoOutputFilter.getFilter(ImmutableList.of()));
+        autoOutputFilter = null;
+      }
     }
   }
 

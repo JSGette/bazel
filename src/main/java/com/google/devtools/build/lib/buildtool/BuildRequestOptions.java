@@ -556,6 +556,31 @@ public abstract class BuildRequestOptions extends OptionsBase {
               + " they can.")
   public abstract int getSkymeldAnalysisOverlapPercentage();
 
+  @Option(
+      name = "experimental_skywalker",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.EXECUTION},
+      help = "Discover and build supported target patterns in one demand-driven evaluation.")
+  public abstract boolean getSkyWalker();
+
+  @Option(
+      name = "experimental_skywalker_target_window",
+      defaultValue = "8",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.EXECUTION},
+      help = "Maximum admitted top-level targets awaiting completion. This is not a heap bound.")
+  public abstract int getSkyWalkerTargetWindow();
+
+  @Option(
+      name = "experimental_skywalker_trace",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.TERMINAL_OUTPUT},
+      help = "Emit SkyWalker causal progress events as JSON info messages.")
+  public abstract boolean getSkyWalkerTrace();
+
   /** Converter for filesystem value checker threads. */
   public static class ThreadConverter extends ResourceConverter.IntegerConverter {
     public ThreadConverter() {

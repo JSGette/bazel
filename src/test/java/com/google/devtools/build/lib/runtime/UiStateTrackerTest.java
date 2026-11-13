@@ -412,6 +412,47 @@ public class UiStateTrackerTest extends FoundationTestCase {
   }
 
   @Test
+  public void actionProgressBeforeTargetDiscoveryCompletes() throws IOException {
+    UiStateTracker tracker = getUiStateTracker(new ManualClock());
+    tracker.mainRepoMappingReady(RepositoryMapping.EMPTY);
+    // There is deliberately no loadingComplete or analysisComplete notification.
+    tracker.progressReceiverAvailable(
+        new ExecutionProgressReceiverAvailableEvent(dummyExecutionProgressReceiver()));
+    tracker.executionPhaseStarted();
+    Action action = mockAction("Executing while discovery remains open", "streaming/output");
+    tracker.actionStarted(new ActionStartedEvent(action, 0));
+    LoggingTerminalWriter writer = new LoggingTerminalWriter(/* discardHighlight= */ true);
+
+    tracker.writeProgressBar(writer);
+
+    assertThat(writer.getTranscript()).contains("Executing while discovery remains open");
+    verify(action).getProgressMessage(RepositoryMapping.EMPTY);
+  }
+
+  @Test
+  public void discoveryCompletionKeepsMergedExecutionProgressVisible(
+      @TestParameter boolean executionAlreadyStarted) throws IOException {
+    UiStateTracker tracker = getUiStateTracker(new ManualClock());
+    tracker.mainRepoMappingReady(RepositoryMapping.EMPTY);
+    tracker.progressReceiverAvailable(
+        new ExecutionProgressReceiverAvailableEvent(dummyExecutionProgressReceiver()));
+    if (executionAlreadyStarted) {
+      tracker.executionPhaseStarted();
+    }
+    tracker.actionStarted(
+        new ActionStartedEvent(mockAction("Still executing", "streaming/out"), 0));
+
+    tracker.loadingComplete(
+        new LoadingPhaseCompleteEvent(
+            ImmutableSet.of(), ImmutableSet.of(), RepositoryMapping.EMPTY));
+    tracker.executionPhaseStarted();
+    LoggingTerminalWriter writer = new LoggingTerminalWriter(/* discardHighlight= */ true);
+    tracker.writeProgressBar(writer);
+
+    assertThat(writer.getTranscript()).contains(isSkymeld ? "Still executing" : "Analyzing:");
+  }
+
+  @Test
   public void testCompletedActionNotShown() throws IOException {
     // Completed actions should not be reported in the progress bar, nor in the
     // short progress bar.

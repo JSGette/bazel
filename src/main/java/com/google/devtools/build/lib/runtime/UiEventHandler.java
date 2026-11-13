@@ -48,6 +48,7 @@ import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.ExecutionProgressReceiverAvailableEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.MainRepoMappingComputationStartingEvent;
+import com.google.devtools.build.lib.buildtool.buildevent.MainRepoMappingReadyEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.TestFilteringCompleteEvent;
 import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.events.Event;
@@ -657,6 +658,11 @@ public final class UiEventHandler implements EventHandler {
     ignoreRefreshLimitOnce();
     refresh();
     startUpdateThread();
+  }
+
+  @Subscribe
+  public void mainRepoMappingReady(MainRepoMappingReadyEvent event) {
+    stateTracker.mainRepoMappingReady(event.mapping());
   }
 
   @Subscribe

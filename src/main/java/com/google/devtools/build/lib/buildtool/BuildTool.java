@@ -55,6 +55,7 @@ import com.google.devtools.build.lib.buildtool.SkyframeMemoryDumper.DisplayMode;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildInterruptedEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
+import com.google.devtools.build.lib.buildtool.buildevent.MainRepoMappingReadyEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.NoExecutionEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.ReleaseReplaceableBuildEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.StartingAqueryDumpAfterBuildEvent;
@@ -93,6 +94,7 @@ import com.google.devtools.build.lib.server.FailureDetails.RemoteAnalysisCaching
 import com.google.devtools.build.lib.skyframe.BuildResultListener;
 import com.google.devtools.build.lib.skyframe.RepositoryMappingValue.RepositoryMappingResolutionException;
 import com.google.devtools.build.lib.skyframe.SequencedSkyframeExecutor;
+import com.google.devtools.build.lib.skyframe.SkyWalkerRequest;
 import com.google.devtools.build.lib.skyframe.SkyframeBuildView.BuildDriverKeyTestContext;
 import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.skyframe.TargetPatternPhaseValue;
@@ -262,20 +264,65 @@ public class BuildTool {
       initializeOutputFilter(request);
 
       TargetPatternPhaseValue targetPatternPhaseValue;
-      MemoryProfiler.instance().markPhase(ProfilePhase.TARGET_PATTERN_EVAL);
-      Profiler.instance().markPhase(ProfilePhase.TARGET_PATTERN_EVAL);
-      try (SilentCloseable c = Profiler.instance().profile("evaluateTargetPatterns")) {
-        targetPatternPhaseValue =
-            evaluateTargetPatterns(
-                env.getReporter(),
-                env.getSkyframeExecutor(),
-                env.getRelativeWorkingDirectory(),
-                request.getKeepGoing(),
-                request.getTargets(),
-                request.getLoadingOptions(),
-                request.getLoadingPhaseThreadCount(),
-                request.shouldRunTests(),
-                validator);
+      if (request.getBuildOptions().getSkyWalker()) {
+        if (request.getBuildOptions().getEnforceProjectConfigs()) {
+          throw new OptionsParsingException(
+              "SkyWalker currently requires --noenforce_project_configs; lazy PROJECT.scl"
+                  + " resolution is not implemented yet");
+        }
+        if (!request.getCommandName().equals("build")
+            || !env.withMergedAnalysisAndExecutionSourceOfTruth()
+            || !request.getBuildOptions().getPerformAnalysisPhase()
+            || !request.getBuildOptions().getPerformExecutionPhase()
+            || request.getKeepGoing()
+            || !request.getAspects().isEmpty()
+            || request.needsInstrumentationFilter()
+            || buildOptions.get(CoreOptions.class).getCollectCodeCoverage()
+            || request.getLoadingOptions().getBuildTestsOnly()
+            || request.getLoadingOptions().getCompileOneDependency()
+            || !request.getLoadingOptions().getBuildTagFilterList().isEmpty()
+            || buildOptions.get(CoreOptions.class).getSclConfig() != null
+            || targetsForProjectResolution != null
+            || validator != null) {
+          throw new OptionsParsingException(
+              "SkyWalker currently requires a fail-fast merged build without aspects, coverage,"
+                  + " project configuration, target validators, or loading filters");
+        }
+        try {
+          // Displaying an executing action needs repository aliases before discovery finishes.
+          // Do not fabricate a LoadingPhaseCompleteEvent with an incomplete target set.
+          env.getEventBus()
+              .post(
+                  new MainRepoMappingReadyEvent(
+                      env.getSkyframeExecutor().getMainRepoMapping(env.getReporter())));
+          SkyWalkerRequest skyWalkerRequest =
+              new SkyWalkerRequest(
+                  request.getTargets(),
+                  env.getRelativeWorkingDirectory(),
+                  request.getBuildOptions().getSkyWalkerTargetWindow(),
+                  request.getBuildOptions().getSkyWalkerTrace(),
+                  request.getLoadingOptions().getBuildManualTests());
+          env.getSkyframeExecutor().setSkyWalkerRequest(skyWalkerRequest);
+          targetPatternPhaseValue = skyWalkerRequest.loadingResult();
+        } catch (IllegalArgumentException e) {
+          throw new OptionsParsingException(e.getMessage(), e);
+        }
+      } else {
+        MemoryProfiler.instance().markPhase(ProfilePhase.TARGET_PATTERN_EVAL);
+        Profiler.instance().markPhase(ProfilePhase.TARGET_PATTERN_EVAL);
+        try (SilentCloseable c = Profiler.instance().profile("evaluateTargetPatterns")) {
+          targetPatternPhaseValue =
+              evaluateTargetPatterns(
+                  env.getReporter(),
+                  env.getSkyframeExecutor(),
+                  env.getRelativeWorkingDirectory(),
+                  request.getKeepGoing(),
+                  request.getTargets(),
+                  request.getLoadingOptions(),
+                  request.getLoadingPhaseThreadCount(),
+                  request.shouldRunTests(),
+                  validator);
+        }
       }
 
       env.getEventBus().post(new ExecRootEvent(env.getExecRoot()));
@@ -384,6 +431,12 @@ public class BuildTool {
       analysisCachingDeps = analysisDeps.deps();
       analysisCacheReaderDeps = analysisDeps.readerDeps();
       serializationDependenciesProvider = analysisDeps.serializationDeps();
+      if (request.getBuildOptions().getSkyWalker()
+          && (analysisCacheReaderDeps.mode().isRetrievalEnabled()
+              || analysisCacheReaderDeps.mode().serializesValues())) {
+        throw new OptionsParsingException(
+            "SkyWalker does not yet support remote analysis caching metadata for discovered roots");
+      }
 
       if (env.withMergedAnalysisAndExecutionSourceOfTruth()) {
         // a.k.a. Skymeld.
@@ -413,6 +466,12 @@ public class BuildTool {
       catastrophe = true;
       throw e;
     } finally {
+      // The command root carries a traversal cursor and must never be reused by another command.
+      SkyWalkerRequest skyWalkerRequest = env.getSkyframeExecutor().getSkyWalkerRequest();
+      env.getSkyframeExecutor().setSkyWalkerRequest(null);
+      if (skyWalkerRequest != null && !catastrophe) {
+        env.getSkyframeExecutor().getEvaluator().delete(key -> key == skyWalkerRequest);
+      }
       if (!catastrophe) {
         // Delete dirty nodes to ensure that they do not accumulate indefinitely.
         long versionWindow = request.getViewOptions().getVersionWindowForDirtyNodeGc();

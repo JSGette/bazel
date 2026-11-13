@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "source_revision": "86c127470f4b0ab25a066788d8436e5cde1e9a0d",
+  "release": {
+    "version": "9.3.2",
+    "linux_x86_64_sha256": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06"
+  },
+  "legacy_release": "9.3.1",
+  "common_compatibility_flags": ["--noenforce_project_configs"],
+  "project_config_scope": "PROJECT.scl enforcement unsupported in prototype; explicitly disabled in every matched baseline/candidate arm",
+  "workloads": {
+    "rules_go": {
+      "source_git_repository": "C:/Users/jgett/Documents/Codex/2026-11-07/i-wan/work/rules_go",
+      "revision": "fb591bc876354b939ef767887e772c15f679a283",
+      "tag": "v0.65.0",
+      "git_tree": "9e5c52a39cfd69ce8d3d6c716a2acde45103b15d",
+      "declared_bazel_version": "9.2.0",
+      "declared_go_toolchain": "go1.26.7",
+      "module_git_blob": "edbec9b8f040a749905fc2a3e7eeafff115d52ac",
+      "lockfile_git_blob": "2f6a11c9d166fb27ebaf97ded43cfc230d1a78f2",
+      "go_mod_git_blob": "05b9b51663dae18abb4966460ecf164e6ad4e46f",
+      "commands": [
+        [
+          "build",
+          "//tests/core/go_binary:hello"
+        ],
+        [
+          "test",
+          "//tests/core/cgo:opts_test"
+        ]
+      ],
+      "capture": "git archive exact revision; do not copy current worktree",
+      "status": "PINNED_SOURCE_ONLY_NOT_BUILT_BY_SKYWALKER"
+    },
+    "datadog_normalizer": {
+      "source_git_repository": "C:/Users/jgett/Documents/Codex/2026-11-07/i-wan/work/datadog-agent",
+      "revision": "85ad968bca856fa3d4e07b4d8e11961dabe6866f",
+      "git_tree": "339baa003d7ec90ef6d09618b53eeb4aa6aa1b4d",
+      "declared_bazel_version": "9.1.0",
+      "module_git_blob": "d4c5aa4cb0c6a50db8ca9169f5bb779d1f122d81",
+      "lockfile_git_blob": "a36b59abf9b12fcd158d484742ab3e6085398491",
+      "go_mod_git_blob": "2a6bacd7971e7eb2c7de74cbd0c4e259edbc4ab4",
+      "command": [
+        "build",
+        "//pkg/networkdevice/profile/profiledefinition/normalize_cmd:normalize_cmd",
+        "--incompatible_autoload_externally=",
+        "--@rules_go//go/config:pure=true"
+      ],
+      "behavioral_oracle": "normalizer --json --outdir DIR switch.yaml; expect switch.json name=test-switch, description=Switch profile, sysobjectid=[1.3.6.1.4.1.9]",
+      "capture": "git archive exact revision; current working tree has unrelated edits",
+      "status": "PINNED_SOURCE_ONLY_NOT_BUILT_BY_SKYWALKER"
+    },
+    "datadog_wide_three": {
+      "source_git_repository": "C:/Users/jgett/Documents/Codex/2026-11-07/i-wan/work/datadog-agent",
+      "alternative_clean_checkout": "/home/jgett/skycache-20261029/datadog-agent",
+      "revision": "c20cfc1c158a71fab3be6e53515d1a18cfb0b220",
+      "git_tree": "f8c826f2939c3e235da64e94dc374c7a2d856f33",
+      "declared_bazel_version": "9.3.1",
+      "module_git_blob": "c0eb7969302ea126a0fe94ac8b470b5d14897bb7",
+      "lockfile_git_blob": "b61de27f663c193fb7f0812012c9ce6049d6e39e",
+      "command": [
+        "build",
+        "//cmd/cluster-agent:cluster-agent",
+        "//cmd/process-agent:process-agent",
+        "//cmd/trace-agent:trace-agent",
+        "--@rules_foreign_cc//foreign_cc/settings:size_enormous_cpu=1"
+      ],
+      "historical_command_evidence": "/home/jgett/skycache-20261029/results/vanilla.command.json",
+      "resource_and_cache_policy": "Use SkyWalker frozen envelope; do not inherit old Cache & Carry/BES/jobs settings",
+      "capture": "git archive exact revision",
+      "status": "PINNED_SOURCE_ONLY_NOT_BUILT_BY_SKYWALKER"
+    }
+  },
+  "required_arms": [
+    "release_9_3_2",
+    "upstream_skymeld",
+    "upstream_skymeld_dfs",
+    "fork_off",
+    "skywalker"
+  ],
+  "confirmation": {
+    "status": "NOT_REGISTERED",
+    "proposed_pilot_blocks": 6,
+    "proposed_confirmation_blocks": 20,
+    "minimum_blocks": 12,
+    "maximum_blocks": 30,
+    "interval_confidence": 0.95,
+    "paired_unit": "independent complete block",
+    "sampling_plan": "freeze after separate pilot, before confirmation",
+    "os_cold": "requires external procedure and recorded evidence"
+  },
+  "final_hypotheses": {
+    "status": "UNMEASURED",
+    "concurrent_requests": 10,
+    "maximum_control_cgroup_memory_ratio": 0.5,
+    "primary_memory_scope": "dedicated build-control cgroup memory including anonymous, file and kernel charges; action partition required",
+    "pss_scope": "companion residency diagnostic only, never added to cgroup memory",
+    "unattributed_memory": "HOLD when control/action charges cannot be separated",
+    "maximum_control_cpu_per_completed_request_ratio": 0.7,
+    "maximum_per_request_latency_ratio": 1.1,
+    "additional_proposed_n1_latency_guard": 1.1
+  },
+  "gates": {
+    "M0": "FUNCTIONAL CONTROLS IN PROGRESS; ECONOMICS HOLD",
+    "M1": "no-phase causal latch AND owned-byte bound AND completed reference proof required",
+    "M2": "identity/alias/eviction/crash oracles required",
+    "M3": "real closure and 100% supported identity denominator required"
+  },
+  "limitations": [
+    "root-count target window is not total graph byte budget",
+    "process-tree PSS includes control and action processes",
+    "remote worker CPU not yet integrated",
+    "native local fixture does not prove remote minimal-output semantics",
+    "unimplemented identity is bypass, never reuse"
+  ],
+  "generated_at": "2026-11-13"
+}

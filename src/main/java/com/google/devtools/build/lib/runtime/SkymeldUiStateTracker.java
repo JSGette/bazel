@@ -185,7 +185,13 @@ final class SkymeldUiStateTracker extends UiStateTracker {
 
   @Override
   synchronized void loadingComplete(LoadingPhaseCompleteEvent event) {
-    buildStatus = BuildStatus.LOADING_COMPLETE;
+    // A dynamic-root request can finish discovering targets while actions are already running.
+    buildStatus =
+        executionPhaseStarted
+                || buildStatus == BuildStatus.ANALYSIS_AND_EXECUTION
+                || buildStatus == BuildStatus.EXECUTION
+            ? BuildStatus.ANALYSIS_AND_EXECUTION
+            : BuildStatus.LOADING_COMPLETE;
     int labelsCount = event.getLabels().size();
     if (labelsCount == 1) {
       additionalMessage = "target " + Iterables.getOnlyElement(event.getLabels());

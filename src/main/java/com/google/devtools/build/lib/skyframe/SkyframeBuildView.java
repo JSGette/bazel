@@ -640,7 +640,8 @@ public final class SkyframeBuildView {
       boolean shouldDiscardAnalysisCache,
       boolean shouldClearSyscallCache,
       BuildDriverKeyTestContext buildDriverKeyTestContext,
-      int skymeldAnalysisOverlapPercentage)
+      int skymeldAnalysisOverlapPercentage,
+      @Nullable SkyWalkerRequest skyWalkerRequest)
       throws InterruptedException,
           ViewCreationFailedException,
           BuildFailedException,
@@ -698,9 +699,14 @@ public final class SkyframeBuildView {
         (MultiThreadPoolsQuiescingExecutor) executors.getMergedAnalysisAndExecutionExecutor();
     Set<SkyKey> topLevelKeys =
         Sets.newConcurrentHashSet(Sets.union(buildDriverCTKeys, buildDriverAspectKeys));
+    if (skyWalkerRequest != null) {
+      // Keep the watcher open until discovery ends. A completed admitted target is not evidence
+      // that no more targets will be discovered.
+      topLevelKeys.add(skyWalkerRequest);
+    }
 
     ConflictCheckingMode conflictCheckingMode =
-        shouldCheckForConflicts(checkForActionConflicts, newKeys)
+        (skyWalkerRequest != null || shouldCheckForConflicts(checkForActionConflicts, newKeys))
             ? skyframeExecutor.tracksStateForIncrementality()
                 ? WITH_TRAVERSAL
                 : UPON_CONFIGURED_OBJECT_CREATION
@@ -712,7 +718,9 @@ public final class SkyframeBuildView {
             topLevelKeys,
             eventBus,
             /* lowerThresholdToSignalForExecution= */ (float)
-                (topLevelKeys.size() * skymeldAnalysisOverlapPercentage / 100.0),
+                (skyWalkerRequest == null
+                    ? topLevelKeys.size() * skymeldAnalysisOverlapPercentage / 100.0
+                    : -1),
             /* finisher= */ () -> {
               buildResultListener.stopAnalysisTimer();
               analysisFinishedCallback(
@@ -738,16 +746,49 @@ public final class SkyframeBuildView {
             Profiler.instance().profile("skyframeExecutor.evaluateBuildDriverKeys")) {
           // Will be disabled later by the AnalysisOperationWatcher upon conclusion of analysis.
           enableAnalysis(true);
+          if (skyWalkerRequest != null) {
+            buildResultListener.setExecutionTimer(Stopwatch.createStarted());
+            executor.launchQueuedUpExecutionPhaseTasks();
+          }
           mainEvaluationResult =
               skyframeExecutor.evaluateBuildDriverKeys(
                   eventHandler,
                   buildDriverCTKeys,
                   buildDriverAspectKeys,
                   workspaceStatusArtifacts,
+                  skyWalkerRequest,
                   keepGoing,
                   executors.executionParallelism(),
                   executor);
+          if (skyWalkerRequest != null && !mainEvaluationResult.hasError()) {
+            // Adapt nested completed drivers to the existing result consumers without changing
+            // their behavior for ordinary fixed-root builds.
+            var completed =
+                EvaluationResult.<SkyValue>builder()
+                    .mergeFrom(mainEvaluationResult)
+                    .setWalkableGraph(mainEvaluationResult.getWalkableGraph());
+            for (BuildDriverKey key : skyWalkerRequest.requestedKeys()) {
+              completed.addResult(
+                  key,
+                  Preconditions.checkNotNull(
+                      mainEvaluationResult.getWalkableGraph().getValue(key), key));
+            }
+            mainEvaluationResult = completed.build();
+            buildResultListener.stopAnalysisTimer();
+            analysisFinishedCallback(
+                eventBus,
+                buildResultListener,
+                skyframeExecutor,
+                skyWalkerRequest.configuredTargetKeys(),
+                /* shouldDiscardAnalysisCache= */ false,
+                /* shouldClearSyscallCache= */ false,
+                buildResultListener.getAnalysisPhaseTimeInMillis(),
+                conflictCheckingMode);
+          }
         } finally {
+          if (skyWalkerRequest != null) {
+            enableAnalysis(false);
+          }
           buildResultListener.stopAnalysisTimer();
           if (shouldClearSyscallCache) {
             skyframeExecutor.clearSyscallCache();
@@ -760,7 +801,11 @@ public final class SkyframeBuildView {
           skyframeExecutor.setTestTypeResolver(null);
 
           // These attributes affect whether conflict checking will be done during the next build.
-          if (shouldCheckForConflicts(checkForActionConflicts, newKeys)) {
+          if (skyWalkerRequest != null) {
+            // A failed open-ended request may not have reached every admitted conflict check.
+            // Do not let its partial set become a proof for a later ordinary build.
+            largestTopLevelKeySetCheckedForConflicts = ImmutableSet.of();
+          } else if (shouldCheckForConflicts(checkForActionConflicts, newKeys)) {
             largestTopLevelKeySetCheckedForConflicts = newKeys;
           }
           someActionLookupValueEvaluated = false;
@@ -805,7 +850,8 @@ public final class SkyframeBuildView {
 
         // Coverage report generation should only be requested after all tests have executed.
         // When --nokeep_going and there's an earlier error, we should skip this and fail fast.
-        if ((!mainEvaluationResult.hasError() && !hasExclusiveTestsError) || keepGoing) {
+        if (skyWalkerRequest == null
+            && ((!mainEvaluationResult.hasError() && !hasExclusiveTestsError) || keepGoing)) {
           if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException();
           }
@@ -843,6 +889,12 @@ public final class SkyframeBuildView {
       }
 
       if (!mainEvaluationResult.hasError() && detailedExitCodes.isEmpty()) {
+        Set<BuildDriverKey> completedKeys =
+            skyWalkerRequest == null ? buildDriverCTKeys : skyWalkerRequest.requestedKeys();
+        ImmutableMap<Label, Target> completedTargets =
+            skyWalkerRequest == null
+                ? labelTargetMap
+                : skyWalkerRequest.targets(mainEvaluationResult.getWalkableGraph());
         ImmutableMap<AspectKey, ConfiguredAspect> successfulAspects =
             getSuccessfulAspectMap(
                 topLevelAspectsKeys.size(),
@@ -850,13 +902,13 @@ public final class SkyframeBuildView {
                 buildDriverAspectKeys,
                 /* topLevelActionConflictReport= */ null);
         var targetsWithConfiguration =
-            ImmutableList.<TargetAndConfiguration>builderWithExpectedSize(ctKeys.size());
+            ImmutableList.<TargetAndConfiguration>builderWithExpectedSize(completedKeys.size());
         ImmutableSet<ConfiguredTarget> successfulConfiguredTargets =
             getSuccessfulConfiguredTargets(
-                ctKeys.size(),
+                completedKeys.size(),
                 mainEvaluationResult,
-                buildDriverCTKeys,
-                labelTargetMap,
+                completedKeys,
+                completedTargets,
                 targetsWithConfiguration,
                 /* topLevelActionConflictReport= */ null);
 
@@ -866,6 +918,25 @@ public final class SkyframeBuildView {
             successfulAspects,
             targetsWithConfiguration.build(),
             /* packageRoots= */ null);
+      }
+
+      if (skyWalkerRequest != null && mainEvaluationResult.hasError()) {
+        // The streaming root is not one of the fixed root kinds accepted by the legacy error
+        // processor. Preserve a dependency's detailed failure where available.
+        Exception cause = mainEvaluationResult.getError().getException();
+        if (cause instanceof DetailedException detailed) {
+          throw new BuildFailedException(cause.getMessage(), detailed.getDetailedExitCode());
+        }
+        String message = cause == null ? "Cycle in SkyWalker request" : cause.toString();
+        throw new ViewCreationFailedException(
+            message,
+            FailureDetails.FailureDetail.newBuilder()
+                .setMessage(message)
+                .setAnalysis(
+                    FailureDetails.Analysis.newBuilder()
+                        .setCode(FailureDetails.Analysis.Code.UNEXPECTED_ANALYSIS_EXCEPTION))
+                .build(),
+            cause);
       }
 
       ErrorProcessingResult errorProcessingResult =

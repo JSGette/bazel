@@ -214,8 +214,8 @@ maven.install(
         "io.netty:netty-codec-compression:4.2.19.Final",
         "io.netty:netty-codec-http:4.2.19.Final",
         "io.netty:netty-codec-http2:4.2.19.Final",
-        "io.netty:netty-common:4.2.19.Final",
         "io.netty:netty-codec-socks:4.2.19.Final",
+        "io.netty:netty-common:4.2.19.Final",
         "io.netty:netty-handler:4.2.19.Final",
         "io.netty:netty-handler-proxy:4.2.19.Final",
         "io.netty:netty-resolver:4.2.19.Final",
@@ -439,6 +439,16 @@ osx.frameworks(names = [
 ])
 
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+# Isolated SkyWalker reference store. Published 2026-10-29; Apache-2.0.
+# https://github.com/xerial/sqlite-jdbc/releases/tag/3.54.1.0
+http_jar = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_jar")
+
+http_jar(
+    name = "skywalker_sqlite_jdbc",
+    sha256 = "f8dce420a6016278497f4f0560f65602b9db858de141b541cf91a4644ebe4639",
+    urls = ["https://repo1.maven.org/maven2/org/xerial/sqlite-jdbc/3.54.1.0/sqlite-jdbc-3.54.1.0.jar"],
+)
 
 # DO NOT UPDATE the jq versions, they are used to verify compatibility with old and new versions.
 http_file(
