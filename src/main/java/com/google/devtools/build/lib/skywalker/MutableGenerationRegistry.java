@@ -30,9 +30,10 @@ import javax.annotation.Nullable;
  * allocation. Codec temporaries must have their own admission. Declared bytes are not measured JVM
  * heap. At most 32 cells and one submitted I/O task per cell are owned; a failed task keeps its
  * exact clear debt for retry. A drained unowned cell is removed, not remembered in a permanent map.
- * Pending readiness/clear observers have 32 admitted slots; drain and close each have one reserved
- * slot including bounded failure receipts. Cancellation retains observer credit until its source
- * releases the listener. Caller-held completed futures are outside retained-state accounting.
+ * Pending readiness/clear and retirement observers each have 32 admitted slots; drain and close
+ * each have one reserved slot including bounded failure receipts. Cancellation retains observer
+ * credit until its source releases the listener. Caller-held completed futures are outside
+ * retained-state accounting.
  *
  * <p>All store I/O, decoding, pin retirement and final authority release run on the caller's
  * asynchronous executor. Retiring cells keep the same slots and credits until their queued cleanup
@@ -120,6 +121,7 @@ public final class MutableGenerationRegistry<V> {
   private int tasks;
   private int retirements;
   private int observers;
+  private int retirementObservers;
   private int peakObservers;
   private boolean drainObserver;
   private boolean closeObserver;
@@ -165,6 +167,46 @@ public final class MutableGenerationRegistry<V> {
   /** Nonblocking admission. The returned scope is usable only after whenReady succeeds. */
   public Scope admit(MutableGeneration identity, long declaredResidentBytes) throws IOException {
     return admit(identity, declaredResidentBytes, null);
+  }
+
+  /** A transient exact-generation retirement; retry only after its admitted notification. */
+  public static final class RetirementPendingException extends IOException {
+    private RetirementPendingException() {
+      super("exact mutable generation is still retiring");
+    }
+  }
+
+  /**
+   * Waits only for this generation's current retirement, never unrelated hydration or mutation.
+   *
+   * <p>This notification is not a reservation: admission may race another retirement and must
+   * retry. At most 32 separately charged retirement observers are retained. Their domain is
+   * separate from payload readiness, because a notification's callback can immediately request a
+   * new payload. Cancellation cannot cancel retirement or refund an observer before its source
+   * detaches it.
+   */
+  public ListenableFuture<Void> whenRetirementAllowsAdmission(MutableGeneration identity) {
+    ListenableFuture<Void> signal;
+    synchronized (this) {
+      if (closing) {
+        return Futures.immediateFailedFuture(new IOException("mutable authority is retiring"));
+      }
+      Cell cell = cells.get(Objects.requireNonNull(identity));
+      if (cell == null) {
+        return Futures.immediateVoidFuture();
+      }
+      synchronized (cell) {
+        if (!cell.retiring) {
+          return Futures.immediateVoidFuture();
+        }
+        if (cell.failure != null || cell.unreportedFailure != null) {
+          return Futures.immediateFailedFuture(
+              cell.failure != null ? cell.failure : cell.unreportedFailure);
+        }
+        signal = cell.retired;
+      }
+    }
+    return observe(signal, ObserverKind.RETIREMENT);
   }
 
   public enum Residency {
@@ -236,7 +278,7 @@ public final class MutableGenerationRegistry<V> {
         }
         synchronized (cell) {
           if (cell.retiring) {
-            throw new IOException("exact mutable generation is still retiring");
+            throw new RetirementPendingException();
           }
           if (cell.declaredResidentBytes != declaredResidentBytes) {
             throw new IOException("same mutable generation has inconsistent declared bounds");
@@ -443,6 +485,7 @@ public final class MutableGenerationRegistry<V> {
     private final ByteBudget.Lease charge;
     private SettableFuture<Void> ready = SettableFuture.create();
     private SettableFuture<Void> clearReady = completedSignal();
+    private SettableFuture<Void> retired = SettableFuture.create();
     @Nullable private Pin pin;
     @Nullable private V value;
     @Nullable private V materialized;
@@ -646,6 +689,7 @@ public final class MutableGenerationRegistry<V> {
   private void fail(Cell cell, IOException failure) {
     SettableFuture<Void> ready;
     SettableFuture<Void> clear;
+    SettableFuture<Void> retired;
     synchronized (cell) {
       if (cell.failure == null) {
         cell.failure = failure;
@@ -658,6 +702,7 @@ public final class MutableGenerationRegistry<V> {
       cell.readable = false;
       ready = cell.ready;
       clear = cell.clearReady;
+      retired = cell.retiring ? cell.retired : null;
     }
     SettableFuture<Void> close = null;
     synchronized (this) {
@@ -667,6 +712,9 @@ public final class MutableGenerationRegistry<V> {
     }
     ready.setException(failure);
     clear.setException(failure);
+    if (retired != null) {
+      retired.setException(failure);
+    }
     if (close != null) {
       close.setException(failure);
     }
@@ -808,6 +856,7 @@ public final class MutableGenerationRegistry<V> {
         notify = quiet;
       }
     }
+    cell.retired.set(null);
     if (notify != null) {
       notify.set(null);
     }
@@ -823,6 +872,7 @@ public final class MutableGenerationRegistry<V> {
           || tasks != 0
           || retirements != 0
           || observers != 0
+          || retirementObservers != 0
           || drainObserver
           || authorityFailure != null) {
         return;
@@ -896,6 +946,9 @@ public final class MutableGenerationRegistry<V> {
             cell.readable = false;
             cell.ready = SettableFuture.create();
             cell.clearReady = SettableFuture.create();
+            if (cell.retiring && cell.retired.isDone()) {
+              cell.retired = SettableFuture.create();
+            }
             if (!cell.running) {
               retry.add(cell);
             }
@@ -944,6 +997,7 @@ public final class MutableGenerationRegistry<V> {
 
   private enum ObserverKind {
     REGULAR,
+    RETIREMENT,
     DRAIN,
     CLOSE
   }
@@ -954,15 +1008,20 @@ public final class MutableGenerationRegistry<V> {
     if (!signal.isDone()) {
       synchronized (this) {
         ByteBudget.Lease charge = null;
-        if (kind == ObserverKind.REGULAR) {
-          if (observers == MAX_OBSERVERS) {
+        if (kind == ObserverKind.REGULAR || kind == ObserverKind.RETIREMENT) {
+          int used = kind == ObserverKind.REGULAR ? observers : retirementObservers;
+          if (used == MAX_OBSERVERS) {
             return observerCapacityFailure();
           }
           charge = budget.tryAcquire(OBSERVER_BYTES);
           if (charge == null) {
             return observerCapacityFailure();
           }
-          observers++;
+          if (kind == ObserverKind.REGULAR) {
+            observers++;
+          } else {
+            retirementObservers++;
+          }
         } else if (kind == ObserverKind.DRAIN) {
           if (drainObserver || controlReleased) {
             return observerCapacityFailure();
@@ -1024,6 +1083,7 @@ public final class MutableGenerationRegistry<V> {
       synchronized (MutableGenerationRegistry.this) {
         switch (kind) {
           case REGULAR -> observers--;
+          case RETIREMENT -> retirementObservers--;
           case DRAIN -> drainObserver = false;
           case CLOSE -> closeObserver = false;
         }
@@ -1034,7 +1094,7 @@ public final class MutableGenerationRegistry<V> {
   }
 
   private synchronized int pendingObservers() {
-    return observers + (drainObserver ? 1 : 0) + (closeObserver ? 1 : 0);
+    return observers + retirementObservers + (drainObserver ? 1 : 0) + (closeObserver ? 1 : 0);
   }
 
   private boolean releaseControlIfDrained() {
@@ -1076,7 +1136,7 @@ public final class MutableGenerationRegistry<V> {
     } catch (ExecutionException e) {
       failure = new IOException("mutable generation fence failed", e.getCause());
     }
-    if (kind == ObserverKind.REGULAR) {
+    if (kind == ObserverKind.REGULAR || kind == ObserverKind.RETIREMENT) {
       if (failure == null) {
         result.set(null);
       } else {

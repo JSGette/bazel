@@ -4,10 +4,15 @@ package com.google.devtools.build.skyframe;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.skywalker.MutableGenerationRegistry;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.MutableGeneration;
+import java.io.IOException;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 
 /**
@@ -32,6 +37,10 @@ import javax.annotation.Nullable;
 public final class MutableValueReadBridge<V extends SkyValue> {
   private final MutableGenerationRegistry<V> generations;
   private final ExternalValueRestorationRegistry reads;
+  // At most one continuation per admitted read. The trampoline avoids recursive future chains
+  // when another reader races admission and immediately retires the same generation again.
+  private final Executor admissionContinuations =
+      MoreExecutors.newSequentialExecutor(MoreExecutors.directExecutor());
   private volatile boolean closing;
 
   public MutableValueReadBridge(MutableGenerationRegistry<V> generations, ByteBudget readBudget) {
@@ -116,7 +125,7 @@ public final class MutableValueReadBridge<V extends SkyValue> {
     public ReadScope openReadScope() {
       var key = identity.candidate().key();
       long bytes =
-          768L
+          1024L
               + 2L
                   * (key.semanticKey().length()
                       + (long) key.snapshot().length()
@@ -126,10 +135,7 @@ public final class MutableValueReadBridge<V extends SkyValue> {
       try {
         // ReadScope.requestResident observes acquisition failures; the scope owns retirement.
         var unused =
-            owner.start(
-                () ->
-                    Futures.immediateFuture(
-                        new ReadHandle(generations.admit(identity, declaredResidentBytes))));
+            owner.start(() -> new ReadAcquisition(identity, declaredResidentBytes).start());
       } catch (RuntimeException | Error failure) {
         owner.schedulingFailed(failure);
         var unused = owner.closeAsync();
@@ -190,6 +196,45 @@ public final class MutableValueReadBridge<V extends SkyValue> {
 
   private interface OwnedRead extends SkyValueReference {
     void closePin();
+  }
+
+  /** One bounded state machine per owner, with no chain of retained retry futures. */
+  private final class ReadAcquisition {
+    private final MutableGeneration identity;
+    private final long declaredResidentBytes;
+    private final SettableFuture<SkyValueReference> result = SettableFuture.create();
+
+    ReadAcquisition(MutableGeneration identity, long declaredResidentBytes) {
+      this.identity = identity;
+      this.declaredResidentBytes = declaredResidentBytes;
+    }
+
+    ListenableFuture<SkyValueReference> start() {
+      attempt();
+      return result;
+    }
+
+    private void attempt() {
+      try {
+        result.set(new ReadHandle(generations.admit(identity, declaredResidentBytes)));
+      } catch (MutableGenerationRegistry.RetirementPendingException pending) {
+        var ready = generations.whenRetirementAllowsAdmission(identity);
+        ready.addListener(
+            () -> {
+              try {
+                Futures.getDone(ready);
+                attempt();
+              } catch (ExecutionException failure) {
+                result.setException(failure.getCause());
+              } catch (RuntimeException | Error failure) {
+                result.setException(failure);
+              }
+            },
+            admissionContinuations);
+      } catch (IOException | RuntimeException | Error failure) {
+        result.setException(failure);
+      }
+    }
   }
 
   /** One admitted authority scope; its outer owner controls every issued lease's lifetime. */

@@ -372,4 +372,98 @@ public final class MutableValueReadBridgeTest {
       }
     }
   }
+
+  @Test(timeout = 30000)
+  public void thirtyTwoLateReadersWaitForRetirementAndShareOneNewGeneration() throws Exception {
+    try (var f = new Fixture()) {
+      var first = f.open();
+      await(first.requestResident());
+      var late = new ArrayList<SkyValueReference.ReadScope>();
+      var ready = new ArrayList<ListenableFuture<Void>>();
+      await(f.generations.whenIdle());
+      synchronized (f.store) {
+        await(first.closeAsync()); // Logical read cleanup does not wait on the store monitor.
+        assertThat(f.generations.snapshot().retirements()).isEqualTo(1);
+        for (int i = 0; i < 32; i++) {
+          var scope = f.open();
+          late.add(scope);
+          ready.add(scope.requestResident());
+        }
+        awaitRetirementObservers(f, ready, 32);
+        assertThat(f.generations.snapshot().decodes()).isEqualTo(1);
+        assertThat(ready.getFirst().cancel(true)).isTrue();
+      }
+      // A canceled readiness view never cancels the owner or the exact retirement it is awaiting.
+      for (int i = 1; i < ready.size(); i++) {
+        await(ready.get(i));
+      }
+      await(late.getFirst().requestResident());
+      try (var firstLease = late.getFirst().acquireResident()) {
+        for (var scope : late) {
+          try (var lease = scope.acquireResident()) {
+            assertThat(lease.value()).isSameInstanceAs(firstLease.value());
+          }
+        }
+        assertThat(f.generations.snapshot().decodes()).isEqualTo(2);
+        assertThat(f.generations.snapshot().owners()).isEqualTo(32);
+      }
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void closingWhileLateAdmissionWaitsRetainsItsDebtAndFinishesWithoutGc() throws Exception {
+    try (var f = new Fixture()) {
+      var first = f.open();
+      await(first.requestResident());
+      ListenableFuture<Void> closing;
+      await(f.generations.whenIdle());
+      synchronized (f.store) {
+        await(first.closeAsync());
+        var late = f.open();
+        var ready = late.requestResident();
+        awaitRetirementObservers(f, List.of(ready), 1);
+        closing = f.bridge.closeAsync();
+        assertThat(closing.isDone()).isFalse();
+        assertThat(f.readers.snapshot().usedBytes()).isGreaterThan(0);
+      }
+      await(closing);
+      await(f.generations.whenIdle());
+      assertThat(f.bridge.activeReadsForTesting()).isEqualTo(0);
+      assertThat(f.generations.snapshot().cells()).isEqualTo(0);
+      assertThat(f.readers.snapshot().usedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void sequentialLateReadsNeedNoGlobalRegistryDrainOrForcedGc() throws Exception {
+    try (var f = new Fixture()) {
+      for (int i = 0; i < 128; i++) {
+        var scope = f.open();
+        await(scope.requestResident());
+        try (var lease = scope.acquireResident()) {
+          assertThat(((Value) lease.value()).target()).isEqualTo("target");
+        }
+        await(scope.closeAsync());
+        // The next read can arrive before physical pin cleanup completes.
+      }
+      await(f.generations.whenIdle());
+      assertThat(f.generations.snapshot().cells()).isEqualTo(0);
+      assertThat(f.generations.snapshot().decodes()).isEqualTo(128);
+    }
+  }
+
+  private static void awaitRetirementObservers(
+      Fixture fixture, List<ListenableFuture<Void>> pending, int count) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (fixture.generations.snapshot().observers() < count) {
+      for (var future : pending) {
+        assertThat(future.isDone()).isFalse();
+      }
+      assertThat(System.nanoTime()).isLessThan(deadline);
+      TimeUnit.MILLISECONDS.sleep(1);
+    }
+    for (var future : pending) {
+      assertThat(future.isDone()).isFalse();
+    }
+  }
 }

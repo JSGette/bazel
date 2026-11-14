@@ -935,22 +935,85 @@ public final class MutableGenerationRegistryTest {
       assertThat(fixture.budget.snapshot().usedBytes())
           .isGreaterThan(fixture.registry.snapshot().controlBytes());
       assertThrows(IOException.class, () -> fixture.registry.admit(identity, RESIDENT_BYTES));
+      assertThrows(
+          ExecutionException.class,
+          () -> await(fixture.registry.whenRetirementAllowsAdmission(identity)));
       assertThat(fixture.store.removeMutableGeneration(identity)).isFalse();
       fixture.executor.reject = false;
       fixture.registry.retry();
       fixture.executor.all();
       assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
       assertThat(fixture.registry.snapshot().cells()).isEqualTo(1);
+      // Successful physical retry cannot hide the still-unreported retirement failure.
+      assertThrows(
+          ExecutionException.class,
+          () -> await(fixture.registry.whenRetirementAllowsAdmission(identity)));
       assertThrows(ExecutionException.class, () -> await(fixture.registry.whenIdle()));
       fixture.executor.all();
       await(fixture.registry.whenIdle());
       assertThat(fixture.registry.snapshot().cells()).isEqualTo(0);
       assertThat(fixture.registry.snapshot().retirements()).isEqualTo(0);
+      await(fixture.registry.whenRetirementAllowsAdmission(identity));
       assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
       try (var replacement = fixture.registry.admit(identity, RESIDENT_BYTES)) {
         fixture.executor.all();
         await(replacement.whenReady());
         assertThat(replacement.value().target).isEqualTo("target");
+      }
+    }
+  }
+
+  @Test
+  public void exactRetirementObserversAreBoundedAndCancellationKeepsCreditUntilDetachment()
+      throws Exception {
+    try (var fixture = new Fixture(1, 1 << 20)) {
+      var identity = fixture.publish("retirement-observers");
+      var scope = fixture.registry.admit(identity, RESIDENT_BYTES);
+      fixture.executor.all();
+      scope.close();
+      long baseline = fixture.budget.snapshot().usedBytes();
+      var waits = new ArrayList<ListenableFuture<Void>>();
+      for (int i = 0; i < 32; i++) {
+        waits.add(fixture.registry.whenRetirementAllowsAdmission(identity));
+      }
+      assertThat(fixture.registry.snapshot().observers()).isEqualTo(32);
+      assertThat(fixture.budget.snapshot().usedBytes()).isEqualTo(baseline + 32 * 256);
+      for (var wait : waits) {
+        assertThat(wait.cancel(false)).isTrue();
+      }
+      assertThat(fixture.registry.snapshot().observers()).isEqualTo(32);
+      assertThrows(
+          ExecutionException.class,
+          () -> await(fixture.registry.whenRetirementAllowsAdmission(identity)));
+      assertThrows(
+          MutableGenerationRegistry.RetirementPendingException.class,
+          () -> fixture.registry.admit(identity, RESIDENT_BYTES));
+      fixture.executor.all();
+      assertThat(fixture.registry.snapshot().observers()).isEqualTo(0);
+      assertThat(fixture.registry.snapshot().cells()).isEqualTo(0);
+      assertThat(fixture.budget.snapshot().usedBytes())
+          .isEqualTo(fixture.registry.snapshot().controlBytes());
+      await(fixture.registry.whenRetirementAllowsAdmission(identity));
+    }
+  }
+
+  @Test
+  public void exactRetirementNotificationDoesNotWaitForUnrelatedPayloadWork() throws Exception {
+    try (var fixture = new Fixture(2, 1 << 20)) {
+      var identity = fixture.publish("retiring");
+      var other = fixture.publish("unrelated-hydration");
+      var first = fixture.registry.admit(identity, RESIDENT_BYTES);
+      fixture.executor.all();
+      first.close();
+      var retired = fixture.registry.whenRetirementAllowsAdmission(identity);
+      try (var second = fixture.registry.admit(other, RESIDENT_BYTES)) {
+        var ready = second.whenReady();
+        fixture.executor.next(); // Only the exact first generation's pin retirement.
+        await(retired);
+        assertThat(ready.isDone()).isFalse();
+        assertThat(fixture.registry.snapshot().tasks()).isEqualTo(1);
+        fixture.executor.all();
+        await(ready);
       }
     }
   }
