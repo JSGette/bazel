@@ -542,6 +542,7 @@ public final class InvocationDependencyTest {
       CountDownLatch published = new CountDownLatch(1);
       CountDownLatch releaseSignal = new CountDownLatch(1);
       CountDownLatch returnedWithoutSignal = new CountDownLatch(1);
+      CountDownLatch pendingSignalObserved = new CountDownLatch(1);
       AtomicInteger successfulReturns = new AtomicInteger();
       tester.getOrCreate(semantic).setConstantValue(new StringValue("semantic value"));
       tester.getOrCreate(completion).setConstantValue(new StringValue("completed action"));
@@ -579,13 +580,36 @@ public final class InvocationDependencyTest {
               }
             }
           };
-      ParallelEvaluator evaluator = evaluator(receiver);
+      NotifyingHelper helper =
+          new NotifyingHelper((unusedKey, unusedType, unusedOrder, unusedContext) -> {}) {
+            @Override
+            NotifyingNodeEntry wrapEntry(SkyKey nodeKey, NodeEntry delegate) {
+              if (delegate == null || !nodeKey.equals(key)) {
+                return super.wrapEntry(nodeKey, delegate);
+              }
+              return new NotifyingNodeEntry(nodeKey, delegate) {
+                @Override
+                public boolean hasUnsignaledDeps() {
+                  boolean pending = super.hasUnsignaledDeps();
+                  // The function-return latch alone permits the signal to win before the
+                  // evaluator checks readiness. Observe its actual pending result instead.
+                  if (pending && successfulReturns.get() > 0) {
+                    pendingSignalObserved.countDown();
+                  }
+                  return pending;
+                }
+              };
+            }
+          };
+      ParallelEvaluator evaluator =
+          evaluator(receiver, new NotifyingHelper.NotifyingProcessableGraph(graph, helper));
       AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
       TestThread thread = new TestThread(() -> result.set(evaluator.eval(List.of(key))));
       thread.start();
       try {
         assertThat(published.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(returnedWithoutSignal.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(pendingSignalObserved.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(entry(key).isDone()).isFalse();
         releaseSignal.countDown();
         thread.joinAndAssertState(20_000);
@@ -924,6 +948,10 @@ public final class InvocationDependencyTest {
   }
 
   private ParallelEvaluator evaluator(EvaluationProgressReceiver receiver) {
+    return evaluator(receiver, graph);
+  }
+
+  private ParallelEvaluator evaluator(EvaluationProgressReceiver receiver, ProcessableGraph graph) {
     return new ParallelEvaluator(
         graph,
         IntVersion.of(version++),

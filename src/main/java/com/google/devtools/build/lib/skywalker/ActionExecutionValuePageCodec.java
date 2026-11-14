@@ -13,6 +13,8 @@ import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.BuildOptions.OptionsChecksumCache;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
@@ -24,6 +26,7 @@ import com.google.devtools.build.lib.skyframe.serialization.SerializationExcepti
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Arrays;
@@ -34,6 +37,20 @@ import javax.annotation.Nullable;
  * Command-local native payload codec; it deliberately has no analysis or live-value dependencies.
  */
 final class ActionExecutionValuePageCodec {
+  // Native BuildOptions equality is its checksum. Key binding needs that identity, not a primed
+  // process-local options map. This dependency cannot be used to reconstruct graph keys.
+  private static final OptionsChecksumCache ENCODE_ONLY_OPTIONS =
+      new OptionsChecksumCache() {
+        @Override
+        public BuildOptions getOptions(String checksum) {
+          throw new IllegalStateException("Action key bindings cannot reconstruct build options");
+        }
+
+        @Override
+        public boolean prime(BuildOptions options) {
+          return true;
+        }
+      };
   private static final Class<?> REGULAR_METADATA_CLASS =
       FileArtifactValue.createForNormalFile(new byte[0], null, 0).getClass();
   private final FileSystem fileSystem;
@@ -54,6 +71,21 @@ final class ActionExecutionValuePageCodec {
 
   String identity() {
     return identity;
+  }
+
+  /** The payload omits this key, so a graph descriptor must bind its exact native encoding. */
+  byte[] encodeKey(ActionLookupData key, int maximumBytes) throws IOException {
+    var output = new LimitedOutput(maximumBytes);
+    try {
+      var header = new DataOutputStream(output);
+      header.writeUTF("SkyWalkerNativeActionKeyV1");
+      header.writeInt(key.getActionIndex());
+      header.writeBoolean(key.valueIsShareable());
+      codecs(key).serializeMemoizedToStream(key.getActionLookupKey(), output, 4096);
+      return Arrays.copyOf(output.buffer, output.size);
+    } catch (SerializationException | RuntimeException e) {
+      throw new IOException("could not encode native action key", e);
+    }
   }
 
   /** A reason, rather than an unsafe generic serialization fallback, for unsupported values. */
@@ -210,6 +242,7 @@ final class ActionExecutionValuePageCodec {
         registry,
         ImmutableClassToInstanceMap.builder()
             .put(FileSystem.class, fileSystem)
+            .put(OptionsChecksumCache.class, ENCODE_ONLY_OPTIONS)
             .put(RootCodecDependencies.class, new RootCodecDependencies())
             .put(ArtifactSerializationContext.class, artifactContext)
             .build());

@@ -10,6 +10,9 @@ import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValueReference;
@@ -26,8 +29,12 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
@@ -58,8 +65,10 @@ import javax.annotation.Nullable;
 public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final Cleaner CLEANER = Cleaner.create();
   private static final AtomicLong NEXT_GENERATION = new AtomicLong();
+  private static final int MAX_NATIVE_KEY_BYTES = 4096;
   private final Services services;
   private final String commandId;
+  private final UUID runtimeEpoch = UUID.randomUUID();
   private final Map<ActionLookupData, Handle> current = new HashMap<>();
 
   public SkyWalkerActionValuePager(
@@ -124,6 +133,149 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   @Nullable
   public synchronized Handle find(ActionLookupData key) {
     return current.get(key);
+  }
+
+  /** One pager belongs to exactly one graph database/runtime session; reopen is not reuse proof. */
+  public UUID runtimeEpoch() {
+    return runtimeEpoch;
+  }
+
+  public GraphOwner graphOwner(long nodeIncarnation, long valueGeneration) {
+    return new GraphOwner(runtimeEpoch, nodeIncarnation, valueGeneration);
+  }
+
+  /**
+   * Drops only the named registration generation; delayed retirement cannot remove a replacement.
+   */
+  public synchronized boolean detachRegistration(ActionLookupData key, long expectedGeneration) {
+    Handle handle = current.get(key);
+    if (handle == null || handle.generation() != expectedGeneration) {
+      return false;
+    }
+    current.remove(key);
+    return true;
+  }
+
+  /**
+   * Commits payload ownership independently of its live handle. Publish the returned descriptor in
+   * the graph only after this future succeeds; retire it explicitly when that graph value is
+   * deleted.
+   */
+  public ListenableFuture<GraphRecord> retainForGraph(Handle handle, GraphOwner owner) {
+    if (handle.services != services || !runtimeEpoch.equals(owner.runtimeEpoch())) {
+      return Futures.immediateFailedFuture(new IOException("foreign action graph runtime"));
+    }
+    return services.graphOperation(
+        handle.durableReady(),
+        () -> {
+          GraphRecord record;
+          synchronized (handle) {
+            if (handle.closed || handle.candidate == null || handle.nativeKey == null) {
+              throw new IOException("action page retired before graph ownership");
+            }
+            record =
+                new GraphRecord(
+                    owner,
+                    handle.candidate,
+                    handle.nativeKey,
+                    Math.toIntExact(handle.encodedBytes));
+          }
+          services.store.retainGraphOwner(record);
+          return record;
+        });
+  }
+
+  /** Reconstitutes a cold handle after exact same-runtime graph identity and key validation. */
+  public ListenableFuture<Handle> restoreFromGraph(
+      ActionLookupData key, GraphOwner expectedOwner, GraphRecord descriptor) {
+    if (!runtimeEpoch.equals(expectedOwner.runtimeEpoch())
+        || !expectedOwner.equals(descriptor.owner())
+        || !commandId.equals(descriptor.candidate().key().snapshot())
+        || !services.codec.identity().equals(descriptor.candidate().key().codec())
+        || descriptor.encodedBytes() > services.maximumBytes) {
+      return Futures.immediateFailedFuture(
+          new IOException("action graph descriptor identity mismatch"));
+    }
+    return services.graphOperation(
+        Futures.immediateVoidFuture(),
+        () -> {
+          Digest nativeKey = nativeKeyBinding(services, key);
+          if (!nativeKey.equals(descriptor.nativeKey())) {
+            throw new IOException("action graph descriptor native key mismatch");
+          }
+          Candidate candidate = descriptor.candidate();
+          String semantic = candidate.key().semanticKey();
+          if (!semantic.startsWith("action-page:")) {
+            throw new IOException("invalid action graph payload generation");
+          }
+          long generation = Long.parseLong(semantic.substring("action-page:".length()));
+          if (generation <= 0 || !semantic.equals("action-page:" + generation)) {
+            throw new IOException("invalid action graph payload generation");
+          }
+          var pin = services.store.lookupGraphOwner(descriptor);
+          Handle restored = null;
+          try {
+            restored = new Handle(services, key, null, commandId, generation);
+            restored.nativeKey = nativeKey;
+            restored.binding = binding(candidate.key(), generation, nativeKey);
+            restored.validateBinding(candidate);
+            restored.candidate = candidate;
+            restored.encodedBytes = descriptor.encodedBytes();
+            restored.serializationPending = false;
+            restored.publishedToGraph = true;
+            restored.retention.attach(candidate.key(), pin::close);
+            synchronized (services.handles) {
+              // close() marks the service closed before taking this monitor for its snapshot.
+              // A racing restoration is either in that snapshot or fails without leaking a pin.
+              if (services.closed) {
+                throw new IOException("action pager closed during graph restoration");
+              }
+              services.handles.put(restored, Boolean.TRUE);
+            }
+            restored.durable.set(null);
+            return restored;
+          } catch (IOException | RuntimeException e) {
+            pin.close();
+            if (restored != null) {
+              restored.close();
+            }
+            throw e;
+          }
+        });
+  }
+
+  /** Graph deletion releases only its exact descriptor; active handle/reader pins remain valid. */
+  public ListenableFuture<Boolean> releaseFromGraph(GraphRecord descriptor) {
+    if (!runtimeEpoch.equals(descriptor.owner().runtimeEpoch())) {
+      return Futures.immediateFailedFuture(new IOException("foreign action graph runtime"));
+    }
+    return services.graphOperation(
+        Futures.immediateVoidFuture(),
+        () -> {
+          boolean removed = services.store.releaseGraphOwner(descriptor);
+          if (removed) {
+            services.store.remove(descriptor.candidate().key());
+          }
+          return removed;
+        });
+  }
+
+  private static Digest nativeKeyBinding(Services services, ActionLookupData key)
+      throws IOException {
+    return SqliteCompletionStore.digest(
+        services.codec.encodeKey(key, MAX_NATIVE_KEY_BYTES), List.of());
+  }
+
+  private static byte[] binding(CandidateKey key, long generation, Digest nativeKey) {
+    return ("SkyWalkerActionPayloadBindingV2\n"
+            + key.snapshot()
+            + "\n"
+            + generation
+            + "\n"
+            + key.codec()
+            + "\n"
+            + nativeKey.hex())
+        .getBytes(StandardCharsets.UTF_8);
   }
 
   /**
@@ -294,7 +446,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     private final ActionLookupData key;
     private final long generation;
     private final CandidateKey candidateKey;
-    private final byte[] binding;
+    @Nullable private byte[] binding;
+    @Nullable private Digest nativeKey;
     private final Retention retention;
     private final WeakReference<Handle> pressureReference;
     private final Cleaner.Cleanable cleanable;
@@ -313,7 +466,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     private Handle(
         Services services,
         ActionLookupData key,
-        ActionExecutionValue value,
+        @Nullable ActionExecutionValue value,
         String commandId,
         long generation) {
       this.services = services;
@@ -322,14 +475,6 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       this.resident = value;
       candidateKey =
           new CandidateKey("action-page:" + generation, commandId, services.codec.identity());
-      binding =
-          ("SkyWalkerActionPayloadBindingV1\n"
-                  + commandId
-                  + "\n"
-                  + generation
-                  + "\n"
-                  + services.codec.identity())
-              .getBytes(StandardCharsets.UTF_8);
       pressureReference = new WeakReference<>(this, services.collectedHandles);
       retention = new Retention(services, pressureReference);
       cleanable = CLEANER.register(this, retention);
@@ -467,6 +612,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         if (lease == null) {
           throw new IOException("action payload was removed before durable publication");
         }
+        Digest encodedKey = nativeKeyBinding(services, key);
+        byte[] bindingBytes = binding(candidateKey, generation, encodedKey);
         byte[] bytes = services.codec.encode(key, lease.value(), services.maximumBytes);
         services.serializations.incrementAndGet();
         synchronized (this) {
@@ -475,6 +622,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
           }
           serializationPending = false;
           encodedBytes = bytes.length;
+          nativeKey = encodedKey;
+          binding = bindingBytes;
           retention.setResidentBytes(encodedBytes);
         }
         try (var batch = services.store.newBatch()) {
@@ -482,7 +631,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
           var bindingDigest = batch.put(binding, List.of(valueDigest));
           var ready = batch.complete(candidateKey, valueDigest, bindingDigest);
           batch.commit();
-          if (!retention.attach(ready)) {
+          if (!retention.attach(ready.semanticReady().key(), ready::close)) {
             throw new IOException("action page retired during publication");
           }
           synchronized (this) {
@@ -508,15 +657,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       }
       // These per-read guards reject oversized records before JDBC fetches their payload. The
       // operation's shared reservation separately covers the actual arrays and decoder copy.
-      try (var certificate =
-          services.store.read(retained.certificate(), new ByteBudget(binding.length + 192L))) {
-        byte[] actual = new byte[certificate.bytes().remaining()];
-        certificate.bytes().get(actual);
-        if (!Arrays.equals(binding, actual)
-            || !certificate.children().equals(List.of(retained.value()))) {
-          throw new IOException("native action page binding mismatch");
-        }
-      }
+      validateBinding(retained);
       ActionExecutionValue decoded;
       try (var chunk =
           services.store.read(retained.value(), new ByteBudget(services.maximumBytes + 128L))) {
@@ -541,6 +682,19 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       services.deserializations.incrementAndGet();
       services.eligibilityChanged(this);
       completed.set(null);
+    }
+
+    private void validateBinding(Candidate retained) throws IOException {
+      byte[] expected = java.util.Objects.requireNonNull(binding);
+      try (var certificate =
+          services.store.read(retained.certificate(), new ByteBudget(expected.length + 192L))) {
+        byte[] actual = new byte[certificate.bytes().remaining()];
+        certificate.bytes().get(actual);
+        if (!Arrays.equals(expected, actual)
+            || !certificate.children().equals(List.of(retained.value()))) {
+          throw new IOException("native action page binding mismatch");
+        }
+      }
     }
 
     private void failed(boolean hydration, IOException failure) {
@@ -579,8 +733,13 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       if (pending != null) {
         pending.setException(failure);
       }
-      cleanable.clean();
+      synchronized (this) {
+        if (readers == 0) {
+          cleanable.clean();
+        }
+      }
       services.eligibilityChanged(this);
+      services.forgetIfClosed(this);
     }
   }
 
@@ -612,8 +771,12 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       }
       synchronized (handle) {
         handle.readers--;
+        if (handle.closed && handle.readers == 0) {
+          handle.cleanable.clean();
+        }
       }
       handle.services.eligibilityChanged(handle);
+      handle.services.forgetIfClosed(handle);
     }
   }
 
@@ -622,6 +785,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     private static final int PRESSURE_SWEEP_LIMIT = 32;
     private static final int CLEANUP_BATCH_LIMIT = 32;
     private static final int CLEANUP_QUEUE_LIMIT = 4096;
+    private static final int GRAPH_OPERATION_LIMIT = 32;
     final SqliteCompletionStore store;
     final ActionExecutionValuePageCodec codec;
     final Executor executor;
@@ -650,6 +814,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     final AtomicLong cleanupDroppedKeys = new AtomicLong();
     final AtomicLong cleanupFailures = new AtomicLong();
     final AtomicLong cleanupSchedulingFailures = new AtomicLong();
+    final AtomicInteger graphOperations = new AtomicInteger();
     private final ArrayDeque<CandidateKey> cleanupKeys = new ArrayDeque<>();
     // Guarded by cleanupKeys. This shares at most one executor slot with paging/pressure work.
     private boolean cleanupScheduled;
@@ -674,8 +839,79 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       this.buffers = buffers;
     }
 
+    <T> ListenableFuture<T> graphOperation(
+        ListenableFuture<Void> prerequisite, Callable<T> operation) {
+      if (closed) {
+        return Futures.immediateFailedFuture(new IOException("action pager is closed"));
+      }
+      if (graphOperations.incrementAndGet() > GRAPH_OPERATION_LIMIT) {
+        graphOperations.decrementAndGet();
+        return Futures.immediateFailedFuture(
+            new IOException("action graph operation capacity unavailable"));
+      }
+      SettableFuture<T> result = SettableFuture.create();
+      prerequisite.addListener(
+          () -> {
+            try {
+              Futures.getDone(prerequisite);
+              submitGraphOperation(operation, result);
+            } catch (ExecutionException | RuntimeException e) {
+              graphOperations.decrementAndGet();
+              result.setException(e);
+            }
+          },
+          MoreExecutors.directExecutor());
+      return Futures.nonCancellationPropagating(result);
+    }
+
+    private <T> void submitGraphOperation(Callable<T> operation, SettableFuture<T> result) {
+      if (closed) {
+        graphOperations.decrementAndGet();
+        result.setException(new IOException("action pager is closed"));
+        return;
+      }
+      long charge = operationCharge(maximumBytes);
+      var reservation = buffers.tryAcquire(charge);
+      if (reservation == null) {
+        buffers
+            .whenAvailable(charge)
+            .addListener(
+                () -> submitGraphOperation(operation, result), MoreExecutors.directExecutor());
+        return;
+      }
+      try {
+        executor.execute(
+            () -> {
+              try (reservation) {
+                if (closed) {
+                  throw new IOException("action pager is closed");
+                }
+                result.set(operation.call());
+              } catch (Exception e) {
+                result.setException(e);
+              } finally {
+                graphOperations.decrementAndGet();
+              }
+            });
+      } catch (RuntimeException e) {
+        reservation.close();
+        graphOperations.decrementAndGet();
+        result.setException(new IOException("action graph executor rejected work", e));
+      }
+    }
+
     boolean hasPressure() {
       return encodedResidentBytes.get() > encodedResidentTargetBytes;
+    }
+
+    void forgetIfClosed(Handle handle) {
+      synchronized (handles) {
+        synchronized (handle) {
+          if (handle.closed && handle.readers == 0) {
+            handles.remove(handle);
+          }
+        }
+      }
     }
 
     void eligibilityChanged(Handle handle) {
@@ -924,7 +1160,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final class Retention implements Runnable {
     private final Services services;
     private final WeakReference<Handle> pressureReference;
-    @Nullable private SqliteCompletionStore.ReadyResult retained;
+    @Nullable private CandidateKey retainedKey;
+    @Nullable private Runnable retained;
     private boolean released;
     private long residentBytes;
 
@@ -939,34 +1176,34 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       services.peakEncodedResidentBytes.accumulateAndGet(total, Math::max);
     }
 
-    synchronized boolean attach(SqliteCompletionStore.ReadyResult ready) {
+    synchronized boolean attach(CandidateKey key, Runnable releasePin) {
       if (released) {
-        release(ready);
+        releasePin.run();
+        services.enqueueCleanup(key);
         return false;
       }
-      retained = ready;
+      retainedKey = key;
+      retained = releasePin;
       return true;
     }
 
     @Override
     public void run() {
-      SqliteCompletionStore.ReadyResult ready;
+      Runnable releasePin;
+      CandidateKey key;
       synchronized (this) {
         released = true;
-        ready = retained;
+        releasePin = retained;
+        key = retainedKey;
         retained = null;
+        retainedKey = null;
         setResidentBytes(0);
       }
       services.removeCandidate(pressureReference);
-      if (ready != null) {
-        release(ready);
+      if (releasePin != null) {
+        releasePin.run();
+        services.enqueueCleanup(java.util.Objects.requireNonNull(key));
       }
-    }
-
-    private void release(SqliteCompletionStore.ReadyResult ready) {
-      CandidateKey key = ready.semanticReady().key();
-      ready.close();
-      services.enqueueCleanup(key);
     }
   }
 }

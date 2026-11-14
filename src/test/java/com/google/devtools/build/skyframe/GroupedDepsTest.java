@@ -22,7 +22,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
+import java.util.Set;
 import java.util.stream.IntStream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -31,13 +34,20 @@ import org.junit.runner.RunWith;
 @RunWith(TestParameterInjector.class)
 public final class GroupedDepsTest {
 
-  @TestParameter private boolean withHashSet;
+  private enum Storage {
+    ARRAY,
+    HASH_SET,
+    INVOCATION
+  }
+
+  @TestParameter private Storage storage;
 
   private GroupedDeps createEmpty() {
-    if (withHashSet) {
-      return new GroupedDeps.WithHashSet();
-    }
-    return new GroupedDeps();
+    return switch (storage) {
+      case ARRAY -> new GroupedDeps();
+      case HASH_SET -> new GroupedDeps.WithHashSet();
+      case INVOCATION -> new GroupedDeps.Invocation();
+    };
   }
 
   private static SkyKey key(String arg) {
@@ -228,6 +238,9 @@ public final class GroupedDepsTest {
     assertThat(deps.isEmpty()).isEqualTo(expectedGroups.isEmpty());
     assertThat(deps.numGroups()).isEqualTo(expectedGroups.size());
     assertThat(deps).containsExactlyElementsIn(expectedGroups).inOrder();
+    for (int i = 0; i < expectedGroups.size(); i++) {
+      assertThat(deps.getDepGroup(i)).containsExactlyElementsIn(expectedGroups.get(i)).inOrder();
+    }
 
     ImmutableList<SkyKey> expectedFlattened =
         ImmutableList.copyOf(Iterables.concat(expectedGroups));
@@ -252,6 +265,59 @@ public final class GroupedDepsTest {
         .containsExactlyElementsIn(deps.getAllElementsAsIterable())
         .inOrder();
     assertThat(GroupedDeps.decompress(compressed)).containsExactlyElementsIn(deps).inOrder();
+    assertThat(GroupedDeps.decompress(compressed)).isEqualTo(deps);
+    assertThat(deps).isEqualTo(GroupedDeps.decompress(compressed));
     assertThat(GroupedDeps.decompress(compressed)).isNotInstanceOf(GroupedDeps.WithHashSet.class);
+  }
+
+  @Test
+  public void randomRetirementPreservesRankedGroupsAndCollidingMembers() {
+    GroupedDeps actual = createEmpty();
+    GroupedDeps expected = new GroupedDeps();
+    ArrayList<SkyKey> live = new ArrayList<>();
+    Random random = new Random(1701);
+    for (int i = 0; i < 1024; i++) {
+      if (live.isEmpty() || random.nextBoolean()) {
+        ImmutableList.Builder<SkyKey> added = ImmutableList.builder();
+        for (int j = 0; j < 1 + i % 5; j++) {
+          SkyKey key = new CollidingKey(i + ":" + j);
+          added.add(key);
+          live.add(key);
+        }
+        ImmutableList<SkyKey> group = added.build();
+        actual.appendGroup(group);
+        expected.appendGroup(group);
+      } else {
+        Set<SkyKey> removed = ImmutableSet.of(live.remove(random.nextInt(live.size())));
+        actual.remove(removed);
+        expected.remove(removed);
+      }
+      assertThat(actual).isEqualTo(expected);
+      assertThat(expected).isEqualTo(actual);
+      if (expected.numGroups() != 0) {
+        int rank = random.nextInt(expected.numGroups());
+        assertThat(actual.getDepGroup(rank))
+            .containsExactlyElementsIn(expected.getDepGroup(rank))
+            .inOrder();
+      }
+    }
+    checkCompression(actual);
+    actual.remove(ImmutableSet.copyOf(live));
+    assertThat(actual.numGroups()).isEqualTo(0);
+    assertThat(actual.numElements()).isEqualTo(0);
+    actual.appendSingleton(key("after-retirement"));
+    assertThat(actual.getDepGroup(0)).containsExactly(key("after-retirement"));
+  }
+
+  private record CollidingKey(String name) implements SkyKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.FOR_TESTING;
+    }
+
+    @Override
+    public int hashCode() {
+      return 1;
+    }
   }
 }

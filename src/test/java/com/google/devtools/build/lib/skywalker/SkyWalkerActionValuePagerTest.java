@@ -6,6 +6,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
@@ -16,6 +17,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
@@ -23,6 +25,12 @@ import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.ActionTemplateExpansionValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.InMemoryGraph;
@@ -30,11 +38,13 @@ import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.QueryableGraph;
 import com.google.devtools.build.skyframe.RetainedGraphInventory;
 import com.google.devtools.build.skyframe.SkyValueReference;
+import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +52,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -119,6 +130,396 @@ public final class SkyWalkerActionValuePagerTest {
             .isNotSameInstanceAs(decodedArtifact);
       }
     }
+  }
+
+  @Test(timeout = 60000)
+  public void graphDescriptorRestoresOrdinaryAndTreeValuesAfterOriginalClosureIsCollected()
+      throws Exception {
+    for (boolean tree : List.of(false, true)) {
+      CollectedGraphPage page = retainAndForget(tree);
+      for (WeakReference<?> original : page.original()) {
+        GcFinalization.awaitClear(original);
+      }
+      GcFinalization.awaitDone(() -> store.pinCountForTesting() == 0);
+      executor.runAll();
+      assertThat(store.remove(page.descriptor().candidate().key())).isFalse();
+      assertThat(store.collectGarbage()).isEqualTo(0);
+      var restoring = pager.restoreFromGraph(KEY, page.descriptor().owner(), page.descriptor());
+      assertThat(restoring.isDone()).isFalse();
+      executor.runAll();
+      var handle = restoring.get(1, TimeUnit.SECONDS);
+      assertThat(handle.isResident()).isFalse();
+      var loading = handle.requestResident();
+      executor.runAll();
+      loading.get(1, TimeUnit.SECONDS);
+      try (var lease = handle.acquireResident()) {
+        if (tree) {
+          assertThat(lease.value().getAllTreeArtifactValues()).hasSize(1);
+          var entry = lease.value().getAllTreeArtifactValues().entrySet().iterator().next();
+          assertThat(((DerivedArtifact) entry.getKey()).getGeneratingActionKey()).isEqualTo(KEY);
+          assertThat(entry.getValue().getChildValues()).hasSize(1);
+          assertThat(entry.getValue().getChildValues().keySet().iterator().next().getParent())
+              .isSameInstanceAs(entry.getKey());
+        } else {
+          assertThat(lease.value()).isEqualTo(value(KEY, 2));
+        }
+      }
+      handle.close();
+      var release = pager.releaseFromGraph(page.descriptor());
+      executor.runAll();
+      assertThat(release.get(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(store.lookup(page.descriptor().candidate().key())).isEmpty();
+      store.collectGarbage();
+    }
+  }
+
+  @Test
+  public void graphRestoreRejectsWrongKeyEpochGenerationCodecAndDigests() throws Exception {
+    var handle = published(value(KEY, 1));
+    GraphRecord descriptor = retain(handle, 31, 2);
+    var wrongOwner = new GraphOwner(UUID.randomUUID(), 31, 2);
+    assertRestoreFails(otherKey(), descriptor.owner(), descriptor);
+    assertRestoreFails(
+        ActionLookupData.createUnshareable(KEY.getActionLookupKey(), 0),
+        descriptor.owner(),
+        descriptor);
+    assertRestoreFails(KEY, wrongOwner, descriptor);
+    assertRestoreFails(KEY, pager.graphOwner(31, 3), descriptor);
+    assertRestoreFails(
+        KEY,
+        descriptor.owner(),
+        new GraphRecord(
+            descriptor.owner(),
+            new Candidate(
+                new CandidateKey(
+                    descriptor.candidate().key().semanticKey(),
+                    descriptor.candidate().key().snapshot(),
+                    "wrong-codec"),
+                descriptor.candidate().value(),
+                descriptor.candidate().certificate()),
+            descriptor.nativeKey(),
+            descriptor.encodedBytes()));
+    assertRestoreFails(
+        KEY,
+        descriptor.owner(),
+        new GraphRecord(
+            descriptor.owner(),
+            new Candidate(
+                descriptor.candidate().key(),
+                new Digest("ff".repeat(32)),
+                descriptor.candidate().certificate()),
+            descriptor.nativeKey(),
+            descriptor.encodedBytes()));
+    assertRestoreFails(
+        KEY,
+        descriptor.owner(),
+        new GraphRecord(
+            descriptor.owner(),
+            descriptor.candidate(),
+            new Digest("ee".repeat(32)),
+            descriptor.encodedBytes()));
+    assertThat(store.pinCountForTesting()).isEqualTo(1);
+  }
+
+  @Test
+  public void configuredActionBindingPreservesConfigurationPlatformAndTransitionWithoutCache()
+      throws Exception {
+    var configuration = BuildConfigurationKey.create(BuildOptions.of(ImmutableMap.of()));
+    var owner =
+        ConfiguredTargetKey.builder()
+            .setLabel(KEY.getActionLookupKey().getLabel())
+            .setConfigurationKey(configuration)
+            .setExecutionPlatformLabel(Label.parseCanonicalUnchecked("//platform:one"))
+            .setShouldApplyRuleTransition(false)
+            .build();
+    var key = ActionLookupData.create(owner, 3);
+    var handle = pager.register(key, value(key, 1));
+    handle.graphPublished(key, IntVersion.of(1));
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    GraphRecord descriptor = retain(handle, 33, 1);
+    assertRestoreFails(
+        ActionLookupData.create(
+            owner.toBuilder()
+                .setExecutionPlatformLabel(Label.parseCanonicalUnchecked("//platform:two"))
+                .build(),
+            3),
+        descriptor.owner(),
+        descriptor);
+    assertRestoreFails(
+        ActionLookupData.create(owner.toBuilder().setShouldApplyRuleTransition(true).build(), 3),
+        descriptor.owner(),
+        descriptor);
+    var otherConfiguration =
+        BuildConfigurationKey.create(
+            BuildOptions.of(
+                ImmutableMap.of(Label.parseCanonicalUnchecked("//flags:mode"), "changed")));
+    assertRestoreFails(
+        ActionLookupData.create(
+            owner.toBuilder().setConfigurationKey(otherConfiguration).build(), 3),
+        descriptor.owner(),
+        descriptor);
+    var restoring = pager.restoreFromGraph(key, descriptor.owner(), descriptor);
+    executor.runAll();
+    var restored = restoring.get(1, TimeUnit.SECONDS);
+    var ready = restored.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var lease = restored.acquireResident()) {
+      assertThat(lease.value()).isEqualTo(value(key, 1));
+    }
+    restored.close();
+  }
+
+  @Test
+  public void delayedOldCleanupCannotDeleteReplacementAndReaderPinsSurviveGraphRelease()
+      throws Exception {
+    var old = published(value(KEY, 1));
+    GraphRecord oldDescriptor = retain(old, 40, 1);
+    var reader = old.acquireResident();
+    var replacement = published(value(KEY, 2));
+    GraphRecord replacementDescriptor = retain(replacement, 40, 2);
+    assertThat(pager.detachRegistration(KEY, old.generation())).isFalse();
+    assertThat(pager.find(KEY)).isSameInstanceAs(replacement);
+    old.close();
+    var release = pager.releaseFromGraph(oldDescriptor);
+    executor.runAll();
+    assertThat(release.get(1, TimeUnit.SECONDS)).isTrue();
+    assertThat(reader.value().getAllFileValues()).hasSize(1);
+    assertThat(store.remove(oldDescriptor.candidate().key())).isFalse();
+    try (var ignored = store.lookupGraphOwner(replacementDescriptor)) {
+      assertThat(store.pinCountForTesting()).isEqualTo(3);
+    }
+    reader.close();
+    executor.runAll();
+    assertThat(store.lookup(oldDescriptor.candidate().key())).isEmpty();
+    assertThat(pager.find(KEY)).isSameInstanceAs(replacement);
+    var delayed = pager.releaseFromGraph(oldDescriptor);
+    executor.runAll();
+    assertThat(delayed.get(1, TimeUnit.SECONDS)).isFalse();
+    try (var lease = replacement.acquireResident()) {
+      assertThat(lease.value().getAllFileValues()).hasSize(2);
+    }
+    assertThat(store.remove(replacementDescriptor.candidate().key())).isFalse();
+  }
+
+  @Test
+  public void failedGraphPublicationCannotAuthorizeDescriptorAndCanRetryExactIdentity()
+      throws Exception {
+    for (var point : SqliteCompletionStore.GraphOwnerCommitPoint.values()) {
+      var handle = published(value(KEY, 1));
+      GraphOwner owner = pager.graphOwner(50 + point.ordinal(), 1);
+      store.setGraphOwnerCommitHookForTesting(
+          reached -> {
+            if (reached == point) {
+              throw new IllegalStateException("injected graph publication failure");
+            }
+          });
+      var failed = pager.retainForGraph(handle, owner);
+      executor.runAll();
+      assertThrows(ExecutionException.class, () -> failed.get(1, TimeUnit.SECONDS));
+      store.setGraphOwnerCommitHookForTesting(unused -> {});
+      var retry = pager.retainForGraph(handle, owner);
+      executor.runAll();
+      GraphRecord descriptor = retry.get(1, TimeUnit.SECONDS);
+      try (var ignored = store.lookupGraphOwner(descriptor)) {
+        assertThat(store.remove(descriptor.candidate().key())).isFalse();
+      }
+      handle.close();
+      var release = pager.releaseFromGraph(descriptor);
+      executor.runAll();
+      assertThat(release.get(1, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void oneThousandGraphPagesKeepOnlyTwoLiveHandlesAndPins() throws Exception {
+    var owners = new ArrayList<GraphRecord>();
+    for (int first = 0; first < 1024; first += 2) {
+      var window = new ArrayList<SkyWalkerActionValuePager.Handle>();
+      for (int index = first; index < first + 2; index++) {
+        var key = ActionLookupData.create(KEY.getActionLookupKey(), index);
+        var handle = pager.register(key, value(key, 1));
+        handle.graphPublished(key, IntVersion.of(1));
+        window.add(handle);
+      }
+      executor.runAll();
+      for (var handle : window) {
+        owners.add(retain(handle, handle.key().getActionIndex(), 1));
+      }
+      assertThat(pager.snapshot().registeredHandles()).isAtMost(2);
+      assertThat(store.pinCountForTesting()).isEqualTo(2);
+      for (var handle : window) {
+        assertThat(pager.detachRegistration(handle.key(), handle.generation())).isTrue();
+        handle.close();
+      }
+      executor.runAll();
+      assertThat(pager.snapshot().registeredHandles()).isEqualTo(0);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+    }
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var statement = db.createStatement();
+        var count = statement.executeQuery("SELECT count(*) FROM graph_owners")) {
+      assertThat(count.next()).isTrue();
+      assertThat(count.getInt(1)).isEqualTo(1024);
+    }
+    // The test owns all descriptors to audit persistence; the pager keeps no corresponding map.
+    for (GraphRecord owner : owners) {
+      var release = pager.releaseFromGraph(owner);
+      executor.runAll();
+      assertThat(release.get(1, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThat(pager.snapshot().peakBufferBytes()).isAtMost(BUFFER_LIMIT);
+  }
+
+  @Test
+  public void graphOperationsAreDeferredAndTheirWaitingAdmissionIsBounded() throws Exception {
+    var handle = pager.register(KEY, value(KEY, 1));
+    var operations =
+        new ArrayList<com.google.common.util.concurrent.ListenableFuture<GraphRecord>>();
+    for (int i = 0; i < 32; i++) {
+      operations.add(pager.retainForGraph(handle, pager.graphOwner(100 + i, 1)));
+    }
+    for (var pending : operations) {
+      assertThat(pending.isDone()).isFalse();
+    }
+    assertThat(executor.size()).isEqualTo(1);
+    var rejected = pager.retainForGraph(handle, pager.graphOwner(999, 1));
+    assertThrows(ExecutionException.class, () -> rejected.get(1, TimeUnit.SECONDS));
+    executor.runAll();
+    for (var accepted : operations) {
+      assertThat(accepted.get(1, TimeUnit.SECONDS)).isNotNull();
+    }
+    assertThat(store.pinCountForTesting()).isEqualTo(1);
+  }
+
+  @Test(timeout = 60000)
+  public void graphOwnershipAndRestoreRunOnTheSuppliedIoWorker() throws Exception {
+    pager.close();
+    executor.runAll();
+    ThreadPoolExecutor io = boundedExecutor();
+    CountDownLatch releaseWorker = new CountDownLatch(1);
+    try {
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "graph-worker", PAGE_LIMIT, BUFFER_LIMIT);
+      var handle = publishOnAsyncExecutor(0);
+      var publicationThread = new AtomicReference<String>();
+      store.setGraphOwnerCommitHookForTesting(
+          point -> publicationThread.set(Thread.currentThread().getName()));
+      blockWorker(io, releaseWorker);
+      var owner = pager.graphOwner(80, 1);
+      var retaining = pager.retainForGraph(handle, owner);
+      assertThat(retaining.isDone()).isFalse();
+      assertThat(publicationThread.get()).isNull();
+      releaseWorker.countDown();
+      GraphRecord descriptor = retaining.get(30, TimeUnit.SECONDS);
+      assertThat(publicationThread.get()).isEqualTo("pager-test-io");
+      handle.close();
+      var restored = pager.restoreFromGraph(KEY, owner, descriptor).get(30, TimeUnit.SECONDS);
+      restored.requestResident().get(30, TimeUnit.SECONDS);
+      try (var lease = restored.acquireResident()) {
+        assertThat(lease.value()).isEqualTo(value(KEY, 1));
+      }
+      restored.close();
+      assertThat(pager.releaseFromGraph(descriptor).get(30, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      releaseWorker.countDown();
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void inFlightGraphRestoreCannotEscapePagerShutdownSnapshot() throws Exception {
+    pager.close();
+    executor.runAll();
+    ThreadPoolExecutor io = boundedExecutor();
+    try {
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "restore-close", PAGE_LIMIT, BUFFER_LIMIT);
+      var worker = new AtomicReference<Thread>();
+      store.setGraphOwnerCommitHookForTesting(point -> worker.set(Thread.currentThread()));
+      var handle = publishOnAsyncExecutor(0);
+      GraphOwner owner = pager.graphOwner(90, 1);
+      GraphRecord descriptor = pager.retainForGraph(handle, owner).get(30, TimeUnit.SECONDS);
+      assertThat(pager.detachRegistration(KEY, handle.generation())).isTrue();
+      handle.close();
+      io.submit(() -> {}).get(30, TimeUnit.SECONDS);
+      com.google.common.util.concurrent.ListenableFuture<SkyWalkerActionValuePager.Handle>
+          restoring;
+      synchronized (store) {
+        restoring = pager.restoreFromGraph(KEY, owner, descriptor);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        // Stop the worker inside restore, after its initial service-state check and key encoding.
+        while (worker.get().getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+          Thread.sleep(1);
+        }
+        assertThat(worker.get().getState()).isEqualTo(Thread.State.BLOCKED);
+        pager.close();
+      }
+      assertThrows(ExecutionException.class, () -> restoring.get(30, TimeUnit.SECONDS));
+      io.submit(() -> {}).get(30, TimeUnit.SECONDS);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+      assertThat(pager.snapshot().registeredHandles()).isEqualTo(0);
+      // Shutdown leaves the durable graph owner intact for explicit graph-store retirement.
+      try (var retained = store.lookupGraphOwner(descriptor)) {
+        assertThat(retained.candidate()).isEqualTo(descriptor.candidate());
+      }
+      assertThat(store.releaseGraphOwner(descriptor)).isTrue();
+      assertThat(store.remove(descriptor.candidate().key())).isTrue();
+    } finally {
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  private record CollectedGraphPage(GraphRecord descriptor, List<WeakReference<?>> original) {}
+
+  private CollectedGraphPage retainAndForget(boolean tree) throws Exception {
+    ActionExecutionValue original;
+    if (tree) {
+      var parent = treeOutput(KEY, "graph-tree");
+      original =
+          treeValue(
+              parent,
+              TreeArtifactValue.newBuilder(parent)
+                  .putChild(TreeFileArtifact.createTreeOutput(parent, "child"), metadata(5))
+                  .build());
+    } else {
+      original = value(KEY, 2);
+    }
+    var handle = published(original);
+    GraphRecord descriptor = retain(handle, tree ? 2 : 1, 1);
+    var refs = new ArrayList<WeakReference<?>>();
+    refs.add(new WeakReference<>(handle));
+    refs.add(new WeakReference<>(original));
+    for (var artifact : original.getAllFileValues().keySet()) {
+      refs.add(new WeakReference<>(artifact));
+    }
+    for (var entry : original.getAllTreeArtifactValues().entrySet()) {
+      refs.add(new WeakReference<>(entry.getKey()));
+      refs.add(new WeakReference<>(entry.getValue()));
+    }
+    assertThat(pager.detachRegistration(KEY, handle.generation())).isTrue();
+    return new CollectedGraphPage(descriptor, refs);
+  }
+
+  private GraphRecord retain(SkyWalkerActionValuePager.Handle handle, long node, long generation)
+      throws Exception {
+    var future = pager.retainForGraph(handle, pager.graphOwner(node, generation));
+    executor.runAll();
+    return future.get(1, TimeUnit.SECONDS);
+  }
+
+  private void assertRestoreFails(ActionLookupData key, GraphOwner expected, GraphRecord descriptor)
+      throws Exception {
+    var future = pager.restoreFromGraph(key, expected, descriptor);
+    executor.runAll();
+    assertThrows(ExecutionException.class, () -> future.get(1, TimeUnit.SECONDS));
   }
 
   @Test

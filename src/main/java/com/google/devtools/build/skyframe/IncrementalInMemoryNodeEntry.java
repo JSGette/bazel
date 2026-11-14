@@ -482,7 +482,10 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
     checkState(!isDone(), "temporary shouldn't be done: %s", this);
     if (directDeps == null) {
       // Initialize lazily, to save a little memory.
-      directDeps = newGroupedDeps();
+      directDeps =
+          getKey() instanceof InvocationControllerKey
+              ? new GroupedDeps.Invocation()
+              : newGroupedDeps();
     }
     return (GroupedDeps) directDeps;
   }
@@ -501,21 +504,11 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
             && getLifecycleState() == LifecycleState.REBUILDING,
         "Invocation retirement requires a fresh rebuilding root");
     GroupedDeps old = getTemporaryDirectDeps();
-    checkState(old.toSet().containsAll(completed), "Retirement of undeclared invocation child");
-    GroupedDeps compacted = newGroupedDeps();
-    for (List<SkyKey> group : old) {
-      ArrayList<SkyKey> remaining = new ArrayList<>();
-      for (SkyKey child : group) {
-        if (!completed.contains(child)) {
-          remaining.add(child);
-        }
-      }
-      if (!remaining.isEmpty()) {
-        compacted.appendGroup(remaining);
-      }
-    }
+    checkState(old instanceof GroupedDeps.Invocation, "Invocation dependency storage required");
+    checkState(
+        completed.stream().allMatch(old::contains), "Retirement of undeclared invocation child");
     dirtyBuildingState.retireInvocationSignals(completed.size());
-    directDeps = compacted;
+    old.remove(completed);
   }
 
   @Override

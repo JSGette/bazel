@@ -1273,6 +1273,163 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void growingSemanticPrefixDoesNotMultiplyRetirementWork(
+      @TestParameter({"128", "512", "2048"}) int count, @TestParameter boolean diskBackend)
+      throws Exception {
+    try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
+      DiskController controller = new DiskController(ledger.id, ledger, 2);
+      AtomicInteger hashes = new AtomicInteger();
+      AtomicInteger encodes = new AtomicInteger();
+      if (diskBackend) {
+        disk.close();
+        path = temporaryFolder.getRoot().toPath().resolve("growing-invocation.sqlite");
+        disk =
+            new DiskBackedProcessableGraph(
+                path,
+                new InvocationCodec(controller, hashes, encodes),
+                LIMITS,
+                new GrowthLimits(3, count + 2, count + 2, 2, 2, 32L * count + 128));
+        graph = disk;
+      } else {
+        graph = InMemoryGraph.create(/* usePooledInterning= */ false);
+      }
+      GraphTester tester = new GraphTester();
+      SettableFuture<Void> blocked = SettableFuture.create();
+      SkyKey slow = key("growing-blocked");
+      tester
+          .getOrCreate(slow)
+          .setBuilder(
+              (unused, env) -> {
+                if (!blocked.isDone()) {
+                  env.dependOnFuture(Futures.nonCancellationPropagating(blocked));
+                  return null;
+                }
+                return new StringValue("released");
+              });
+      List<SkyKey> semantic = new ArrayList<>();
+      List<SkyKey> completion = new ArrayList<>();
+      for (int i = 0; i < count; i++) {
+        SkyKey dependency = new CountingSemanticKey("s" + i, hashes);
+        semantic.add(dependency);
+        tester.set(dependency, new StringValue("semantic"));
+        SkyKey fast = key("growing-fast-" + i);
+        completion.add(fast);
+        boolean last = i == count - 1;
+        tester
+            .getOrCreate(fast)
+            .setBuilder(
+                (unused, env) -> {
+                  assertThat(blocked.isDone()).isFalse();
+                  if (last) {
+                    assertThat(ledger.records.get()).isEqualTo(count - 1);
+                    blocked.set(null);
+                  }
+                  return new StringValue("fast");
+                });
+      }
+      AtomicReference<GroupedDeps> escaped = new AtomicReference<>();
+      tester
+          .getOrCreate(controller)
+          .setBuilder(
+              (unused, env) -> {
+                var states = env.getState(ClassToInstanceMapSkyKeyComputeState::new);
+                PartialReevaluationMailbox.from(states).getMail();
+                GrowingCursor cursor = states.getInstance(GrowingCursor.class, GrowingCursor::new);
+                if (diskBackend && escaped.compareAndSet(null, env.getTemporaryDirectDeps())) {
+                  assertThrows(
+                      UnsupportedOperationException.class,
+                      () -> escaped.get().appendSingleton(key("bypass")));
+                  assertThrows(
+                      UnsupportedOperationException.class,
+                      () -> escaped.get().remove(Set.of(slow)));
+                }
+                if (!cursor.slowDone) {
+                  cursor.slowDone = env.requestInvocationCompletion(slow);
+                }
+                while (cursor.next < count) {
+                  if (!cursor.admitted) {
+                    if (env.getValue(semantic.get(cursor.next)) == null) {
+                      return null;
+                    }
+                    cursor.admitted = true;
+                  }
+                  if (!env.requestInvocationCompletion(completion.get(cursor.next))) {
+                    return null;
+                  }
+                  cursor.admitted = false;
+                  cursor.next++;
+                }
+                return cursor.slowDone ? new StringValue("growing complete") : null;
+              });
+      hashes.set(0);
+      encodes.set(0);
+      EvaluationResult<SkyValue> result = evaluateInvocation(controller, evaluator(tester, 1));
+      // Count actual key/index work through the evaluator, including dependency-view acquisition.
+      // The old per-receipt copies/rehashes exceed this linear budget at 512 and 2048 children.
+      assertThat(hashes.get()).isAtMost(300 * count);
+      assertThat(encodes.get()).isAtMost(50 * count);
+      assertThat(result.hasError()).isFalse();
+      assertThat(result.get(controller)).isEqualTo(new StringValue("growing complete"));
+      assertThat(ledger.records.get()).isEqualTo(count + 1);
+      assertThat(graph.get(null, Reason.OTHER, controller).getDirectDeps())
+          .containsExactlyElementsIn(semantic)
+          .inOrder();
+      for (SkyKey child : completion) {
+        assertThat(graph.get(null, Reason.OTHER, child).getReverseDepsForDoneEntry()).isEmpty();
+      }
+      for (SkyKey child : semantic) {
+        assertThat(graph.get(null, Reason.OTHER, child).getReverseDepsForDoneEntry())
+            .containsExactly(controller);
+      }
+      assertThat(
+              graph
+                  .get(null, Reason.OTHER, semantic.getFirst())
+                  .markDirty(DirtyType.CHANGE)
+                  .getReverseDepsUnsafe())
+          .containsExactly(controller);
+      if (diskBackend) {
+        assertThrows(
+            DiskBackedProcessableGraph.StaleEntryException.class,
+            () -> escaped.get().numElements());
+        assertThat(disk.snapshot().capacityRejections()).isEqualTo(0);
+        assertThat(disk.snapshot().peakActiveDelegates()).isAtMost(3);
+      }
+    }
+  }
+
+  private static final class GrowingCursor implements SkyKeyComputeState {
+    int next;
+    boolean admitted;
+    boolean slowDone;
+  }
+
+  private static final class CountingSemanticKey implements SkyKey {
+    final String name;
+    final AtomicInteger hashes;
+
+    CountingSemanticKey(String name, AtomicInteger hashes) {
+      this.name = name;
+      this.hashes = hashes;
+    }
+
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.FOR_TESTING;
+    }
+
+    @Override
+    public int hashCode() {
+      hashes.incrementAndGet();
+      return name.hashCode();
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return other instanceof CountingSemanticKey key && name.equals(key.name);
+    }
+  }
+
+  @Test
   public void failedInvocationRetirementCannotCertifyReusableGraph() throws Exception {
     try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
       DiskController controller = new DiskController(ledger.id, ledger, 1);
@@ -1422,14 +1579,27 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     public SkyFunctionName functionName() {
       return SkyFunctionName.FOR_TESTING;
     }
+
+    @Override
+    public boolean isCompletionOnlyDependency(SkyKey key) {
+      return !(key instanceof CountingSemanticKey);
+    }
   }
 
   /** One live invocation identity only: deliberately no production key codec or restart claim. */
   private static final class InvocationCodec extends TestCodec {
     private final DiskController controller;
+    private final AtomicInteger semanticHashes;
+    private final AtomicInteger semanticEncodes;
 
     InvocationCodec(DiskController controller) {
+      this(controller, new AtomicInteger(), new AtomicInteger());
+    }
+
+    InvocationCodec(DiskController controller, AtomicInteger hashes, AtomicInteger encodes) {
       this.controller = controller;
+      this.semanticHashes = hashes;
+      this.semanticEncodes = encodes;
     }
 
     @Override
@@ -1439,6 +1609,12 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
 
     @Override
     public byte[] encodeKey(SkyKey key, int limit) throws IOException {
+      if (key instanceof CountingSemanticKey semantic) {
+        semanticEncodes.incrementAndGet();
+        byte[] bytes = semantic.name.getBytes(UTF_8);
+        return TestCodec.bounded(
+            ByteBuffer.allocate(bytes.length + 1).put((byte) 5).put(bytes).array(), limit);
+      }
       if (key.equals(controller)) {
         if (limit < 17) {
           throw new IOException("Invocation key exceeds limit");
@@ -1455,6 +1631,10 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
 
     @Override
     public SkyKey decodeKey(byte[] bytes) throws IOException {
+      if (bytes.length > 1 && bytes[0] == 5) {
+        return new CountingSemanticKey(
+            new String(bytes, 1, bytes.length - 1, UTF_8), semanticHashes);
+      }
       if (bytes.length != 0 && bytes[0] == 4) {
         if (!Arrays.equals(bytes, encodeKey(controller, 17))) {
           throw new IOException("Foreign invocation identity");

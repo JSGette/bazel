@@ -119,8 +119,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
    * Hard structural limits, separate from encoded buffer reservations. Edge slots/key bytes are
    * cumulative for a resident incarnation: ordinary removals do not return credit while native
    * backing arrays can still retain their capacity. Successful invocation dependency retirement
-   * replaces its grouped container and returns only that container's direct-edge credits. These
-   * limits do not measure Java object sizes.
+   * frees indexed members and empty groups and returns only their direct-edge credits. These limits
+   * do not measure Java object sizes.
    */
   public record GrowthLimits(
       int activeDelegates,
@@ -932,6 +932,14 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
             "Reference-valued graph records are outside this prototype codec scope");
       }
       admitGrowth(entry, method.getName(), arguments);
+      long retiredKeyBytes = 0;
+      int groupsBeforeRetirement = 0;
+      if (method.getName().equals("retireInvocationDependencies")) {
+        groupsBeforeRetirement = entry.getTemporaryDirectDeps().numGroups();
+        for (SkyKey child : (Set<SkyKey>) arguments[0]) {
+          retiredKeyBytes += keyBytes(child).length;
+        }
+      }
       try {
         invocationStarted = true;
         result = method.invoke(entry, arguments);
@@ -939,21 +947,39 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         throw e.getCause();
       }
       if (method.getName().equals("retireInvocationDependencies")) {
-        // Native retirement has now validated the invocation, removed its acknowledged signals,
-        // and replaced the old GroupedDeps backing storage. Ordinary dependency removals do not
-        // provide that capacity-release guarantee and must retain their cumulative charges.
-        reclaimCompactedInvocationDependencies(entry);
+        // Native retirement has now validated the invocation and freed the removed members and
+        // empty groups. Ordinary removals retain their conservative cumulative charges.
+        entry.admittedDirectDeps -= ((Set<?>) arguments[0]).size();
+        entry.admittedGroups -= groupsBeforeRetirement - entry.getTemporaryDirectDeps().numGroups();
+        entry.admittedDirectEdgeKeyBytes -= retiredKeyBytes;
+        entry.admittedEdgeKeyBytes -= retiredKeyBytes;
       }
       if (method.getName().equals("getTemporaryDirectDeps")) {
-        // Native readers require grouped metadata, not a mutable alias that can grow the stored
-        // delegate outside this boundary. Preserve the skip-prefetch lookup representation.
-        GroupedDeps source = (GroupedDeps) result;
-        GroupedDeps snapshot =
-            key.skipsBatchPrefetch() ? new GroupedDeps.WithHashSet() : new GroupedDeps();
-        for (int group = 0; group < source.numGroups(); group++) {
-          snapshot.appendGroup(source.getDepGroup(group));
+        if (key instanceof InvocationControllerKey) {
+          // Reads must not copy an ever-growing semantic prefix on every partial activation.
+          // The view owns no native delegate, rejects a retired generation, and cannot mutate
+          // storage or bypass reservations. Individual groups are copied only when requested.
+          WeakReference<NativeEntry> expected = new WeakReference<>(entry);
+          result =
+              GroupedDeps.readOnlyView(
+                  this,
+                  () -> {
+                    checkOpen();
+                    NativeEntry current = active.get(id);
+                    if (current == null || current != expected.get()) {
+                      throw new StaleEntryException(id);
+                    }
+                    return current.getTemporaryDirectDeps();
+                  });
+        } else {
+          GroupedDeps source = (GroupedDeps) result;
+          GroupedDeps snapshot =
+              key.skipsBatchPrefetch() ? new GroupedDeps.WithHashSet() : new GroupedDeps();
+          for (List<SkyKey> group : source) {
+            snapshot.appendGroup(group);
+          }
+          result = snapshot;
         }
-        result = snapshot;
       }
       if (entry.isDone()) {
         if (row.state() != DONE || changesDoneRecord(method.getName(), arguments)) {
@@ -1014,21 +1040,6 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       throw new CapacityException(
           "Native graph " + component + " limit exceeded: " + requested + " > " + maximum);
     }
-  }
-
-  private void reclaimCompactedInvocationDependencies(NativeEntry entry) throws IOException {
-    GroupedDeps compacted = entry.getTemporaryDirectDeps();
-    long directKeyBytes = 0;
-    for (SkyKey child : compacted.getAllElementsAsIterable()) {
-      directKeyBytes += keyBytes(child).length;
-    }
-    // Keep reverse-edge and pending reverse-operation charges: retirement only compacts direct
-    // dependencies. Calculate every replacement before changing any accounting field.
-    long otherKeyBytes = entry.admittedEdgeKeyBytes - entry.admittedDirectEdgeKeyBytes;
-    entry.admittedDirectDeps = compacted.numElements();
-    entry.admittedGroups = compacted.numGroups();
-    entry.admittedDirectEdgeKeyBytes = directKeyBytes;
-    entry.admittedEdgeKeyBytes = otherKeyBytes + directKeyBytes;
   }
 
   /** Checks all proposed growth before changing counters or calling a native mutation. */

@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.skyframe.serialization.autocodec.Serializat
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Target;
 import java.util.AbstractCollection;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -34,7 +35,11 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
+import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Supplier;
 import org.checkerframework.framework.qual.DefaultQualifierInHierarchy;
 import org.checkerframework.framework.qual.LiteralKind;
 import org.checkerframework.framework.qual.QualifierForLiterals;
@@ -499,9 +504,7 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
       return false;
     }
     // Fast paths for inequality.
-    if (this.size != that.size
-        || this.elements.size() != that.elements.size()
-        || this.numGroups() != that.numGroups()) {
+    if (this.numElements() != that.numElements() || this.numGroups() != that.numGroups()) {
       return false;
     }
     // We must check the deps, ignoring the ordering of deps in the same group.
@@ -542,6 +545,548 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
   @Override
   public Iterator<List<SkyKey>> iterator() {
     return new GroupedIterator();
+  }
+
+  /**
+   * Invocation-only storage. Removing a completion frees its member and, when empty, its group.
+   * Semantic groups are never copied. The ranked AVL tree supports indexed group reads in O(log G)
+   * and the node-based hash index has no peak-sized bucket array to retain after retirement.
+   */
+  public static final class Invocation extends GroupedDeps {
+    private static final class Member {
+      final SkyKey key;
+      final Group group;
+      Member previous;
+      Member next;
+      Member hashPrevious;
+      Member hashNext;
+
+      Member(SkyKey key, Group group) {
+        this.key = key;
+        this.group = group;
+      }
+    }
+
+    private static final class Group {
+      final long id;
+      Group left;
+      Group right;
+      Group previous;
+      Group next;
+      int height = 1;
+      int groups = 1;
+      int size;
+      Member first;
+      Member last;
+
+      Group(long id) {
+        this.id = id;
+      }
+    }
+
+    private final TreeMap<Integer, Member> index = new TreeMap<>();
+    private Group root;
+    private Group first;
+    private Group last;
+    private long nextId;
+    private int size;
+
+    private static int height(Group group) {
+      return group == null ? 0 : group.height;
+    }
+
+    private static int groups(Group group) {
+      return group == null ? 0 : group.groups;
+    }
+
+    private static void update(Group group) {
+      group.height = 1 + Math.max(height(group.left), height(group.right));
+      group.groups = 1 + groups(group.left) + groups(group.right);
+    }
+
+    private static Group rotateLeft(Group group) {
+      Group top = group.right;
+      group.right = top.left;
+      top.left = group;
+      update(group);
+      update(top);
+      return top;
+    }
+
+    private static Group rotateRight(Group group) {
+      Group top = group.left;
+      group.left = top.right;
+      top.right = group;
+      update(group);
+      update(top);
+      return top;
+    }
+
+    private static Group balance(Group group) {
+      update(group);
+      if (height(group.left) - height(group.right) > 1) {
+        if (height(group.left.left) < height(group.left.right)) {
+          group.left = rotateLeft(group.left);
+        }
+        return rotateRight(group);
+      }
+      if (height(group.right) - height(group.left) > 1) {
+        if (height(group.right.right) < height(group.right.left)) {
+          group.right = rotateRight(group.right);
+        }
+        return rotateLeft(group);
+      }
+      return group;
+    }
+
+    private static Group insert(Group tree, Group added) {
+      if (tree == null) {
+        return added;
+      }
+      // IDs are monotonic, but balancing still applies to every appended group.
+      tree.right = insert(tree.right, added);
+      return balance(tree);
+    }
+
+    private static Group delete(Group tree, long id) {
+      if (id < tree.id) {
+        tree.left = delete(tree.left, id);
+      } else if (id > tree.id) {
+        tree.right = delete(tree.right, id);
+      } else {
+        if (tree.left == null) {
+          return tree.right;
+        }
+        if (tree.right == null) {
+          return tree.left;
+        }
+        Group successor = tree.right;
+        while (successor.left != null) {
+          successor = successor.left;
+        }
+        Group right = delete(tree.right, successor.id);
+        successor.left = tree.left;
+        successor.right = right;
+        tree = successor;
+      }
+      return balance(tree);
+    }
+
+    private Member find(SkyKey key) {
+      for (Member member = index.get(key.hashCode()); member != null; member = member.hashNext) {
+        if (member.key.equals(key)) {
+          return member;
+        }
+      }
+      return null;
+    }
+
+    @Override
+    public void appendSingleton(SkyKey key) {
+      appendGroup(ImmutableList.of(key));
+    }
+
+    @Override
+    public void appendGroup(List<SkyKey> keys) {
+      if (keys.isEmpty()) {
+        return;
+      }
+      Group group = new Group(Math.incrementExact(nextId));
+      nextId = group.id;
+      for (SkyKey key : keys) {
+        checkArgument(find(key) == null, "Duplicate invocation dependency: %s", key);
+        Member member = new Member(key, group);
+        member.previous = group.last;
+        if (group.last == null) {
+          group.first = member;
+        } else {
+          group.last.next = member;
+        }
+        group.last = member;
+        Member head = index.put(key.hashCode(), member);
+        member.hashNext = head;
+        if (head != null) {
+          head.hashPrevious = member;
+        }
+        group.size++;
+        size++;
+      }
+      group.previous = last;
+      if (last == null) {
+        first = group;
+      } else {
+        last.next = group;
+      }
+      last = group;
+      root = insert(root, group);
+    }
+
+    @Override
+    public void appendGroups(Set<SkyKey> keys, List<Integer> groupSizes) {
+      Iterator<SkyKey> iterator = keys.iterator();
+      for (int groupSize : groupSizes) {
+        ImmutableList.Builder<SkyKey> group = ImmutableList.builderWithExpectedSize(groupSize);
+        for (int i = 0; i < groupSize; i++) {
+          group.add(iterator.next());
+        }
+        appendGroup(group.build());
+      }
+      checkArgument(!iterator.hasNext(), "Dependency group sizes do not match");
+    }
+
+    @Override
+    public void remove(Set<SkyKey> removed) {
+      // Validate the complete request before modifying storage or signal accounting.
+      for (SkyKey key : removed) {
+        checkArgument(find(key) != null, "Absent dependency: %s", key);
+      }
+      for (SkyKey key : removed) {
+        Member member = find(key);
+        Group group = member.group;
+        if (member.previous == null) {
+          group.first = member.next;
+        } else {
+          member.previous.next = member.next;
+        }
+        if (member.next == null) {
+          group.last = member.previous;
+        } else {
+          member.next.previous = member.previous;
+        }
+        if (member.hashPrevious == null) {
+          if (member.hashNext == null) {
+            index.remove(key.hashCode());
+          } else {
+            index.put(key.hashCode(), member.hashNext);
+          }
+        } else {
+          member.hashPrevious.hashNext = member.hashNext;
+        }
+        if (member.hashNext != null) {
+          member.hashNext.hashPrevious = member.hashPrevious;
+        }
+        size--;
+        if (--group.size == 0) {
+          root = delete(root, group.id);
+          if (group.previous == null) {
+            first = group.next;
+          } else {
+            group.previous.next = group.next;
+          }
+          if (group.next == null) {
+            last = group.previous;
+          } else {
+            group.next.previous = group.previous;
+          }
+        }
+      }
+    }
+
+    private static List<SkyKey> view(Group group) {
+      return Collections.unmodifiableList(
+          new AbstractSequentialList<>() {
+            @Override
+            public int size() {
+              return group.size;
+            }
+
+            @Override
+            public SkyKey get(int i) {
+              java.util.Objects.checkIndex(i, group.size);
+              Member member = group.first;
+              while (i-- != 0) {
+                member = member.next;
+              }
+              return member.key;
+            }
+
+            @Override
+            public ListIterator<SkyKey> listIterator(int start) {
+              if (start < 0 || start > group.size) {
+                throw new IndexOutOfBoundsException(start);
+              }
+              Member initial = group.first;
+              for (int i = 0; i < start; i++) {
+                initial = initial.next;
+              }
+              Member atStart = initial;
+              return new ListIterator<>() {
+                private Member next = atStart;
+                private int position = start;
+
+                @Override
+                public boolean hasNext() {
+                  return next != null;
+                }
+
+                @Override
+                public boolean hasPrevious() {
+                  return position != 0;
+                }
+
+                @Override
+                public SkyKey next() {
+                  if (next == null) {
+                    throw new NoSuchElementException();
+                  }
+                  SkyKey key = next.key;
+                  next = next.next;
+                  position++;
+                  return key;
+                }
+
+                @Override
+                public SkyKey previous() {
+                  if (!hasPrevious()) {
+                    throw new NoSuchElementException();
+                  }
+                  next = next == null ? group.last : next.previous;
+                  position--;
+                  return next.key;
+                }
+
+                @Override
+                public int nextIndex() {
+                  return position;
+                }
+
+                @Override
+                public int previousIndex() {
+                  return position - 1;
+                }
+
+                @Override
+                public void remove() {
+                  throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public void set(SkyKey key) {
+                  throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public void add(SkyKey key) {
+                  throw new UnsupportedOperationException();
+                }
+              };
+            }
+
+            @Override
+            public Iterator<SkyKey> iterator() {
+              return new Iterator<>() {
+                private Member next = group.first;
+
+                @Override
+                public boolean hasNext() {
+                  return next != null;
+                }
+
+                @Override
+                public SkyKey next() {
+                  if (next == null) {
+                    throw new NoSuchElementException();
+                  }
+                  SkyKey key = next.key;
+                  next = next.next;
+                  return key;
+                }
+              };
+            }
+          });
+    }
+
+    @Override
+    public List<SkyKey> getDepGroup(int i) {
+      java.util.Objects.checkIndex(i, numGroups());
+      Group group = root;
+      while (true) {
+        int left = groups(group.left);
+        if (i == left) {
+          return view(group);
+        }
+        if (i < left) {
+          group = group.left;
+        } else {
+          i -= left + 1;
+          group = group.right;
+        }
+      }
+    }
+
+    @Override
+    public int numGroups() {
+      return groups(root);
+    }
+
+    @Override
+    public int numElements() {
+      return size;
+    }
+
+    @Override
+    public boolean isEmpty() {
+      return size == 0;
+    }
+
+    @Override
+    public boolean contains(SkyKey key) {
+      return find(key) != null;
+    }
+
+    @Override
+    public Iterator<List<SkyKey>> iterator() {
+      return new Iterator<>() {
+        private Group next = first;
+
+        @Override
+        public boolean hasNext() {
+          return next != null;
+        }
+
+        @Override
+        public List<SkyKey> next() {
+          if (next == null) {
+            throw new NoSuchElementException();
+          }
+          Group group = next;
+          next = next.next;
+          return view(group);
+        }
+      };
+    }
+
+    @Override
+    public Collection<SkyKey> getAllElementsAsIterable() {
+      return new AbstractCollection<>() {
+        @Override
+        public int size() {
+          return Invocation.this.size;
+        }
+
+        @Override
+        public Iterator<SkyKey> iterator() {
+          return Iterables.concat(Invocation.this).iterator();
+        }
+      };
+    }
+
+    @Override
+    public ImmutableSet<SkyKey> toSet() {
+      return ImmutableSet.copyOf(getAllElementsAsIterable());
+    }
+
+    @Override
+    public @Compressed Object compress() {
+      GroupedDeps packed = new GroupedDeps();
+      for (List<SkyKey> group : this) {
+        packed.appendGroup(group);
+      }
+      return packed.compress();
+    }
+
+    @Override
+    public String toString() {
+      return MoreObjects.toStringHelper(this)
+          .add("size", size)
+          .add("groups", numGroups())
+          .toString();
+    }
+  }
+
+  /** Lazy, mutation-proof view. The supplier must reject a retired backing generation. */
+  public static GroupedDeps readOnlyView(Object monitor, Supplier<GroupedDeps> source) {
+    return new GroupedDeps() {
+      @Override
+      public void appendSingleton(SkyKey key) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public void appendGroup(List<SkyKey> group) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public void appendGroups(Set<SkyKey> deps, List<Integer> sizes) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public void remove(Set<SkyKey> removed) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public int numGroups() {
+        synchronized (monitor) {
+          return source.get().numGroups();
+        }
+      }
+
+      @Override
+      public int numElements() {
+        synchronized (monitor) {
+          return source.get().numElements();
+        }
+      }
+
+      @Override
+      public boolean isEmpty() {
+        synchronized (monitor) {
+          return source.get().isEmpty();
+        }
+      }
+
+      @Override
+      public boolean contains(SkyKey key) {
+        synchronized (monitor) {
+          return source.get().contains(key);
+        }
+      }
+
+      @Override
+      public List<SkyKey> getDepGroup(int i) {
+        synchronized (monitor) {
+          return ImmutableList.copyOf(source.get().getDepGroup(i));
+        }
+      }
+
+      @Override
+      public @Compressed Object compress() {
+        synchronized (monitor) {
+          return source.get().compress();
+        }
+      }
+
+      @Override
+      public ImmutableSet<SkyKey> toSet() {
+        synchronized (monitor) {
+          return source.get().toSet();
+        }
+      }
+
+      @Override
+      public Collection<SkyKey> getAllElementsAsIterable() {
+        GroupedDeps view = this;
+        return new AbstractCollection<>() {
+          @Override
+          public int size() {
+            return view.numElements();
+          }
+
+          @Override
+          public Iterator<SkyKey> iterator() {
+            return Iterables.concat(view).iterator();
+          }
+        };
+      }
+
+      @Override
+      public String toString() {
+        return "ReadOnlyGroupedDeps";
+      }
+    };
   }
 
   /**

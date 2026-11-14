@@ -9,12 +9,15 @@ import static org.junit.Assume.assumeTrue;
 
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
@@ -72,6 +75,123 @@ public final class SqliteCompletionStoreTest {
       assertThat(store.pendingBytes().usedBytes()).isEqualTo(0);
       assertThat(store.lookup(KEY)).isEmpty();
       assertThat(store.collectGarbage()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void graphOwnershipSurvivesHandlePinsAndReopenUntilExactRelease() throws Exception {
+    Path database = temporary.getRoot().toPath().resolve("graph.db");
+    GraphRecord record;
+    try (var store = open(database)) {
+      record = graphRecord(store, new GraphOwner(UUID.randomUUID(), 10, 1));
+      store.retainGraphOwner(record);
+      store.retainGraphOwner(record);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+      assertThat(store.remove(KEY)).isFalse();
+      assertThat(store.collectGarbage()).isEqualTo(0);
+    }
+    try (var store = open(database)) {
+      var reader = store.lookupGraphOwner(record);
+      assertThat(store.releaseGraphOwner(record)).isTrue();
+      assertThat(store.remove(KEY)).isFalse();
+      assertThat(store.collectGarbage()).isEqualTo(0);
+      reader.close();
+      assertThat(store.remove(KEY)).isTrue();
+      assertThat(store.collectGarbage()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  public void graphOwnerRejectsMismatchesAndStaleGenerationCannotReleaseReplacement()
+      throws Exception {
+    try (var store = open(temporary.getRoot().toPath().resolve("owners.db"))) {
+      UUID epoch = UUID.randomUUID();
+      GraphRecord first = graphRecord(store, new GraphOwner(epoch, 11, 1));
+      store.retainGraphOwner(first);
+      var conflicting =
+          new GraphRecord(
+              first.owner(), first.candidate(), new Digest("ef".repeat(32)), first.encodedBytes());
+      assertThrows(IOException.class, () -> store.retainGraphOwner(conflicting));
+      assertThrows(IOException.class, () -> store.lookupGraphOwner(conflicting));
+      assertThat(store.releaseGraphOwner(conflicting)).isFalse();
+      var replacement =
+          new GraphRecord(
+              new GraphOwner(epoch, 11, 2),
+              first.candidate(),
+              first.nativeKey(),
+              first.encodedBytes());
+      store.retainGraphOwner(replacement);
+      assertThat(store.releaseGraphOwner(first)).isTrue();
+      assertThat(store.releaseGraphOwner(first)).isFalse();
+      assertThat(store.remove(KEY)).isFalse();
+      try (var ignored = store.lookupGraphOwner(replacement)) {
+        var foreign =
+            new GraphRecord(
+                new GraphOwner(UUID.randomUUID(), 11, 2),
+                replacement.candidate(),
+                replacement.nativeKey(),
+                replacement.encodedBytes());
+        assertThrows(IOException.class, () -> store.lookupGraphOwner(foreign));
+      }
+      assertThat(store.releaseGraphOwner(replacement)).isTrue();
+      assertThat(store.remove(KEY)).isTrue();
+    }
+  }
+
+  @Test
+  public void graphOwnerCommitCutpointsNeverPublishAnUncommittedDescriptor() throws Exception {
+    for (var point : SqliteCompletionStore.GraphOwnerCommitPoint.values()) {
+      Path database = temporary.newFolder(point.name()).toPath().resolve("store.db");
+      GraphRecord record;
+      try (var store = open(database)) {
+        record = graphRecord(store, new GraphOwner(UUID.randomUUID(), 12, 1));
+        store.setGraphOwnerCommitHookForTesting(
+            reached -> {
+              if (reached == point) {
+                throw new IllegalStateException("injected graph owner commit failure");
+              }
+            });
+        assertThrows(IOException.class, () -> store.retainGraphOwner(record));
+      }
+      try (var store = open(database)) {
+        if (point == SqliteCompletionStore.GraphOwnerCommitPoint.BEFORE_COMMIT) {
+          assertThrows(IOException.class, () -> store.lookupGraphOwner(record));
+        } else {
+          try (var ignored = store.lookupGraphOwner(record)) {
+            assertThat(store.remove(KEY)).isFalse();
+          }
+          assertThat(store.releaseGraphOwner(record)).isTrue();
+        }
+        assertThat(store.remove(KEY)).isTrue();
+      }
+    }
+  }
+
+  @Test
+  public void oldStoreFormatIsRejectedWithoutSilentlyAddingGraphOwnership() throws Exception {
+    Path database = temporary.getRoot().toPath().resolve("old-format.db");
+    try (var store = open(database)) {}
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var statement = db.createStatement()) {
+      statement.execute("PRAGMA user_version=1");
+    }
+    assertThrows(IOException.class, () -> open(database));
+  }
+
+  private static GraphRecord graphRecord(SqliteCompletionStore store, GraphOwner owner)
+      throws Exception {
+    try (var batch = store.newBatch()) {
+      byte[] payload = bytes("graph-owned payload");
+      Digest value = batch.put(payload, List.of());
+      Digest certificate = batch.put(bytes("exact-key-binding"), List.of(value));
+      try (var ready = batch.complete(KEY, value, certificate)) {
+        batch.commit();
+        return new GraphRecord(
+            owner,
+            ready.durableReady().get(1, TimeUnit.SECONDS),
+            new Digest("ab".repeat(32)),
+            payload.length);
+      }
     }
   }
 

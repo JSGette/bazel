@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 /**
@@ -55,7 +56,7 @@ import java.util.function.Consumer;
  * while a store is open; this is not a hostile-directory race defense.
  */
 public final class SqliteCompletionStore implements AutoCloseable {
-  private static final int FORMAT_VERSION = 1;
+  private static final int FORMAT_VERSION = 2;
   private static final int MAX_CHUNK_BYTES = 64 * 1024 * 1024;
   private static final int MAX_CHILDREN = 65_536;
   private final Connection connection;
@@ -66,6 +67,16 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private final HashSet<Batch> batches = new HashSet<>();
   private boolean closed;
   private Consumer<CommitPoint> commitHook = unused -> {};
+  private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
+
+  enum GraphOwnerCommitPoint {
+    BEFORE_COMMIT,
+    AFTER_COMMIT
+  }
+
+  synchronized void setGraphOwnerCommitHookForTesting(Consumer<GraphOwnerCommitPoint> hook) {
+    graphOwnerCommitHook = hook;
+  }
 
   enum CommitPoint {
     AFTER_CHUNKS,
@@ -139,6 +150,18 @@ public final class SqliteCompletionStore implements AutoCloseable {
                 + "value TEXT NOT NULL REFERENCES chunks(digest), "
                 + "certificate TEXT NOT NULL REFERENCES chunks(digest), "
                 + "PRIMARY KEY(semantic_key,snapshot,codec))");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS graph_owners ("
+                + "epoch TEXT NOT NULL, incarnation INTEGER NOT NULL, generation INTEGER NOT NULL, "
+                + "semantic_key TEXT NOT NULL, snapshot TEXT NOT NULL, codec TEXT NOT NULL, "
+                + "value TEXT NOT NULL, certificate TEXT NOT NULL, native_key TEXT NOT NULL, "
+                + "encoded_bytes INTEGER NOT NULL, "
+                + "PRIMARY KEY(epoch,incarnation,generation), "
+                + "FOREIGN KEY(semantic_key,snapshot,codec) REFERENCES completed"
+                + "(semantic_key,snapshot,codec))");
+        statement.execute(
+            "CREATE INDEX IF NOT EXISTS graph_owners_candidate ON graph_owners"
+                + "(semantic_key,snapshot,codec)");
         statement.execute("PRAGMA user_version=" + FORMAT_VERSION);
       }
       return new SqliteCompletionStore(db, owner, lock, new ByteBudget(pendingBytes));
@@ -222,6 +245,144 @@ public final class SqliteCompletionStore implements AutoCloseable {
   }
 
   public record Candidate(CandidateKey key, Digest value, Digest certificate) {}
+
+  /** One graph database's never-reused node incarnation and exact value generation. */
+  public record GraphOwner(UUID runtimeEpoch, long nodeIncarnation, long valueGeneration) {
+    public GraphOwner {
+      java.util.Objects.requireNonNull(runtimeEpoch);
+      if (nodeIncarnation < 0 || valueGeneration < 0) {
+        throw new IllegalArgumentException("graph incarnation and generation must be nonnegative");
+      }
+    }
+  }
+
+  /** Durable graph ownership contains identity only, with no Java key, handle or decoded value. */
+  public record GraphRecord(
+      GraphOwner owner, Candidate candidate, Digest nativeKey, int encodedBytes) {
+    public GraphRecord {
+      java.util.Objects.requireNonNull(owner);
+      java.util.Objects.requireNonNull(candidate);
+      java.util.Objects.requireNonNull(nativeKey);
+      if (encodedBytes < 1 || encodedBytes > MAX_CHUNK_BYTES) {
+        throw new IllegalArgumentException("graph payload size outside format limits");
+      }
+    }
+  }
+
+  /**
+   * Commits graph ownership before a graph descriptor may be published. Failure after COMMIT is
+   * deliberately ambiguous: the caller must not publish, and may retry or release this exact row.
+   */
+  public synchronized void retainGraphOwner(GraphRecord record) throws IOException {
+    checkOpen();
+    try {
+      connection.setAutoCommit(false);
+      try (Pin retained =
+          lookup(record.candidate().key())
+              .orElseThrow(
+                  () -> new IOException("graph owner refers to an unpublished candidate"))) {
+        if (!retained.candidate().equals(record.candidate())) {
+          throw new IOException("graph owner candidate digest mismatch");
+        }
+      }
+      try (var insert =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO graph_owners VALUES (?,?,?,?,?,?,?,?,?,?)")) {
+        bindGraphRecord(insert, record);
+        if (insert.executeUpdate() == 0 && !record.equals(readGraphOwner(record.owner()))) {
+          throw new IOException("conflicting graph owner identity");
+        }
+      }
+      graphOwnerCommitHook.accept(GraphOwnerCommitPoint.BEFORE_COMMIT);
+      connection.commit();
+      graphOwnerCommitHook.accept(GraphOwnerCommitPoint.AFTER_COMMIT);
+    } catch (SQLException | RuntimeException | IOException e) {
+      rollback(e);
+      throw new IOException("could not confirm graph payload ownership", e);
+    } finally {
+      autoCommit();
+    }
+  }
+
+  /** Pins an exact graph descriptor before its Java handle is reconstructed. */
+  public synchronized Pin lookupGraphOwner(GraphRecord expected) throws IOException {
+    checkOpen();
+    try {
+      if (!expected.equals(readGraphOwner(expected.owner()))) {
+        throw new IOException("missing or mismatched graph payload owner");
+      }
+      Pin pin =
+          lookup(expected.candidate().key())
+              .orElseThrow(() -> new IOException("graph payload candidate disappeared"));
+      if (!pin.candidate().equals(expected.candidate())) {
+        pin.close();
+        throw new IOException("graph payload candidate digest mismatch");
+      }
+      return pin;
+    } catch (SQLException | IllegalArgumentException e) {
+      throw new IOException("could not read graph payload owner", e);
+    }
+  }
+
+  /** Deletes only the expected incarnation/generation and binding, never a replacement owner. */
+  public synchronized boolean releaseGraphOwner(GraphRecord expected) throws IOException {
+    checkOpen();
+    try (var delete =
+        connection.prepareStatement(
+            "DELETE FROM graph_owners WHERE epoch=? AND incarnation=? AND generation=?"
+                + " AND semantic_key=? AND snapshot=? AND codec=? AND value=? AND certificate=?"
+                + " AND native_key=? AND encoded_bytes=?")) {
+      bindGraphRecord(delete, expected);
+      return delete.executeUpdate() != 0;
+    } catch (SQLException e) {
+      throw new IOException("could not release graph payload owner", e);
+    }
+  }
+
+  private GraphRecord readGraphOwner(GraphOwner owner) throws SQLException {
+    try (var query =
+        connection.prepareStatement(
+            "SELECT semantic_key,snapshot,codec,value,certificate,native_key,encoded_bytes"
+                + " FROM graph_owners WHERE epoch=? AND incarnation=? AND generation=?")) {
+      bindGraphOwner(query, owner);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return null;
+        }
+        return new GraphRecord(
+            owner,
+            new Candidate(
+                new CandidateKey(row.getString(1), row.getString(2), row.getString(3)),
+                new Digest(row.getString(4)),
+                new Digest(row.getString(5))),
+            new Digest(row.getString(6)),
+            row.getInt(7));
+      }
+    }
+  }
+
+  private static void bindGraphOwner(java.sql.PreparedStatement statement, GraphOwner owner)
+      throws SQLException {
+    statement.setString(1, owner.runtimeEpoch().toString());
+    statement.setLong(2, owner.nodeIncarnation());
+    statement.setLong(3, owner.valueGeneration());
+  }
+
+  private static void bindGraphRecord(java.sql.PreparedStatement statement, GraphRecord record)
+      throws SQLException {
+    bindGraphOwner(statement, record.owner());
+    statement.setString(4, record.candidate().key().semanticKey());
+    statement.setString(5, record.candidate().key().snapshot());
+    statement.setString(6, record.candidate().key().codec());
+    statement.setString(7, record.candidate().value().hex());
+    statement.setString(8, record.candidate().certificate().hex());
+    statement.setString(9, record.nativeKey().hex());
+    statement.setInt(10, record.encodedBytes());
+  }
+
+  synchronized int pinCountForTesting() {
+    return pins.values().stream().mapToInt(Integer::intValue).sum();
+  }
 
   public synchronized Batch newBatch() throws IOException {
     checkOpen();
@@ -331,7 +492,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
     }
   }
 
-  /** All published roots remain retained until explicitly removed; active pins forbid removal. */
+  /** Active handle pins and persistent graph owners both forbid candidate removal. */
   public synchronized boolean remove(CandidateKey key) throws IOException {
     checkOpen();
     if (pins.containsKey(key)) {
@@ -339,7 +500,11 @@ public final class SqliteCompletionStore implements AutoCloseable {
     }
     try (var delete =
         connection.prepareStatement(
-            "DELETE FROM completed WHERE semantic_key=? AND snapshot=? AND codec=?")) {
+            "DELETE FROM completed WHERE semantic_key=? AND snapshot=? AND codec=?"
+                + " AND NOT EXISTS (SELECT 1 FROM graph_owners WHERE"
+                + " graph_owners.semantic_key=completed.semantic_key"
+                + " AND graph_owners.snapshot=completed.snapshot"
+                + " AND graph_owners.codec=completed.codec)")) {
       bindKey(delete, key);
       return delete.executeUpdate() != 0;
     } catch (SQLException e) {
@@ -659,7 +824,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
     return 128L + bytes + 64L * children;
   }
 
-  private static Digest digest(byte[] bytes, List<Digest> children) {
+  static Digest digest(byte[] bytes, List<Digest> children) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       digest.update("SkyWalkerChunkV1".getBytes(StandardCharsets.US_ASCII));
