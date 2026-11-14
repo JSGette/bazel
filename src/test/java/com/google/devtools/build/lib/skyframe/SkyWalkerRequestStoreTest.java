@@ -7,11 +7,13 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
+import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.SkyKey;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -214,6 +216,32 @@ public final class SkyWalkerRequestStoreTest {
       assertThat(Files.exists(database)).isFalse();
     } finally {
       owner.close();
+    }
+  }
+
+  @Test
+  public void rewindCapabilityExcludesImmutableWorkspaceStatusAndControllerDependencies()
+      throws Exception {
+    var request =
+        new SkyWalkerRequest(List.of("//pkg:target"), PathFragment.EMPTY_FRAGMENT, 2, false, false);
+    BuildDriverKey driver = key("//pkg:target", true);
+    var action = ActionLookupData.create(driver.getActionLookupKey(), 0);
+    var status = ActionLookupData.create(driver.getActionLookupKey(), 1);
+    var statusKeys = new ArrayList<SkyKey>(List.of(status));
+    assertThat(request.allowsRewind(action)).isFalse();
+    request.configure(CONFIGURATION, ARTIFACTS, false, false);
+    request.prepareInvocation(temporary.getRoot().toPath(), statusKeys);
+    try {
+      ((SkyWalkerRequestStore) request.completionLedger()).ready().get(10, TimeUnit.SECONDS);
+      statusKeys.clear();
+      assertThat(request.allowsRewind(action)).isTrue();
+      assertThat(request.allowsRewind(status)).isFalse();
+      assertThat(request.allowsRewind(request)).isFalse();
+      assertThat(request.allowsRewind(driver)).isFalse();
+      assertThat(request.allowsRewind(driver.getActionLookupKey())).isFalse();
+      assertThat(request.allowsRewind(CONFIGURATION)).isFalse();
+    } finally {
+      request.resultTargets().close();
     }
   }
 

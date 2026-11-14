@@ -95,12 +95,14 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.skyframe.InMemoryNodeEntry;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.NodeEntry;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.time.Duration;
@@ -222,11 +224,25 @@ public class ActionExecutionFunction implements SkyFunction {
       }
       return result;
     } catch (ActionExecutionFunctionException e) {
+      skyframeActionExecutor.failLostInputRecovery(
+          actionLookupData, action, e.actionException, env.getListener());
       skyframeActionExecutor.recordExecutionError();
       throw e;
+    } catch (InterruptedException e) {
+      skyframeActionExecutor.failLostInputRecovery(actionLookupData, action, e, env.getListener());
+      throw e;
     } catch (UndoneInputsException e) {
-      return actionRewindStrategy.patchNestedSetGraphToPropagateError(
-          actionLookupData, action, e.undoneInputs, e.inputDepKeys);
+      // This reset propagates an already-failed producer, so it emits no ActionRewoundEvent.
+      // If it retires a lost-input attempt, pair that attempt's start with a completion event.
+      ActionCompletionEvent completion =
+          skyframeActionExecutor.pendingLostInputCompletionEvent(actionLookupData, action);
+      Reset reset =
+          actionRewindStrategy.patchNestedSetGraphToPropagateError(
+              actionLookupData, action, e.undoneInputs, e.inputDepKeys);
+      if (completion != null) {
+        env.getListener().post(completion);
+      }
+      return reset;
     }
   }
 
@@ -285,14 +301,14 @@ public class ActionExecutionFunction implements SkyFunction {
     if (action.discoversInputs()) {
       state = env.getState(InputDiscoveryState::new);
       if (previousExecution != null
+          && previousExecution.executionOwner().equals(actionLookupData)
           && !previousExecution.isDone()
+          && !previousExecution.hasPendingLostInputs(actionLookupData)
           && state.discoveredInputs == null) {
-        // This path is only reached when the previous execution failed with lost inputs and needed
-        // a Skyframe restart to prepare the rewind plan, since otherwise prepareForRewinding would
-        // have already cleaned up previousExecution. Because InputDiscoveryState is not guaranteed
-        // to survive Skyframe restarts and can be evicted from the compute state cache under memory
-        // pressure, clean up the stale ActionExecutionState so this evaluation re-runs
-        // checkInputs() and discoverInputs().
+        // InputDiscoveryState can be evicted while an owned attempt is unfinished. Preserve the
+        // existing cleanup fallback for stale states that are not waiting to recover lost inputs.
+        // A retained lost-input attempt must resume recovery, and a shared alias must never clean
+        // up another action's unfinished execution context.
         skyframeActionExecutor.prepareForRewinding(
             actionLookupData,
             action,
@@ -389,6 +405,13 @@ public class ActionExecutionFunction implements SkyFunction {
               previousExecution,
               actionStartTime);
     } catch (LostInputsActionExecutionException e) {
+      var recoveryObserver = skyframeActionExecutor.lostInputRecoveryObserverForTesting;
+      if (recoveryObserver != null && !e.isFromInputDiscovery()) {
+        recoveryObserver.accept(e, env);
+        if (env.valuesMissing()) {
+          return null;
+        }
+      }
       ImmutableSet<SkyKey> inputDepKeys =
           getInputDepKeys(
               /* consumedArtifactsTracker= */ null,
@@ -403,19 +426,17 @@ public class ActionExecutionFunction implements SkyFunction {
         // is enabled. This is primarily for non-input discovering actions, but could potentially
         // occur for input-discovering actions if SkyKeyComputeState is evicted.
         try {
-          // Since `checkInputs` must have succeeded prior to `checkCacheAndExecuteIfNeeded`, it
-          // should succeed here.
-          inputArtifactData =
+          CheckInputResults recoveredInputs =
               checkInputs(
-                      env,
-                      action,
-                      env.getValuesAndExceptions(inputDepKeys),
-                      allInputs,
-                      inputDepKeys)
-                  .actionInputMap;
+                  env, action, env.getValuesAndExceptions(inputDepKeys), allInputs, inputDepKeys);
+          if (recoveredInputs == null) {
+            // A retained indirect input can require asynchronous hydration. The physical owner's
+            // ActionExecutionState retains e across this restart, even if compute state is evicted.
+            return null;
+          }
+          inputArtifactData = recoveredInputs.actionInputMap;
         } catch (ActionExecutionException e2) {
-          // This should be impossible since metadata was already checked once, but we handle it
-          // for completeness.
+          // A producer may have failed during a concurrent rewind since the first metadata check.
           throw new ActionExecutionFunctionException(e2);
         }
       }
@@ -432,7 +453,8 @@ public class ActionExecutionFunction implements SkyFunction {
           e,
           actionLookupData,
           action,
-          actionStartTime,
+          skyframeActionExecutor.lostInputRecoveryStartTime(
+              actionLookupData, action, actionStartTime),
           env,
           inputDepKeys,
           discoveredInputs,
@@ -585,10 +607,14 @@ public class ActionExecutionFunction implements SkyFunction {
                   e.getFileOutErr(),
                   ErrorTiming.AFTER_EXECUTION)));
     } finally {
-      if (e.isActionStartedEventAlreadyEmitted() && rewindPlanResult == null) {
+      ActionExecutionState execution = skyframeActionExecutor.probeActionExecution(action);
+      if (e.isActionStartedEventAlreadyEmitted()
+          && rewindPlanResult == null
+          && (execution == null || !execution.hasPendingLostInputs(actionLookupData))) {
         // Rewinding was unsuccessful. SkyframeActionExecutor's ActionRunner didn't emit an
         // ActionCompletionEvent because it hoped rewinding would fix things. Because it won't, this
-        // must emit one to compensate.
+        // must emit one to compensate. Owned pending attempts emit this during terminal cleanup
+        // in the outer compute catch (also covering metadata reconstruction failures).
         ActionInputMetadataProvider inputMetadataProvider =
             new ActionInputMetadataProvider(inputArtifactData);
         env.getListener()
@@ -1116,6 +1142,11 @@ public class ActionExecutionFunction implements SkyFunction {
               isMandatoryInput,
               actionExecutionFunctionExceptionHandler);
 
+      if (value == null && env.valuesMissing()) {
+        actionExecutionFunctionExceptionHandler.maybeThrowException();
+        return null;
+      }
+
       if (value != null) {
         ActionInputMapHelper.addToMap(
             inputArtifactData, input, value, MetadataConsumerForMetrics.NO_OP);
@@ -1170,6 +1201,10 @@ public class ActionExecutionFunction implements SkyFunction {
     // SourceFileInErrorArtifactValue.
     actionExecutionFunctionExceptionHandler.maybeThrowException();
 
+    if (env.valuesMissing()) {
+      return null;
+    }
+
     return new CheckInputResults(inputArtifactData);
   }
 
@@ -1184,6 +1219,10 @@ public class ActionExecutionFunction implements SkyFunction {
       @Nullable ActionExecutionFunctionExceptionHandler actionExecutionFunctionExceptionHandler)
       throws InterruptedException, ActionExecutionException {
     SkyValue value = lookupInput(input, inputDepKeys, env);
+    if (value == null && env.valuesMissing()) {
+      // A pending reference is still a logically completed dependency, not an undone input.
+      return null;
+    }
     switch (value) {
       case ActionExecutionValue actionExecutionValue -> {
         if (input.isChildOfDeclaredDirectory()) {
@@ -1254,11 +1293,17 @@ public class ActionExecutionFunction implements SkyFunction {
     if (entry == null) {
       return null;
     }
-    // Use toValue() so that in case the input's generating action was rewound, we still get some
+    // Preserve toValue() semantics so that if the input's generating action was rewound, we get a
     // value. It might end up being a lost input when we execute the consuming action, but it may be
     // available if its generating action was rewound due to losing a different output. In the rare
     // case that rewinding completed with an error, this will return null.
-    return entry.toValue();
+    SkyValue value =
+        entry instanceof InMemoryNodeEntry inMemoryEntry
+            ? inMemoryEntry.toValueNonBlocking()
+            : entry.toValue();
+    return value instanceof SkyValueReference reference
+        ? env.getValueFromReference(reference)
+        : value;
   }
 
   static LabelCause createLabelCause(

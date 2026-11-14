@@ -504,8 +504,9 @@ abstract class AbstractParallelEvaluator {
     @Override
     public void runCore() {
       SkyFunctionEnvironment env = null;
+      NodeEntry nodeEntry = null;
       try {
-        NodeEntry nodeEntry = graph.get(null, Reason.EVALUATION, skyKey);
+        nodeEntry = graph.get(null, Reason.EVALUATION, skyKey);
         if (nodeEntry == null || !nodeEntry.isReadyToEvaluate()) {
           checkState(skyKey.supportsPartialReevaluation(), "%s %s", skyKey, nodeEntry);
           evaluatorContext.getProgressReceiver().removeFromInflight(skyKey);
@@ -673,6 +674,11 @@ abstract class AbstractParallelEvaluator {
             evaluatorContext.clearNodeDepth(skyKey);
             return;
           }
+        } catch (SkyFunctionEnvironment.InvocationRewindException forbidden) {
+          // Lookup APIs cannot declare the checked invocation failure. Translate their narrow
+          // capability violation before the ordinary programmer-error/crash handler below.
+          abortForbiddenInvocationRewind(forbidden.failure(), env, nodeEntry);
+          return;
         } catch (RuntimeException re) {
           // Programmer error (most likely NPE or a failed precondition in a SkyFunction). Output
           // some context together with the exception.
@@ -939,6 +945,11 @@ abstract class AbstractParallelEvaluator {
         }
         // Do not put any code here! Any code here can race with a re-evaluation of this same node
         // in another thread.
+      } catch (InvocationDependencyLedger.Failure failure) {
+        // Automatic restarts can be requested before an Environment exists or outside compute's
+        // checked-error handler. They still abort through the invocation result, never a crash or
+        // a partially reset controller whose durable receipts cannot be retracted.
+        abortForbiddenInvocationRewind(failure, env, nodeEntry);
       } catch (InterruptedException ie) {
         // The current thread can be interrupted at various places during evaluation or while
         // committing the result in this method. Since we only register the future(s) with the
@@ -963,7 +974,7 @@ abstract class AbstractParallelEvaluator {
     /** Finishes a successful producer without reopening its SkyFunction activation. */
     private void completeReferenceValue(
         SkyFunctionEnvironment env, NodeEntry entry, SkyValueReference reference)
-        throws InterruptedException {
+        throws InterruptedException, InvocationDependencyLedger.Failure {
       PendingCompletedValueRead pendingRead = null;
       PendingValuePublication publication = null;
       try {
@@ -1017,7 +1028,7 @@ abstract class AbstractParallelEvaluator {
     }
 
     private void resumeCompletedValueRead(PendingCompletedValueRead pending, NodeEntry entry)
-        throws InterruptedException {
+        throws InterruptedException, InvocationDependencyLedger.Failure {
       checkState(entry == pending.entry, "Completed result entry changed for %s", skyKey);
       if (!pending.ready.isDone()) {
         return;
@@ -1039,7 +1050,7 @@ abstract class AbstractParallelEvaluator {
     }
 
     private void resumeValuePublication(PendingValuePublication publication, NodeEntry entry)
-        throws InterruptedException {
+        throws InterruptedException, InvocationDependencyLedger.Failure {
       if (!publication.ready.isDone()) {
         // Partial reevaluation may receive another already-queued signal while preparation waits.
         return;
@@ -1070,7 +1081,7 @@ abstract class AbstractParallelEvaluator {
     }
 
     private void commitReferenceValue(SkyFunctionEnvironment env, NodeEntry entry)
-        throws InterruptedException {
+        throws InterruptedException, InvocationDependencyLedger.Failure {
       var guard =
           new SkyFunctionEnvironment.CommitGuard() {
             private boolean acquired;
@@ -1145,8 +1156,31 @@ abstract class AbstractParallelEvaluator {
           error, skyKey, ImmutableSet.copyOf(entry.getInProgressReverseDeps()));
     }
 
-    private void handleUndonePreviouslyRequestedDep(NodeEntry nodeEntry) {
+    private void abortForbiddenInvocationRewind(
+        InvocationDependencyLedger.Failure failure,
+        @Nullable SkyFunctionEnvironment env,
+        @Nullable NodeEntry entry) {
+      if (!evaluatorContext.getVisitor().preventNewEvaluations()) {
+        return;
+      }
+      ErrorInfo error = ErrorInfo.fromException(new ReifiedSkyFunctionException(failure), false);
+      SkyKey root = evaluatorContext.abortInvocationController(error);
+      if (env != null) {
+        try {
+          env.reportEventsAndGetEventsToStore(checkNotNull(entry), /* expectDoneDeps= */ false);
+        } catch (InterruptedException interrupted) {
+          cancelExternalDeps(env);
+          throw SchedulerException.ofInterruption(interrupted, skyKey);
+        }
+      }
+      throw SchedulerException.ofError(error, root, ImmutableSet.of());
+    }
+
+    private void handleUndonePreviouslyRequestedDep(NodeEntry nodeEntry)
+        throws InvocationDependencyLedger.Failure {
       // If a previously requested dep is no longer done, restart this node from scratch.
+      // Validate before discarding state: protected roots/receipts must not lose their cursor.
+      evaluatorContext.checkInvocationRewind(skyKey);
       stateCache.invalidate(skyKey);
       resetEntry(skyKey, nodeEntry);
       evaluatorContext
@@ -1236,7 +1270,8 @@ abstract class AbstractParallelEvaluator {
   // When FN next evaluates, it requests R1, and because R1 is done, R2 is not scheduled for
   // evaluation, contrary to FN's expectations.
   private void dirtyRewindGraphAndResetEntry(SkyKey key, NodeEntry entry, Reset restart)
-      throws InterruptedException {
+      throws InterruptedException, InvocationDependencyLedger.Failure {
+    evaluatorContext.checkInvocationRewind(key, restart);
     evaluatorContext.beginPublicationRewind();
     try {
       dirtyRewindGraphAndResetEntryInternal(key, entry, restart);
@@ -1246,7 +1281,7 @@ abstract class AbstractParallelEvaluator {
   }
 
   private void dirtyRewindGraphAndResetEntryInternal(SkyKey key, NodeEntry entry, Reset restart)
-      throws InterruptedException {
+      throws InterruptedException, InvocationDependencyLedger.Failure {
     ImmutableGraph<SkyKey> rewindGraph = restart.rewindGraph();
     checkState(
         rewindGraph.nodes().contains(key),
@@ -1288,10 +1323,8 @@ abstract class AbstractParallelEvaluator {
     resetEntry(key, entry);
   }
 
-  private void resetEntry(SkyKey key, NodeEntry entry) {
-    checkState(
-        !evaluatorContext.hasInvocationController(),
-        "Reset is unsupported during an invocation controller evaluation");
+  private void resetEntry(SkyKey key, NodeEntry entry) throws InvocationDependencyLedger.Failure {
+    evaluatorContext.checkInvocationRewind(key);
     evaluatorContext.releaseValueLeases(key, evaluatorContext.existingValueLeases(key));
     evaluatorContext
         .getGraphInconsistencyReceiver()

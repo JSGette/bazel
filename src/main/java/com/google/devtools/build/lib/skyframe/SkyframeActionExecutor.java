@@ -23,6 +23,7 @@ import static com.google.devtools.build.lib.buildtool.BuildRequestOptions.MAX_JO
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -109,6 +110,7 @@ import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.skyframe.ActionExecutionState.ActionStep;
 import com.google.devtools.build.lib.skyframe.ActionExecutionState.ActionStepOrResult;
+import com.google.devtools.build.lib.skyframe.ActionExecutionState.LostInputRecovery;
 import com.google.devtools.build.lib.skyframe.ActionExecutionState.SharedActionCallback;
 import com.google.devtools.build.lib.util.CrashFailureDetails;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -138,6 +140,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -230,6 +233,11 @@ public final class SkyframeActionExecutor {
   @Nullable private SkyWalkerActionPayloadDiagnostics actionPayloadDiagnostics;
 
   @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
+
+  // The native rewind path normally completes synchronously. Tests can force a recovery restart
+  // without enabling remote analysis; the observer is never allocated by production code.
+  @VisibleForTesting @Nullable
+  BiConsumer<LostInputsActionExecutionException, Environment> lostInputRecoveryObserverForTesting;
 
   void setNativeExecutionTrace(@Nullable NativeExecutionTrace trace) {
     nativeExecutionTrace = trace;
@@ -587,6 +595,15 @@ public final class SkyframeActionExecutor {
   }
 
   void executionOver() {
+    lostInputRecoveryObserverForTesting = null;
+    // A reference-read failure can terminate evaluation after ActionExecutionFunction returned
+    // null, so its catch blocks cannot clean up a suspended lost-input attempt. Workers have
+    // stopped here. Transfer each remaining context once before discarding the per-build map.
+    if (buildActionMap != null) {
+      for (ActionExecutionState state : buildActionMap.values()) {
+        closeLostInputRecovery(state.abandonLostInputRecovery(), /* failure= */ null, null);
+      }
+    }
     var diagnostics = actionPayloadDiagnostics;
     actionPayloadDiagnostics = null;
     // These may transitively holds a bunch of heavy objects, so it's important to clear it at the
@@ -619,6 +636,100 @@ public final class SkyframeActionExecutor {
   @Nullable
   ActionExecutionState probeActionExecution(Action action) {
     return buildActionMap.get(new OwnerlessArtifactWrapper(action.getPrimaryOutput()));
+  }
+
+  @Nullable
+  ActionCompletionEvent pendingLostInputCompletionEvent(ActionLookupData owner, Action action) {
+    ActionExecutionState state = probeActionExecution(action);
+    var attempt = state == null ? null : state.pendingLostInputAttempt(owner);
+    return attempt != null
+            && attempt.exception().isActionStartedEventAlreadyEmitted()
+            && attempt.step() instanceof ActionRunner runner
+        ? lostInputCompletionEvent(runner)
+        : null;
+  }
+
+  long lostInputRecoveryStartTime(ActionLookupData owner, Action action, long fallback) {
+    ActionExecutionState state = probeActionExecution(action);
+    var attempt = state == null ? null : state.pendingLostInputAttempt(owner);
+    return attempt != null && attempt.step() instanceof ActionRunner runner
+        ? runner.actionStartTimeNanos
+        : fallback;
+  }
+
+  private static ActionCompletionEvent lostInputCompletionEvent(ActionRunner runner) {
+    return new ActionCompletionEvent(
+        runner.actionStartTimeNanos,
+        BlazeClock.nanoTime(),
+        runner.action,
+        runner.inputMetadataProvider,
+        /* outputMetadataStore= */ null,
+        runner.actionLookupData);
+  }
+
+  void failLostInputRecovery(
+      ActionLookupData owner,
+      Action action,
+      ActionExecutionException failure,
+      ExtendedEventHandler eventHandler) {
+    failLostInputRecovery(owner, action, ActionStepOrResult.of(failure), failure, eventHandler);
+  }
+
+  void failLostInputRecovery(
+      ActionLookupData owner,
+      Action action,
+      InterruptedException failure,
+      ExtendedEventHandler eventHandler) {
+    failLostInputRecovery(owner, action, ActionStepOrResult.of(failure), failure, eventHandler);
+  }
+
+  private void failLostInputRecovery(
+      ActionLookupData owner,
+      Action action,
+      ActionStepOrResult terminalState,
+      Exception failure,
+      ExtendedEventHandler eventHandler) {
+    ActionExecutionState state = probeActionExecution(action);
+    if (state != null) {
+      closeLostInputRecovery(
+          state.failLostInputRecovery(owner, terminalState), failure, eventHandler);
+    }
+  }
+
+  private void closeLostInputRecovery(
+      @Nullable LostInputRecovery recovery,
+      @Nullable Exception failure,
+      @Nullable ExtendedEventHandler eventHandler) {
+    if (recovery == null) {
+      return;
+    }
+    try {
+      if (recovery.step() instanceof ActionRunner runner) {
+        try {
+          if (recovery.exception().isActionStartedEventAlreadyEmitted()) {
+            ExtendedEventHandler events =
+                eventHandler != null
+                    ? eventHandler
+                    : selectEventHandler(shouldEmitProgressEvents(runner.action));
+            events.post(lostInputCompletionEvent(runner));
+          }
+        } finally {
+          try {
+            runner.actionExecutionContext.close();
+          } catch (IOException closeFailure) {
+            if (failure != null) {
+              failure.addSuppressed(closeFailure);
+            } else {
+              logger.atWarning().withCause(closeFailure).log(
+                  "Failed to close abandoned ActionExecutionContext for %s",
+                  runner.action.prettyPrint());
+            }
+          }
+        }
+      }
+    } finally {
+      recovery.signalCompletion();
+    }
   }
 
   /**

@@ -16,13 +16,17 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.ActionLookupData;
@@ -32,10 +36,12 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
+import com.google.devtools.build.lib.actions.LostInputsActionExecutionException;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.skyframe.ActionExecutionState.ActionStep;
 import com.google.devtools.build.lib.skyframe.ActionExecutionState.ActionStepOrResult;
 import com.google.devtools.build.lib.skyframe.ActionExecutionState.SharedActionCallback;
 import com.google.devtools.build.lib.testutil.Scratch;
@@ -43,6 +49,7 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -217,6 +224,269 @@ public final class ActionExecutionStateTest {
                         mock(Action.class),
                         mock(SharedActionCallback.class))))
         .isSameInstanceAs(failure);
+  }
+
+  @Test
+  public void lostInputAttemptSurvivesFreshEnvironmentsWithoutRunningAgain() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = new ActionExecutionState(OWNER, attempt);
+    for (int restart = 0; restart < 3; restart++) {
+      assertThat(
+              assertThrows(
+                  LostInputsActionExecutionException.class,
+                  () ->
+                      state.getResultOrDependOnFuture(
+                          mock(Environment.class),
+                          OWNER,
+                          mock(Action.class),
+                          mock(SharedActionCallback.class))))
+          .isSameInstanceAs(attempt.failure);
+      assertThat(state.hasPendingLostInputs(OWNER)).isTrue();
+      assertThat(state.hasPendingLostInputs(SHARED_OWNER)).isFalse();
+      assertThat(state.pendingLostInputAttempt(OWNER).step()).isSameInstanceAs(attempt);
+      assertThat(state.pendingLostInputAttempt(OWNER).exception())
+          .isSameInstanceAs(attempt.failure);
+      assertThat(state.pendingLostInputAttempt(SHARED_OWNER)).isNull();
+      assertThat(state.isDone()).isFalse();
+    }
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void sharedWaiterCannotTakePendingAttemptCleanup() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    Environment env = waitingEnvironment(future);
+    SharedActionCallback callback = mock(SharedActionCallback.class);
+    assertThat(state.getResultOrDependOnFuture(env, SHARED_OWNER, mock(Action.class), callback))
+        .isNull();
+    var output = new OwnerlessArtifactWrapper(output(OWNER));
+    var states = new ConcurrentHashMap<OwnerlessArtifactWrapper, ActionExecutionState>();
+    states.put(output, state);
+
+    assertThat(state.obsolete(SHARED_OWNER, states, output)).isNull();
+    assertThat(states.get(output)).isSameInstanceAs(state);
+    assertThat(future.get().isDone()).isFalse();
+    assertThat(state.hasPendingLostInputs(OWNER)).isTrue();
+    verify(callback).actionStarted();
+    verify(callback, never()).actionCompleted();
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void committedRewindReturnsExactRunnerAndWakesSharedWaiter() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    state.getResultOrDependOnFuture(
+        waitingEnvironment(future),
+        SHARED_OWNER,
+        mock(Action.class),
+        mock(SharedActionCallback.class));
+    var output = new OwnerlessArtifactWrapper(output(OWNER));
+    var states = new ConcurrentHashMap<OwnerlessArtifactWrapper, ActionExecutionState>();
+    states.put(output, state);
+
+    assertThat(state.obsolete(OWNER, states, output)).isSameInstanceAs(attempt);
+    assertThat(future.get().isDone()).isTrue();
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(state.pendingLostInputAttempt(OWNER)).isNull();
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    ActionExecutionState replacement =
+        new ActionExecutionState(OWNER, ActionStepOrResult.of(outputValue(OWNER)));
+    states.put(output, replacement);
+    Environment env = mock(Environment.class);
+    assertThat(
+            state.getResultOrDependOnFuture(
+                env, OWNER, mock(Action.class), mock(SharedActionCallback.class)))
+        .isNull();
+    verify(env).dependOnFuture(any());
+    assertThat(states.get(output)).isSameInstanceAs(replacement);
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void recoveryFailureTransfersCleanupOnceAndNeverReportsSharedSuccess() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    state.getResultOrDependOnFuture(
+        waitingEnvironment(future),
+        SHARED_OWNER,
+        mock(Action.class),
+        mock(SharedActionCallback.class));
+    ActionExecutionException failure = mock(ActionExecutionException.class);
+    ActionStepOrResult terminal = ActionStepOrResult.of(failure);
+    assertThat(state.failLostInputRecovery(SHARED_OWNER, terminal)).isNull();
+    var cleanup = state.failLostInputRecovery(OWNER, terminal);
+    assertThat(cleanup.step()).isSameInstanceAs(attempt);
+    assertThat(cleanup.exception()).isSameInstanceAs(attempt.failure);
+    assertThat(future.get().isDone()).isFalse();
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(state.failLostInputRecovery(OWNER, terminal)).isNull();
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    future
+        .get()
+        .addListener(
+            () -> assertThat(Thread.holdsLock(state)).isFalse(), MoreExecutors.directExecutor());
+    cleanup.signalCompletion();
+    assertThat(future.get().isDone()).isTrue();
+    SharedActionCallback callback = mock(SharedActionCallback.class);
+    for (ActionLookupData requester : ImmutableList.of(OWNER, SHARED_OWNER)) {
+      assertThat(
+              assertThrows(
+                  ActionExecutionException.class,
+                  () ->
+                      state.getResultOrDependOnFuture(
+                          mock(Environment.class), requester, mock(Action.class), callback)))
+          .isSameInstanceAs(failure);
+    }
+    verifyNoInteractions(callback);
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void recoveryInterruptionIsTerminalAndRetainsTheInterrupt() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    InterruptedException failure = new InterruptedException("cancelled recovery");
+    var cleanup = state.failLostInputRecovery(OWNER, ActionStepOrResult.of(failure));
+    assertThat(cleanup.step()).isSameInstanceAs(attempt);
+    cleanup.signalCompletion();
+    assertThat(
+            assertThrows(
+                InterruptedException.class,
+                () ->
+                    state.getResultOrDependOnFuture(
+                        mock(Environment.class),
+                        OWNER,
+                        mock(Action.class),
+                        mock(SharedActionCallback.class))))
+        .isSameInstanceAs(failure);
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void abandonedRecoveryTransfersCleanupOnceAndRestartsOldWaiters() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    state.getResultOrDependOnFuture(
+        waitingEnvironment(future),
+        SHARED_OWNER,
+        mock(Action.class),
+        mock(SharedActionCallback.class));
+    var cleanup = state.abandonLostInputRecovery();
+    assertThat(cleanup.step()).isSameInstanceAs(attempt);
+    assertThat(cleanup.exception()).isSameInstanceAs(attempt.failure);
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    assertThat(future.get().isDone()).isFalse();
+    cleanup.signalCompletion();
+    assertThat(future.get().isDone()).isTrue();
+    Environment env = mock(Environment.class);
+    assertThat(
+            state.getResultOrDependOnFuture(
+                env, OWNER, mock(Action.class), mock(SharedActionCallback.class)))
+        .isNull();
+    verify(env).dependOnFuture(any());
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void cancelledSharedWaiterDoesNotEraseOwnersLostInputFailure() throws Exception {
+    var attempt = new LostInputAttempt();
+    ActionExecutionState state = pendingState(attempt);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    state.getResultOrDependOnFuture(
+        waitingEnvironment(future),
+        SHARED_OWNER,
+        mock(Action.class),
+        mock(SharedActionCallback.class));
+    future.get().cancel(true);
+    assertThat(
+            assertThrows(
+                LostInputsActionExecutionException.class,
+                () ->
+                    state.getResultOrDependOnFuture(
+                        mock(Environment.class),
+                        OWNER,
+                        mock(Action.class),
+                        mock(SharedActionCallback.class))))
+        .isSameInstanceAs(attempt.failure);
+    assertThat(state.hasPendingLostInputs(OWNER)).isTrue();
+    assertThat(attempt.runs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void ordinaryUnfinishedStepStillResumesNormally() throws Exception {
+    AtomicInteger runs = new AtomicInteger();
+    ActionExecutionValue result = outputValue(OWNER);
+    ActionExecutionState state =
+        new ActionExecutionState(
+            OWNER,
+            new ActionStep() {
+              @Override
+              public ActionStepOrResult run(Environment env) {
+                return runs.incrementAndGet() == 1 ? this : ActionStepOrResult.of(result);
+              }
+            });
+    Environment waiting = mock(Environment.class);
+    when(waiting.valuesMissing()).thenReturn(true);
+    assertThat(
+            state.getResultOrDependOnFuture(
+                waiting, OWNER, mock(Action.class), mock(SharedActionCallback.class)))
+        .isNull();
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(
+            state.getResultOrDependOnFuture(
+                mock(Environment.class),
+                OWNER,
+                mock(Action.class),
+                mock(SharedActionCallback.class)))
+        .isSameInstanceAs(result);
+    assertThat(runs.get()).isEqualTo(2);
+    assertThat(state.isDone()).isTrue();
+  }
+
+  private static final class LostInputAttempt extends ActionStep {
+    final AtomicInteger runs = new AtomicInteger();
+    final LostInputsActionExecutionException failure =
+        mock(LostInputsActionExecutionException.class);
+
+    @Override
+    public ActionStepOrResult run(Environment env) throws LostInputsActionExecutionException {
+      runs.incrementAndGet();
+      throw failure;
+    }
+  }
+
+  private static ActionExecutionState pendingState(LostInputAttempt attempt) {
+    ActionExecutionState state = new ActionExecutionState(OWNER, attempt);
+    assertThrows(
+        LostInputsActionExecutionException.class,
+        () ->
+            state.getResultOrDependOnFuture(
+                mock(Environment.class),
+                OWNER,
+                mock(Action.class),
+                mock(SharedActionCallback.class)));
+    return state;
+  }
+
+  private static Environment waitingEnvironment(AtomicReference<ListenableFuture<?>> future) {
+    Environment env = mock(Environment.class);
+    when(env.valuesMissing()).thenReturn(true);
+    doAnswer(
+            invocation -> {
+              future.set(invocation.getArgument(0));
+              return null;
+            })
+        .when(env)
+        .dependOnFuture(any());
+    return env;
   }
 
   private static ActionExecutionValue outputValue(ActionLookupData owner) {

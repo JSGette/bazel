@@ -329,12 +329,38 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   }
 
   private void checkInvocationValueRead(@Nullable SkyKey depKey) {
+    if (skyKey instanceof InvocationControllerKey controller
+        && !invocationChildRead
+        && depKey != null
+        && controller.allowsRewind(depKey)) {
+      // Lookup APIs cannot throw SkyFunctionException. The evaluator translates this narrow
+      // contract violation to the same checked invocation failure as a forbidden explicit reset.
+      throw new InvocationRewindException(
+          new InvocationDependencyLedger.Failure(
+              "Reset and rewind capability cannot include a controller's direct semantic"
+                  + " dependency: "
+                  + depKey,
+              null));
+    }
     checkState(
         !(skyKey instanceof InvocationControllerKey controller)
             || invocationChildRead
             || (depKey != null && !controller.isCompletionOnlyDependency(depKey)),
         "Invocation completion children are not semantic values: %s",
         depKey);
+  }
+
+  static final class InvocationRewindException extends RuntimeException {
+    private final InvocationDependencyLedger.Failure failure;
+
+    private InvocationRewindException(InvocationDependencyLedger.Failure failure) {
+      super(failure);
+      this.failure = failure;
+    }
+
+    InvocationDependencyLedger.Failure failure() {
+      return failure;
+    }
   }
 
   @Nullable
@@ -365,9 +391,8 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   void processInvocationCompletions(NodeEntry entry, @Nullable SkyValue result)
       throws InvocationDependencyLedger.Failure, InterruptedException {
-    if (result instanceof SkyFunction.Reset && evaluatorContext.hasInvocationController()) {
-      throw new InvocationDependencyLedger.Failure(
-          "Reset and rewind are unsupported during an invocation controller evaluation", null);
+    if (result instanceof SkyFunction.Reset reset) {
+      evaluatorContext.checkInvocationRewind(skyKey, reset);
     }
     if (invocationFailure != null) {
       throw invocationFailure;

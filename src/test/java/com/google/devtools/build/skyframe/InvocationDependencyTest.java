@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
@@ -419,6 +420,386 @@ public final class InvocationDependencyTest {
       assertThat(result.hasError()).isTrue();
       assertThat(result.getError(key).getException()).hasMessageThat().contains("Reset and rewind");
       assertThat(ledger.records.get()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void ordinaryDescendantResetRequiresExplicitCapability() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey completion = GraphTester.skyKey("completion");
+      SkyKey descendant = GraphTester.skyKey("ordinary-descendant");
+      MixedController key = new MixedController(ledger.id, ledger, 1, descendant);
+      AtomicInteger attempts = new AtomicInteger();
+      tester
+          .getOrCreate(descendant)
+          .setBuilder(
+              (unused, env) -> {
+                attempts.incrementAndGet();
+                return SkyFunction.Reset.selfOnly(descendant);
+              });
+      tester.getOrCreate(completion).addDependency(descendant).setComputedValue(GraphTester.COPY);
+      controller(key, List.of(completion), unused -> {});
+
+      EvaluationResult<SkyValue> result = evaluate(key, evaluator(EvaluationProgressReceiver.NULL));
+
+      assertThat(key.allowsRewind(descendant)).isFalse();
+      assertThat(result.hasError()).isTrue();
+      assertThat(result.getError(key).getException()).hasMessageThat().contains("Reset and rewind");
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(ledger.records.get()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void deepDescendantRewindPreservesRetiredAndPendingReceipts() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey first = GraphTester.skyKey("first-completion");
+      SkyKey second = GraphTester.skyKey("second-completion");
+      SkyKey middle = GraphTester.skyKey("ordinary-middle");
+      SkyKey consumer = GraphTester.skyKey("ordinary-consumer");
+      SkyKey producer = GraphTester.skyKey("shared-producer");
+      RewindController key =
+          new RewindController(
+              ledger.id,
+              ledger,
+              1,
+              ImmutableSet.of(first, second),
+              ImmutableSet.of(consumer, producer));
+      AtomicInteger producerAttempts = new AtomicInteger();
+      AtomicInteger firstCompletions = new AtomicInteger();
+      AtomicInteger consumerAttempts = new AtomicInteger();
+      AtomicInteger rootSignals = new AtomicInteger();
+      AtomicInteger nativeResets = new AtomicInteger();
+      AtomicBoolean cursorDropped = new AtomicBoolean();
+      AtomicReference<ParallelEvaluator> active = new AtomicReference<>();
+      tester
+          .getOrCreate(producer)
+          .setBuilder(
+              (unused, env) -> new StringValue("producer-" + producerAttempts.incrementAndGet()));
+      tester
+          .getOrCreate(first)
+          .setBuilder(
+              (unused, env) -> {
+                SkyValue value = env.getValue(producer);
+                if (value != null) {
+                  firstCompletions.incrementAndGet();
+                }
+                return value;
+              });
+      tester
+          .getOrCreate(consumer)
+          .setBuilder(
+              (unused, env) -> {
+                SkyValue value = env.getValue(producer);
+                if (value == null) {
+                  return null;
+                }
+                if (consumerAttempts.incrementAndGet() == 1) {
+                  InvocationDependencyState receipts =
+                      active.get().evaluatorContext.invocationController(key);
+                  assertThat(receipts.retiredForTesting()).isEqualTo(1);
+                  assertThat(receipts.pendingCountForTesting()).isEqualTo(1);
+                  assertThat(entry(first).isDone()).isTrue();
+                  assertThat(entry(first).getReverseDepsForDoneEntry()).doesNotContain(key);
+                  var rewind = SkyFunction.Reset.newRewindGraphFor(consumer);
+                  rewind.putEdge(consumer, producer);
+                  return SkyFunction.Reset.of(rewind);
+                }
+                return value;
+              });
+      tester.getOrCreate(middle).addDependency(consumer).setComputedValue(GraphTester.COPY);
+      tester.getOrCreate(second).addDependency(middle).setComputedValue(GraphTester.COPY);
+      controller(
+          key,
+          List.of(first, second),
+          unused -> {
+            if (active.get().evaluatorContext.invocationController(key).retiredForTesting() == 1
+                && cursorDropped.compareAndSet(false, true)) {
+              active.get().stateCache.invalidate(key);
+            }
+          });
+      var notifying =
+          new NotifyingHelper.NotifyingProcessableGraph(
+              graph,
+              (node, type, order, context) -> {
+                if (type == NotifyingHelper.EventType.RESET_FOR_RESTART_FROM_SCRATCH) {
+                  assertThat(node).isEqualTo(consumer);
+                  nativeResets.incrementAndGet();
+                }
+                if (node.equals(key)
+                    && type == NotifyingHelper.EventType.SIGNAL
+                    && order == NotifyingHelper.Order.AFTER
+                    && key.completions().contains(context)) {
+                  rootSignals.incrementAndGet();
+                }
+              });
+      active.set(rewindingEvaluator(EvaluationProgressReceiver.NULL, notifying, unused -> {}));
+
+      EvaluationResult<SkyValue> result = evaluate(key, active.get());
+
+      assertThat(result.hasError()).isFalse();
+      assertThat(cursorDropped.get()).isTrue();
+      assertThat(producerAttempts.get()).isEqualTo(2);
+      assertThat(firstCompletions.get()).isEqualTo(1);
+      assertThat(consumerAttempts.get()).isEqualTo(2);
+      assertThat(nativeResets.get()).isEqualTo(1);
+      assertThat(rootSignals.get()).isEqualTo(2);
+      assertThat(ledger.recordCalls.get()).isEqualTo(2);
+      assertThat(ledger.records.get()).isEqualTo(2);
+      assertThat(ledger.contains(first).get()).isTrue();
+      assertThat(ledger.contains(second).get()).isTrue();
+      assertThat(entry(key).getDirectDeps()).isEmpty();
+      assertThat(active.get().evaluatorContext.invocationController(key).retiredForTesting())
+          .isEqualTo(2);
+      assertThat(active.get().evaluatorContext.invocationController(key).peakPendingForTesting())
+          .isEqualTo(1);
+    }
+  }
+
+  private enum ForbiddenResetNode {
+    CONNECTED_COMPLETION,
+    DISCONNECTED_COMPLETION,
+    DISCONNECTED_CONTROLLER,
+    DISCONNECTED_UNLISTED
+  }
+
+  @Test
+  public void forbiddenNodeAnywhereInRewindGraphRejectsBeforeNativeMutation(
+      @TestParameter ForbiddenResetNode forbiddenKind) throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey first = GraphTester.skyKey("retired-completion");
+      SkyKey second = GraphTester.skyKey("pending-completion");
+      SkyKey consumer = GraphTester.skyKey("ordinary-consumer");
+      SkyKey producer = GraphTester.skyKey("ordinary-producer");
+      SkyKey unlisted = GraphTester.skyKey("unlisted-node");
+      RewindController key =
+          new RewindController(
+              ledger.id,
+              ledger,
+              1,
+              ImmutableSet.of(first, second),
+              // Even an erroneous capability grant cannot authorize a completion-child rewind.
+              ImmutableSet.of(consumer, producer, first));
+      AtomicInteger nativeMutations = new AtomicInteger();
+      AtomicInteger attempts = new AtomicInteger();
+      tester.getOrCreate(first).setConstantValue(new StringValue("retired"));
+      tester.getOrCreate(producer).setConstantValue(new StringValue("producer"));
+      tester
+          .getOrCreate(consumer)
+          .setBuilder(
+              (unused, env) -> {
+                if (env.getValue(producer) == null) {
+                  return null;
+                }
+                attempts.incrementAndGet();
+                SkyKey forbidden =
+                    switch (forbiddenKind) {
+                      case CONNECTED_COMPLETION, DISCONNECTED_COMPLETION -> first;
+                      case DISCONNECTED_CONTROLLER -> key;
+                      case DISCONNECTED_UNLISTED -> unlisted;
+                    };
+                var rewind = SkyFunction.Reset.newRewindGraphFor(consumer);
+                rewind.putEdge(consumer, producer);
+                if (forbiddenKind == ForbiddenResetNode.CONNECTED_COMPLETION) {
+                  rewind.putEdge(producer, forbidden);
+                } else {
+                  rewind.addNode(forbidden);
+                }
+                return SkyFunction.Reset.of(rewind);
+              });
+      tester.getOrCreate(second).addDependency(consumer).setComputedValue(GraphTester.COPY);
+      controller(key, List.of(first, second), unused -> {});
+      var notifying =
+          new NotifyingHelper.NotifyingProcessableGraph(
+              graph,
+              (node, type, order, context) -> {
+                if (type == NotifyingHelper.EventType.MARK_DIRTY
+                    || type == NotifyingHelper.EventType.RESET_FOR_RESTART_FROM_SCRATCH) {
+                  nativeMutations.incrementAndGet();
+                }
+              });
+
+      EvaluationResult<SkyValue> result =
+          evaluate(key, evaluator(EvaluationProgressReceiver.NULL, notifying));
+
+      assertThat(result.hasError()).isTrue();
+      assertThat(result.getError(key).getException()).hasMessageThat().contains("Reset and rewind");
+      assertThat(nativeMutations.get()).isEqualTo(0);
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(entry(producer).isDone()).isTrue();
+      assertThat(entry(producer).getValue()).isEqualTo(new StringValue("producer"));
+      assertThat(ledger.recordCalls.get()).isEqualTo(1);
+      assertThat(ledger.records.get()).isEqualTo(1);
+      assertThat(ledger.contains(first).get()).isTrue();
+      assertThat(ledger.contains(second).get()).isFalse();
+    }
+  }
+
+  @Test
+  public void controllerCannotReadRewindableOrdinaryDependency() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey ordinary = GraphTester.skyKey("rewindable-ordinary");
+      RewindController key =
+          new RewindController(ledger.id, ledger, 1, ImmutableSet.of(), ImmutableSet.of(ordinary));
+      AtomicInteger ordinaryComputes = new AtomicInteger();
+      Event diagnostic = Event.error("diagnostic before forbidden rewindable read");
+      assertThat(diagnostic.storeForReplay()).isTrue();
+      tester
+          .getOrCreate(ordinary)
+          .setBuilder(
+              (unused, env) -> {
+                ordinaryComputes.incrementAndGet();
+                return new StringValue("ordinary");
+              });
+      tester
+          .getOrCreate(key)
+          .setBuilder(
+              (unused, env) -> {
+                env.getListener().handle(diagnostic);
+                return env.getValue(ordinary);
+              });
+
+      EvaluationResult<SkyValue> result = evaluate(key, evaluator(EvaluationProgressReceiver.NULL));
+
+      assertThat(result.hasError()).isTrue();
+      assertThat(result.getError(key).getException()).hasMessageThat().contains("Reset and rewind");
+      assertThat(ordinaryComputes.get()).isEqualTo(0);
+      assertThat(graph.getIfPresent(ordinary)).isNull();
+      assertThat(ledger.records.get()).isEqualTo(0);
+      assertThat(
+              events.getEvents().stream()
+                  .filter(event -> event.getMessage().equals(diagnostic.getMessage()))
+                  .count())
+          .isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void protectedAutomaticRestartAbortsBeforeResetOrStateEviction() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey protectedChild = GraphTester.skyKey("protected-completion");
+      SkyKey otherChild = GraphTester.skyKey("other-completion");
+      SkyKey consumer = GraphTester.skyKey("rewinding-consumer");
+      SkyKey producer = GraphTester.skyKey("rewound-producer");
+      RewindController key =
+          new RewindController(
+              ledger.id,
+              ledger,
+              2,
+              ImmutableSet.of(protectedChild, otherChild),
+              ImmutableSet.of(consumer, producer));
+      SettableFuture<Void> protectedWaiting = SettableFuture.create();
+      SettableFuture<Void> releaseProtected = SettableFuture.create();
+      SettableFuture<Void> holdProducer = SettableFuture.create();
+      AtomicInteger producerAttempts = new AtomicInteger();
+      AtomicInteger protectedResets = new AtomicInteger();
+      AtomicBoolean consumerRewound = new AtomicBoolean();
+      AtomicBoolean foundUndone = new AtomicBoolean();
+      AtomicBoolean observedBeforeTeardown = new AtomicBoolean();
+      AtomicBoolean ownerClosed = new AtomicBoolean();
+      AtomicReference<ParallelEvaluator> active = new AtomicReference<>();
+      Environment.SkyKeyComputeState owner =
+          new Environment.SkyKeyComputeState() {
+            @Override
+            public void close() {
+              ownerClosed.set(true);
+            }
+          };
+      tester
+          .getOrCreate(producer)
+          .setBuilder(
+              (unused, env) -> {
+                if (producerAttempts.incrementAndGet() == 1) {
+                  return new StringValue("first producer");
+                }
+                releaseProtected.set(null);
+                env.dependOnFuture(holdProducer);
+                return null;
+              });
+      tester
+          .getOrCreate(protectedChild)
+          .setBuilder(
+              (unused, env) -> {
+                if (env.getValue(producer) == null) {
+                  return null;
+                }
+                assertThat(env.getState(() -> owner)).isSameInstanceAs(owner);
+                env.dependOnFuture(releaseProtected);
+                return null;
+              });
+      tester
+          .getOrCreate(consumer)
+          .setBuilder(
+              (unused, env) -> {
+                if (!protectedWaiting.isDone()) {
+                  env.dependOnFuture(protectedWaiting);
+                  return null;
+                }
+                if (env.getValue(producer) == null) {
+                  return null;
+                }
+                assertThat(consumerRewound.compareAndSet(false, true)).isTrue();
+                var rewind = SkyFunction.Reset.newRewindGraphFor(consumer);
+                rewind.putEdge(consumer, producer);
+                return SkyFunction.Reset.of(rewind);
+              });
+      tester.getOrCreate(otherChild).addDependency(consumer).setComputedValue(GraphTester.COPY);
+      controller(key, List.of(protectedChild, otherChild), unused -> {});
+      var notifying =
+          new NotifyingHelper.NotifyingProcessableGraph(
+              graph,
+              (node, type, order, context) -> {
+                if (node.equals(protectedChild)
+                    && type == NotifyingHelper.EventType.ADD_EXTERNAL_DEP
+                    && order == NotifyingHelper.Order.AFTER) {
+                  protectedWaiting.set(null);
+                }
+                if ((node.equals(protectedChild) || node.equals(key))
+                    && type == NotifyingHelper.EventType.RESET_FOR_RESTART_FROM_SCRATCH) {
+                  protectedResets.incrementAndGet();
+                }
+              });
+      EvaluationProgressReceiver receiver =
+          new EvaluationProgressReceiver() {
+            @Override
+            public void stateEnding(SkyKey node, NodeState state) {
+              if (node.equals(protectedChild)
+                  && state == NodeState.INITIALIZING_ENVIRONMENT
+                  && foundUndone.get()) {
+                // This finally block runs while the worker unwinds, before evaluator teardown.
+                assertThat(active.get().stateCache.getIfPresent(protectedChild))
+                    .isSameInstanceAs(owner);
+                assertThat(ownerClosed.get()).isFalse();
+                observedBeforeTeardown.set(true);
+              }
+            }
+          };
+      active.set(
+          rewindingEvaluator(
+              receiver,
+              notifying,
+              node -> {
+                assertThat(node).isEqualTo(protectedChild);
+                foundUndone.set(true);
+              }));
+      try {
+        EvaluationResult<SkyValue> result = evaluate(key, active.get());
+
+        assertThat(result.hasError()).isTrue();
+        assertThat(result.getError(key).getException())
+            .hasMessageThat()
+            .contains("Reset and rewind");
+        assertThat(consumerRewound.get()).isTrue();
+        assertThat(producerAttempts.get()).isEqualTo(2);
+        assertThat(foundUndone.get()).isTrue();
+        assertThat(observedBeforeTeardown.get()).isTrue();
+        assertThat(protectedResets.get()).isEqualTo(0);
+        assertThat(ledger.records.get()).isEqualTo(0);
+      } finally {
+        protectedWaiting.set(null);
+        releaseProtected.set(null);
+        holdProducer.set(null);
+      }
     }
   }
 
@@ -993,6 +1374,29 @@ public final class InvocationDependencyTest {
     }
   }
 
+  private record RewindController(
+      UUID invocationId,
+      InvocationDependencyLedger completionLedger,
+      int maxPendingCompletions,
+      ImmutableSet<SkyKey> completions,
+      ImmutableSet<SkyKey> rewindable)
+      implements InvocationControllerKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.FOR_TESTING;
+    }
+
+    @Override
+    public boolean isCompletionOnlyDependency(SkyKey child) {
+      return completions.contains(child);
+    }
+
+    @Override
+    public boolean allowsRewind(SkyKey child) {
+      return rewindable.contains(child);
+    }
+  }
+
   private record NonHermeticController(
       UUID invocationId,
       InvocationDependencyLedger completionLedger,
@@ -1028,6 +1432,31 @@ public final class InvocationDependencyTest {
 
   private ParallelEvaluator evaluator(
       EvaluationProgressReceiver receiver, ProcessableGraph graph, Version graphVersion) {
+    return evaluator(receiver, graph, graphVersion, GraphInconsistencyReceiver.THROWING);
+  }
+
+  private ParallelEvaluator rewindingEvaluator(
+      EvaluationProgressReceiver receiver, ProcessableGraph graph, Consumer<SkyKey> foundUndone) {
+    return evaluator(
+        receiver,
+        graph,
+        IntVersion.of(version++),
+        (key, others, inconsistency) -> {
+          switch (inconsistency) {
+            case RESET_REQUESTED, PARENT_FORCE_REBUILD_OF_CHILD -> {}
+            case BUILDING_PARENT_FOUND_UNDONE_CHILD -> foundUndone.accept(key);
+            default ->
+                GraphInconsistencyReceiver.THROWING.noteInconsistencyAndMaybeThrow(
+                    key, others, inconsistency);
+          }
+        });
+  }
+
+  private ParallelEvaluator evaluator(
+      EvaluationProgressReceiver receiver,
+      ProcessableGraph graph,
+      Version graphVersion,
+      GraphInconsistencyReceiver inconsistencyReceiver) {
     return new ParallelEvaluator(
         graph,
         graphVersion,
@@ -1038,7 +1467,7 @@ public final class InvocationDependencyTest {
         EventFilter.FULL_STORAGE,
         ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
         new DirtyAndInflightTrackingProgressReceiver(receiver),
-        GraphInconsistencyReceiver.THROWING,
+        inconsistencyReceiver,
         AbstractQueueVisitor.create(
             "invocation-test", 2, ParallelEvaluatorErrorClassifier.instance()),
         new SimpleCycleDetector(true),
@@ -1069,6 +1498,7 @@ public final class InvocationDependencyTest {
   /** Exact, asynchronous append ledger with fsync; deliberately no resident completed-key index. */
   private static final class FileLedger implements InvocationDependencyLedger, AutoCloseable {
     final UUID id = UUID.randomUUID();
+    final AtomicInteger recordCalls = new AtomicInteger();
     final AtomicInteger records = new AtomicInteger();
     final Path path;
     final AtomicBoolean claimed = new AtomicBoolean();
@@ -1123,6 +1553,7 @@ public final class InvocationDependencyTest {
 
     @Override
     public ListenableFuture<Void> record(SkyKey key) {
+      recordCalls.incrementAndGet();
       byte[] bytes = encode(key);
       return io.submit(
           () -> {

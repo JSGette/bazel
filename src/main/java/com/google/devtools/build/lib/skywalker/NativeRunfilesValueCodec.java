@@ -64,21 +64,27 @@ import javax.annotation.Nullable;
  * Native key/path interners retain their normal behavior.
  *
  * <p>Only exact native trees, default empty-file suppliers, ordinary source/derived inputs and
- * local regular metadata are supported. Trees, filesets, custom suppliers, nonordinary input
- * artifacts, unknown owners and other metadata fail closed. Inputs must be quiescent. Bytes must be
- * authenticated by the caller: this format header binds schema/runtime, not payload integrity.
- * Mapping expansion is admitted before invoking the native digest-computing constructor. These are
- * conservative declared structural allocations, not measured heap ownership.
+ * local regular metadata (including resolved symlinks to exact local regular files) are supported.
+ * Trees, filesets, custom suppliers, nonordinary input artifacts, unknown owners and other metadata
+ * fail closed. Inputs must be quiescent. Bytes must be authenticated by the caller: this format
+ * header binds schema/runtime, not payload integrity. Mapping expansion is admitted before invoking
+ * the native digest-computing constructor. These are conservative declared structural allocations,
+ * not measured heap ownership.
  */
 public final class NativeRunfilesValueCodec {
-  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 1};
-  private static final String FORMAT = "strict-native-runfiles-prerequisite-v1";
+  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 2};
+  private static final String FORMAT = "strict-native-runfiles-prerequisite-v2";
   private static final int HEADER_BYTES = MAGIC.length + 32;
   private static final int MAX_ENTRIES = 4096;
   private static final int MAX_PATH_CHARS = 1024;
   private static final int MAX_PATH_SEGMENTS = 64;
   private static final Class<?> REGULAR_METADATA_CLASS =
       FileArtifactValue.createForNormalFile(new byte[0], null, 0).getClass();
+  private static final Class<?> RESOLVED_METADATA_CLASS =
+      FileArtifactValue.createFromExistingWithResolvedPath(
+              FileArtifactValue.createForNormalFile(new byte[0], null, 0),
+              PathFragment.create("/resolved"))
+          .getClass();
   private final FileSystem fileSystem;
   private final SerializationLimits limits;
   private final int maximumRecordBytes;
@@ -429,28 +435,66 @@ public final class NativeRunfilesValueCodec {
     return new FileContentsProxy(in.readInt64(), in.readInt64(), in.readInt64());
   }
 
-  private static void requireMetadata(FileArtifactValue value) throws SerializationException {
-    if (value.getClass() != REGULAR_METADATA_CLASS
-        || value.getDigest() == null
-        || value.getDigest().length > 64
-        || value.getSize() < 0) {
+  private static void requireMetadata(SerializationDependencyProvider c, FileArtifactValue value)
+      throws SerializationException {
+    boolean resolved = value.getClass() == RESOLVED_METADATA_CLASS;
+    if (value.getClass() != REGULAR_METADATA_CLASS && !resolved) {
       throw invalid("Only bounded local regular input metadata is supported");
     }
+    try {
+      byte[] digest = value.getDigest();
+      long size = value.getSize();
+      if (digest == null || digest.length > 64 || size < 0) {
+        throw invalid("Invalid local regular input metadata");
+      }
+      if (resolved) {
+        var path = value.getResolvedPath();
+        requireResolvedPath(path);
+        // The native wrapper hides its delegate. Keep the known regular wrapper on the LEFT:
+        // its final native delegate's equals first checks exact class, then digest/proxy/size.
+        // An unknown delegate can mimic the scalars or lie in equals, so reversing this test
+        // would admit remote, inline or custom implementations. Native construction flattens
+        // repeated resolved wrappers, which this one resolved path faithfully represents.
+        admission(c).reserveObjects(2);
+        admission(c).reserveBytes(96);
+        var regular = FileArtifactValue.createForNormalFile(digest, value.getContentsProxy(), size);
+        if (!FileArtifactValue.createFromExistingWithResolvedPath(regular, path).equals(value)) {
+          throw invalid("Resolved input delegate is not exact local regular metadata");
+        }
+      }
+    } catch (RuntimeException unsupportedDelegate) {
+      // Unknown delegates may reject scalar reads; do not format them or retain their exception.
+      throw invalid("Unsupported resolved input metadata delegate");
+    }
+  }
+
+  private static void requireResolvedPath(@Nullable PathFragment path)
+      throws SerializationException {
+    if (path == null || !path.isAbsolute()) {
+      throw invalid("Resolved input path must be absolute");
+    }
+    requirePath(path);
   }
 
   private void writeMetadata(SerializationContext c, FileArtifactValue value, CodedOutputStream out)
       throws SerializationException, IOException {
-    requireMetadata(value);
+    requireMetadata(c, value);
+    boolean resolved = value.getClass() == RESOLVED_METADATA_CLASS;
+    out.writeBoolNoTag(resolved);
     byte[] digest = value.getDigest();
     collection(admission(c), digest.length, 1, 16);
     out.writeUInt32NoTag(digest.length);
     out.writeRawBytes(digest);
     c.serialize(value.getContentsProxy(), out);
     out.writeInt64NoTag(value.getSize());
+    if (resolved) {
+      c.serialize(value.getResolvedPath(), out);
+    }
   }
 
   private FileArtifactValue readMetadata(DeserializationContext c, CodedInputStream in)
       throws SerializationException, IOException {
+    boolean resolved = readBoolean(in);
     int size = in.readUInt32();
     if (size < 0 || size > 64) {
       throw invalid("Invalid regular input digest length");
@@ -463,7 +507,15 @@ public final class NativeRunfilesValueCodec {
       throw invalid("Negative regular input size");
     }
     admission(c).reserveBytes(40);
-    return FileArtifactValue.createForNormalFile(digest, proxy, length);
+    var regular = FileArtifactValue.createForNormalFile(digest, proxy, length);
+    if (!resolved) {
+      return regular;
+    }
+    var path = NativeAnalysisObjectCodecs.read(c, in, PathFragment.class);
+    requireResolvedPath(path);
+    admission(c).reserveObjects(1);
+    admission(c).reserveBytes(40);
+    return FileArtifactValue.createFromExistingWithResolvedPath(regular, path);
   }
 
   private void writeRich(SerializationContext c, RunfilesArtifactValue value, CodedOutputStream out)
@@ -486,7 +538,7 @@ public final class NativeRunfilesValueCodec {
     collection(admission(c), data.fileValues().size(), 8, 32);
     out.writeUInt32NoTag(data.fileValues().size());
     for (FileArtifactValue metadata : data.fileValues()) {
-      requireMetadata(metadata);
+      requireMetadata(c, metadata);
       c.serialize(metadata, out);
     }
   }
@@ -506,7 +558,7 @@ public final class NativeRunfilesValueCodec {
     var values = ImmutableList.<FileArtifactValue>builderWithExpectedSize(size);
     for (int i = 0; i < size; i++) {
       var value = NativeAnalysisObjectCodecs.read(c, in, FileArtifactValue.class);
-      requireMetadata(value);
+      requireMetadata(c, value);
       values.add(value);
     }
     // Never call getMapping/getArtifacts while admitting producer values. Decode owns its newly

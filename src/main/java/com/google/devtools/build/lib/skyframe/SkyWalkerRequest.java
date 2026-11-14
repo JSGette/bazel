@@ -18,6 +18,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
 import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
 import com.google.devtools.build.lib.cmdline.Label;
@@ -27,6 +29,7 @@ import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
 import com.google.devtools.build.lib.cmdline.SignedTargetPattern.Sign;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
 import com.google.devtools.build.lib.cmdline.TargetPattern;
+import com.google.devtools.build.lib.collect.nestedset.ArtifactNestedSetKey;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
@@ -257,6 +260,22 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
   @Override
   public boolean isCompletionOnlyDependency(SkyKey child) {
     return child instanceof BuildDriverKey;
+  }
+
+  @Override
+  public boolean allowsRewind(SkyKey key) {
+    // Native lost-input repair only rewinds actions and their artifact/aggregate paths. Keep
+    // loading, analysis, target/test/aspect-completion rewinds, and this request's retained
+    // ordinary
+    // dependencies outside that capability. Workspace-status recovery is excluded because those
+    // actions are direct request deps; extra-action recovery is also outside this finite slice.
+    // prepareInvocation fixes their identities before evaluator admission; the predicate remains
+    // immutable throughout evaluation. BuildTool rejects extra-action listeners before admission.
+    return store != null
+        && !workspaceStatusKeys.contains(key)
+        && (key instanceof ActionLookupData
+            || key instanceof ArtifactNestedSetKey
+            || key instanceof DerivedArtifact);
   }
 
   /** Called before evaluator admission; opening the catalog itself is asynchronous. */

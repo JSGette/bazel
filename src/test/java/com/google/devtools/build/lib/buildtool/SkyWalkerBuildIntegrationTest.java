@@ -32,6 +32,7 @@ import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.io.RecordingOutErr;
+import com.google.devtools.common.options.OptionsParsingException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -620,6 +621,22 @@ public final class SkyWalkerBuildIntegrationTest extends BuildIntegrationTestCas
   @Test
   public void packageDependentAutoFilterIsRejectedBeforeDiscovery() throws Exception {
     assertTargetDependentAutoFilterRejected("packages");
+  }
+
+  @Test
+  public void actionListenersAreRejectedBeforeDiscoveryOrRewindAdmission() throws Exception {
+    write("extra_rejected/BUILD", "fail('BUILD must not be evaluated')");
+    addOptions("--experimental_action_listener=//extra_rejected:listener");
+
+    OptionsParsingException failure =
+        assertThrows(OptionsParsingException.class, () -> buildTarget("//extra_rejected/..."));
+
+    assertThat(failure)
+        .hasMessageThat()
+        .isEqualTo(
+            "SkyWalker currently does not support --experimental_action_listener with its"
+                + " bounded invocation rewind capability");
+    assertThat(progress).isEmpty();
   }
 
   @Test

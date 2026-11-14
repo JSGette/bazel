@@ -307,6 +307,13 @@ public class BuildTool {
 
       TargetPatternPhaseValue targetPatternPhaseValue;
       if (request.getBuildOptions().getSkyWalker()) {
+        if (!buildOptions.get(CoreOptions.class).getActionListeners().isEmpty()) {
+          // BuildDriver retains direct extra-action dependencies alongside target completion.
+          // Their rewind can require resetting a completion-only driver after it has signaled.
+          throw new OptionsParsingException(
+              "SkyWalker currently does not support --experimental_action_listener with its"
+                  + " bounded invocation rewind capability");
+        }
         if (request.getBuildOptions().getEnforceProjectConfigs()) {
           throw new OptionsParsingException(
               "SkyWalker currently requires --noenforce_project_configs; lazy PROJECT.scl"

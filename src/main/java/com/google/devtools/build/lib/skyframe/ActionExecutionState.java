@@ -62,6 +62,12 @@ final class ActionExecutionState {
   @GuardedBy("this")
   private ActionStepOrResult state;
 
+  // A lost-input attempt has not completed. Retain its exception independently of evictable
+  // SkyKeyComputeState, and keep the original step for eventual execution-context cleanup.
+  @GuardedBy("this")
+  @Nullable
+  private LostInputsActionExecutionException pendingLostInputs;
+
   /**
    * A future to represent action completion of the primary action (randomly picked from the set of
    * shared actions). This is initially {@code null}, and is only set to a non-null value if this
@@ -91,6 +97,63 @@ final class ActionExecutionState {
 
   synchronized boolean isDone() {
     return state.isDone();
+  }
+
+  synchronized boolean hasPendingLostInputs(ActionLookupData requester) {
+    return actionLookupData.equals(requester) && pendingLostInputs != null;
+  }
+
+  /** Read-only attempt identity for event accounting; this does not transfer cleanup ownership. */
+  record PendingLostInputAttempt(
+      ActionStepOrResult step, LostInputsActionExecutionException exception) {}
+
+  @Nullable
+  synchronized PendingLostInputAttempt pendingLostInputAttempt(ActionLookupData requester) {
+    return hasPendingLostInputs(requester)
+        ? new PendingLostInputAttempt(state, pendingLostInputs)
+        : null;
+  }
+
+  /**
+   * Transfers cleanup exactly once; the caller closes resources and signals outside the monitor.
+   */
+  record LostInputRecovery(
+      ActionStepOrResult step,
+      LostInputsActionExecutionException exception,
+      @Nullable SettableFuture<Void> completionFuture) {
+    void signalCompletion() {
+      if (completionFuture != null) {
+        completionFuture.set(null);
+      }
+    }
+  }
+
+  @Nullable
+  synchronized LostInputRecovery failLostInputRecovery(
+      ActionLookupData requester, ActionStepOrResult failure) {
+    Preconditions.checkArgument(failure instanceof Exceptional);
+    return finishLostInputRecovery(requester, failure);
+  }
+
+  /** Called after evaluation stops, including reference failures raised outside the SkyFunction. */
+  @Nullable
+  synchronized LostInputRecovery abandonLostInputRecovery() {
+    return finishLostInputRecovery(actionLookupData, Obsolete.INSTANCE);
+  }
+
+  @GuardedBy("this")
+  @Nullable
+  private LostInputRecovery finishLostInputRecovery(
+      ActionLookupData requester, ActionStepOrResult terminalState) {
+    if (!hasPendingLostInputs(requester)) {
+      return null;
+    }
+    Preconditions.checkState(!state.isDone());
+    var recovery = new LostInputRecovery(state, pendingLostInputs, completionFuture);
+    state = terminalState;
+    pendingLostInputs = null;
+    completionFuture = null;
+    return recovery;
   }
 
   /** Exchanges only this primary action's exact completed generation; never changes doneness. */
@@ -198,9 +261,15 @@ final class ActionExecutionState {
         scheduleRestart(env);
         return null;
       }
+      if (pendingLostInputs != null) {
+        // Only the physical owner enters this method. Shared actions keep waiting for rewinding
+        // to obsolete the attempt, or for a terminal recovery failure to complete it.
+        throw pendingLostInputs;
+      }
       original = state;
     }
     ActionStepOrResult current = original;
+    LostInputsActionExecutionException lostInputs = null;
     // We do the work _outside_ a synchronized block to avoid blocking threads working on shared
     // actions that only want to register with the completionFuture.
     try {
@@ -224,11 +293,15 @@ final class ActionExecutionState {
           return null;
         }
       }
+    } catch (LostInputsActionExecutionException e) {
+      lostInputs = e;
+      throw e;
     } finally {
       synchronized (this) {
         if (state != Obsolete.INSTANCE) {
           Preconditions.checkState(state == original, "Another thread illegally modified state");
           state = current;
+          pendingLostInputs = lostInputs;
           if (current.isDone() && completionFuture != null) {
             completionFuture.set(null);
             completionFuture = null;
@@ -245,9 +318,11 @@ final class ActionExecutionState {
    * with a reference to this state will restart, and signals to coalesced shared actions that they
    * should re-evaluate.
    *
-   * <p>Returns the {@link ActionStepOrResult} prior to this call.
+   * <p>Returns the previous step only when this call obsoletes the state. A non-owner cannot take
+   * cleanup ownership of an unfinished attempt.
    */
   @CanIgnoreReturnValue
+  @Nullable
   synchronized ActionStepOrResult obsolete(
       SkyKey requester,
       ConcurrentMap<OwnerlessArtifactWrapper, ActionExecutionState> buildActionMap,
@@ -265,6 +340,7 @@ final class ActionExecutionState {
           actionLookupData,
           removedState.actionLookupData);
       state = Obsolete.INSTANCE;
+      pendingLostInputs = null;
       if (completionFuture != null) {
         completionFuture.set(null);
         completionFuture = null;
@@ -285,6 +361,8 @@ final class ActionExecutionState {
           actionLookupData,
           removedState.actionLookupData);
       state = Obsolete.INSTANCE;
+    } else {
+      return null;
     }
     return priorState;
   }

@@ -162,6 +162,33 @@ class ParallelEvaluatorContext {
     return invocationController != null;
   }
 
+  void checkInvocationRewind(SkyKey key) throws InvocationDependencyLedger.Failure {
+    if (invocationController == null) {
+      return;
+    }
+    InvocationControllerKey controller = invocationController.key();
+    if (key instanceof InvocationControllerKey
+        || controller.equals(key)
+        || controller.isCompletionOnlyDependency(key)
+        || !controller.allowsRewind(key)) {
+      throw new InvocationDependencyLedger.Failure(
+          "Reset and rewind are not permitted for invocation key: " + key, null);
+    }
+  }
+
+  void checkInvocationRewind(SkyKey owner, SkyFunction.Reset reset)
+      throws InvocationDependencyLedger.Failure {
+    if (invocationController == null) {
+      return;
+    }
+    checkInvocationRewind(owner);
+    // Check all nodes, including disconnected ones, before native traversal mutates any entry.
+    // The capability is immutable, so this admission check needs no growing per-key registry.
+    for (SkyKey key : reset.rewindGraph().nodes()) {
+      checkInvocationRewind(key);
+    }
+  }
+
   SkyKey abortInvocationController(ErrorInfo error) {
     InvocationDependencyState controller = checkNotNull(invocationController);
     controller.stopWakeups();

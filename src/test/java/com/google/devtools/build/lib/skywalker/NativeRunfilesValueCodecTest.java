@@ -21,6 +21,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
+import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.FilesetOutputTree;
 import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesTree;
@@ -49,6 +50,7 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -167,6 +169,10 @@ public final class NativeRunfilesValueCodecTest {
   }
 
   private ActionExecutionValue simpleValue() {
+    return singleFileValue(metadata(0));
+  }
+
+  private ActionExecutionValue singleFileValue(FileArtifactValue metadata) {
     var file = source("pkg/source", ArtifactOwner.NULL_OWNER);
     return value(
         tree(
@@ -176,7 +182,7 @@ public final class NativeRunfilesValueCodecTest {
             false,
             RunfileSymlinksMode.CREATE),
         ImmutableList.of(file),
-        ImmutableList.of(metadata(0)));
+        ImmutableList.of(metadata));
   }
 
   private static RunfilesArtifactValue rich(ActionExecutionValue value) {
@@ -408,8 +414,6 @@ public final class NativeRunfilesValueCodecTest {
         ImmutableList.of(
             FileArtifactValue.createForRemoteFile(new byte[] {1}, 17, 1),
             FileArtifactValue.createForDirectoryWithHash(new byte[] {1}),
-            FileArtifactValue.createFromExistingWithResolvedPath(
-                metadata(0), PathFragment.create("/resolved/source")),
             FileArtifactValue.createForNormalFile(new byte[65], null, 17))) {
       var original = value(tree, ImmutableList.of(file), ImmutableList.of(unsupported));
       assertThrows(SerializationException.class, () -> encode(codec(), original));
@@ -461,6 +465,173 @@ public final class NativeRunfilesValueCodecTest {
                 ImmutableList.of(FilesetOutputTree.EMPTY)),
             FileArtifactValue.RUNFILES_TREE_MARKER);
     assertThrows(SerializationException.class, () -> encode(codec(), filesetValue));
+  }
+
+  @Test
+  public void resolvedRegularMetadataPreservesPathProxyFlatteningAndPageAliasesWithoutIo()
+      throws Exception {
+    var first = generated("first", foreignKey("producer", "resolved", 0));
+    var second = generated("second", first.getGeneratingActionKey());
+    var tree =
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(first).addArtifact(second).build(),
+            null,
+            false,
+            false,
+            RunfileSymlinksMode.CREATE);
+    for (int n : ImmutableList.of(0, 1)) {
+      var regular = metadata(n);
+      var path = PathFragment.create("/outside-execroot/sdk/resolved-" + n);
+      var wrapped = FileArtifactValue.createFromExistingWithResolvedPath(regular, path);
+      var flattened = FileArtifactValue.createFromExistingWithResolvedPath(wrapped, path);
+      var original =
+          value(tree, ImmutableList.of(first, second), ImmutableList.of(flattened, flattened));
+      var codec = codec();
+      var restored = codec.read(key, encode(codec, original));
+      var values = rich(restored).serializationData().fileValues();
+      assertThat(values.get(0)).isSameInstanceAs(values.get(1));
+      assertThat(values.get(0)).isNotSameInstanceAs(flattened);
+      assertThat(values.get(0).getClass()).isEqualTo(flattened.getClass());
+      assertThat(values.get(0)).isEqualTo(flattened);
+      assertThat(values.get(0).hashCode()).isEqualTo(flattened.hashCode());
+      assertThat(values.get(0).getResolvedPath()).isEqualTo(path);
+      assertThat(values.get(0).getContentsProxy()).isEqualTo(regular.getContentsProxy());
+      assertThat(values.get(0).getDigest()).isEqualTo(regular.getDigest());
+      assertThat(values.get(0).getSize()).isEqualTo(regular.getSize());
+      assertThat(rich(restored).getMetadata()).isEqualTo(rich(original).getMetadata());
+      assertThat(fingerprint(rich(restored).getRunfilesTree(), true))
+          .isEqualTo(fingerprint(tree, true));
+    }
+  }
+
+  @Test
+  public void resolvedRemoteInlineDirectoryAndDishonestDelegatesFailClosed() throws Exception {
+    var ordinary = metadata(1);
+    var path = PathFragment.create("/unsupported/resolved");
+    var dishonest = new RegularLookingMetadata(ordinary);
+    var dishonestWrapper = FileArtifactValue.createFromExistingWithResolvedPath(dishonest, path);
+    var regularWrapper = FileArtifactValue.createFromExistingWithResolvedPath(ordinary, path);
+    assertThat(dishonestWrapper.equals(regularWrapper)).isTrue();
+    assertThat(regularWrapper.equals(dishonestWrapper)).isFalse();
+    for (var delegate :
+        ImmutableList.of(
+            dishonest,
+            FileArtifactValue.createForRemoteFile(ordinary.getDigest(), ordinary.getSize(), 2),
+            FileArtifactValue.createForRemoteFileWithMaterializationData(
+                ordinary.getDigest(), ordinary.getSize(), 2, null, true),
+            FileArtifactValue.createForInlineFile(
+                new byte[] {1, 2, 3}, fileSystem.getDigestFunction().getHashFunction()),
+            FileArtifactValue.createForDirectoryWithHash(new byte[] {1}),
+            FileArtifactValue.createForDirectoryWithMtime(123),
+            FileArtifactValue.createForNormalFile(new byte[65], null, 17))) {
+      var original =
+          singleFileValue(FileArtifactValue.createFromExistingWithResolvedPath(delegate, path));
+      assertThrows(SerializationException.class, () -> encode(codec(), original));
+    }
+    assertThat(codec().read(key, encode(codec(), singleFileValue(regularWrapper)))).isNotNull();
+  }
+
+  @Test
+  public void resolvedPathsAndMetadataFramingRemainBoundedAndStrict() throws Exception {
+    var codec = codec();
+    assertThat(codec.formatId()).startsWith("strict-native-runfiles-prerequisite-v2:");
+    for (String path : ImmutableList.of("/" + "x".repeat(1025), "/a".repeat(65))) {
+      var original =
+          singleFileValue(
+              FileArtifactValue.createFromExistingWithResolvedPath(
+                  metadata(0), PathFragment.create(path)));
+      assertThrows(SerializationException.class, () -> encode(codec, original));
+    }
+    byte[] digest = {41, 42, 43, 44, 45, 46, 47};
+    var path = PathFragment.create("/unique-resolved-path-framing-check");
+    var original =
+        singleFileValue(
+            FileArtifactValue.createFromExistingWithResolvedPath(
+                FileArtifactValue.createForNormalFile(digest, null, 17), path));
+    byte[] bytes = encode(codec, original);
+    int digestAt = uniqueOffset(bytes, digest);
+    assertThat(bytes[digestAt - 1]).isEqualTo((byte) digest.length);
+    assertThat(bytes[digestAt - 2]).isEqualTo((byte) 1);
+    byte[] invalidTag = bytes.clone();
+    invalidTag[digestAt - 2] = 2;
+    byte[] longDigest = bytes.clone();
+    longDigest[digestAt - 1] = 65;
+    byte[] relativePath = bytes.clone();
+    relativePath[uniqueOffset(bytes, path.getPathString().getBytes(StandardCharsets.UTF_8))] = 'x';
+    byte[] oldVersion = bytes.clone();
+    oldVersion[4] = 1;
+    for (byte[] malformed :
+        ImmutableList.of(
+            invalidTag,
+            longDigest,
+            relativePath,
+            oldVersion,
+            Arrays.copyOf(bytes, digestAt + 2),
+            Arrays.copyOf(bytes, bytes.length - 1))) {
+      assertThrows(SerializationException.class, () -> codec.read(key, malformed));
+    }
+    assertThat(codec.read(key, bytes)).isNotNull();
+  }
+
+  private static int uniqueOffset(byte[] bytes, byte[] pattern) {
+    int found = -1;
+    for (int i = 0; i <= bytes.length - pattern.length; i++) {
+      if (Arrays.equals(bytes, i, i + pattern.length, pattern, 0, pattern.length)) {
+        assertThat(found).isEqualTo(-1);
+        found = i;
+      }
+    }
+    assertThat(found).isAtLeast(0);
+    return found;
+  }
+
+  /** Matches public scalars and lies in equals, but is not the exact native regular class. */
+  private static final class RegularLookingMetadata extends FileArtifactValue {
+    private final FileArtifactValue regular;
+
+    RegularLookingMetadata(FileArtifactValue regular) {
+      this.regular = regular;
+    }
+
+    @Override
+    public FileStateType getType() {
+      return FileStateType.REGULAR_FILE;
+    }
+
+    @Override
+    public byte[] getDigest() {
+      return regular.getDigest();
+    }
+
+    @Override
+    public FileContentsProxy getContentsProxy() {
+      return regular.getContentsProxy();
+    }
+
+    @Override
+    public long getSize() {
+      return regular.getSize();
+    }
+
+    @Override
+    public long getModifiedTime() {
+      throw new AssertionError("Unexpected filesystem metadata access");
+    }
+
+    @Override
+    public boolean wasModifiedSinceDigest(com.google.devtools.build.lib.vfs.Path path) {
+      throw new AssertionError("Unexpected filesystem access");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return true;
+    }
+
+    @Override
+    public int hashCode() {
+      return regular.hashCode();
+    }
   }
 
   @Test

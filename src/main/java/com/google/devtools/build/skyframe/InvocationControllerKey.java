@@ -45,6 +45,21 @@ public interface InvocationControllerKey extends SkyKey {
     return true;
   }
 
+  /**
+   * Explicitly permits native reset/rewind of an ordinary semantic descendant during this
+   * invocation. The predicate must be pure and immutable from evaluator admission through teardown.
+   * The controller itself and completion-only keys are always forbidden, independently of this
+   * predicate. Every key in a rewind graph must be permitted before any node can be changed.
+   *
+   * <p>Permitted keys cannot be read or manually registered directly by the controller: its cursor
+   * and once-only completion signals cannot recover from a previously signaled dependency becoming
+   * undone. Ordinary descendants retain native rewind semantics. An automatic restart of an
+   * unpermitted key aborts the invocation without resetting that key or retracting a receipt.
+   */
+  default boolean allowsRewind(SkyKey key) {
+    return false;
+  }
+
   @Override
   default boolean supportsPartialReevaluation() {
     return true;
