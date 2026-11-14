@@ -5,6 +5,8 @@ package com.google.devtools.build.lib.skywalker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
+import com.google.devtools.build.lib.analysis.config.BuildOptionDetails;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.ExecutionInfoModifier;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
@@ -29,6 +31,7 @@ import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.util.RegexFilter;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.common.options.OptionDefinition;
+import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.devtools.common.options.Options;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParsingException;
@@ -50,17 +53,20 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Sequence;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
 import net.starlark.java.eval.StarlarkList;
+import net.starlark.java.eval.StarlarkSet;
 import net.starlark.java.eval.Tuple;
 
 /**
@@ -75,24 +81,59 @@ import net.starlark.java.eval.Tuple;
  * restored by their typed value semantics; this codec does not claim general identity preservation
  * for every inner collection or scalar.
  *
+ * <p>{@link #forSnapshots} is an additional, schema-bound mode for quiescent native option
+ * snapshots. Its admitted operation-local holders preserve finite mutable/immutable container
+ * behavior and exposed occurrence identity. Independently escaped backing arrays of fixed-size list
+ * views and backing delegates of native converter-produced unmodifiable maps are outside that
+ * boundary; there is no reflective private-delegate codec. Unknown implementations reject.
+ * PlatformMappingKey retains its native interner: DEFAULT's path is a registered constant, while
+ * restoration rejects a warm explicit key that substitutes a different recorded path occurrence.
+ * Such warm keys remain an explicit limitation for complete native graph coverage.
+ *
  * <p>The admission bounds typed-value visits, recursion, collection slots, and explicit allocation
  * requests. They are not a proof of total JVM heap usage: native option construction/normalization,
  * interners, and regex implementations still require separate ownership accounting.
  */
 public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> {
-  private static final int VERSION = 6;
+  private static final int VERSION = 7;
   private static final int MAX_CLASSES = 64;
   private static final int MAX_FIELDS = 1024;
   private static final Shape STRING = new Shape(String.class, null, null);
   private static final Shape LABEL = new Shape(Label.class, null, null);
+  private static final Shape PATH = new Shape(PathFragment.class, null, null);
   private static final Shape STRINGS = new Shape(List.class, STRING, null);
   private static final Shape REGEX = new Shape(RegexFilter.class, null, null);
+  private static final Shape BOOLEAN = new Shape(Boolean.class, null, null);
+  private static final Shape INTEGER = new Shape(Integer.class, null, null);
+  private static final Shape LONG = new Shape(Long.class, null, null);
+  private static final Shape DOUBLE = new Shape(Double.class, null, null);
+  private static final Shape STARLARK_INTEGER = new Shape(StarlarkInt.class, null, null);
+  private static final Shape STARLARK_SET = new Shape(StarlarkSet.class, null, null);
+  private static final Class<?> NATIVE_MODIFIER_CLASS = nativeModifierClass();
+  private static final Class<?> UNMODIFIABLE_MAP_CLASS =
+      Collections.unmodifiableMap(new LinkedHashMap<>()).getClass();
+  private static final Class<?> ARRAY_LIST_VIEW_CLASS = Arrays.asList("one").getClass();
+  private static final Class<?> GUAVA_ENTRY_CLASS = Maps.immutableEntry("key", "value").getClass();
+  private static final ImmutableSet<Class<?>> IMMUTABLE_LIST_CLASSES =
+      ImmutableSet.of(
+          ImmutableList.of().getClass(),
+          ImmutableList.of("one").getClass(),
+          ImmutableList.of("one", "two").getClass(),
+          ImmutableList.of("one", "two", "three").subList(0, 2).getClass(),
+          ImmutableList.of("one", "two").reverse().getClass());
+  private static final ImmutableSet<Class<?>> JDK_LIST_CLASSES =
+      ImmutableSet.of(List.of().getClass(), List.of("one").getClass());
+  private static final Class<?> SINGLETON_LIST_CLASS = Collections.singletonList("one").getClass();
+  private static final Class<?> EMPTY_LIST_CLASS = Collections.emptyList().getClass();
   private final ImmutableList<FragmentSchema> fragments;
   private final ImmutableMap<Class<? extends FragmentOptions>, Integer> fragmentIds;
   private final byte[] schemaDigest;
   private final int maximumTextBytes;
   private final int maximumElements;
   private final boolean memoizeConfigurationCollections;
+  private final boolean snapshotValues;
+  private final ImmutableList<Shape> snapshotShapes;
+  private final ImmutableMap<Shape, Integer> snapshotShapeIds;
 
   /** runtimeIdentity is the outer envelope's SHA-256 identity of the pinned implementation. */
   public NativeBuildOptionsCodec(
@@ -129,6 +170,37 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       int maximumTextBytes,
       int maximumElements,
       boolean memoizeConfigurationCollections) {
+    this(
+        classes,
+        runtimeIdentity,
+        maximumTextBytes,
+        maximumElements,
+        memoizeConfigurationCollections,
+        false);
+  }
+
+  /** Exact finite raw snapshot values in a separately admitted, operation-local identity domain. */
+  public static NativeBuildOptionsCodec forSnapshots(
+      Iterable<Class<? extends FragmentOptions>> classes, String runtimeIdentity) {
+    return forSnapshots(classes, runtimeIdentity, 65536, 4096);
+  }
+
+  public static NativeBuildOptionsCodec forSnapshots(
+      Iterable<Class<? extends FragmentOptions>> classes,
+      String runtimeIdentity,
+      int maximumTextBytes,
+      int maximumElements) {
+    return new NativeBuildOptionsCodec(
+        classes, runtimeIdentity, maximumTextBytes, maximumElements, true, true);
+  }
+
+  private NativeBuildOptionsCodec(
+      Iterable<Class<? extends FragmentOptions>> classes,
+      String runtimeIdentity,
+      int maximumTextBytes,
+      int maximumElements,
+      boolean memoizeConfigurationCollections,
+      boolean snapshotValues) {
     if (maximumTextBytes < 64
         || maximumTextBytes > 1048576
         || maximumElements < 1
@@ -142,6 +214,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     this.maximumTextBytes = maximumTextBytes;
     this.maximumElements = maximumElements;
     this.memoizeConfigurationCollections = memoizeConfigurationCollections;
+    this.snapshotValues = snapshotValues;
     var ordered = new ArrayList<Class<? extends FragmentOptions>>();
     for (var type : classes) {
       if (ordered.size() == MAX_CLASSES || ordered.contains(Objects.requireNonNull(type))) {
@@ -153,8 +226,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     var schemas = ImmutableList.<FragmentSchema>builder();
     var ids = ImmutableMap.<Class<? extends FragmentOptions>, Integer>builder();
     MessageDigest digest = digest();
-    schemaText(digest, "strict-native-build-options-v6");
+    schemaText(digest, "strict-native-build-options-v7");
     schemaText(digest, "shared-configuration-collections=" + memoizeConfigurationCollections);
+    schemaText(digest, "raw-snapshot-values=" + snapshotValues);
     schemaText(digest, runtimeIdentity);
     schemaText(digest, System.getProperty("java.runtime.version", "unknown"));
     schemaText(digest, System.getProperty("java.vm.name", "unknown"));
@@ -188,6 +262,12 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         schemaText(digest, shape.identity());
         schemaText(digest, definition.getUnparsedDefaultValue());
         schemaText(digest, definition.getConverter().getClass().getName());
+        if (snapshotValues) {
+          schemaText(digest, definition.getOldOptionName());
+          for (OptionMetadataTag tag : definition.getOptionMetadataTags()) {
+            schemaText(digest, tag.name());
+          }
+        }
         previous = name;
       }
       // Only the generated native implementation of an allowlisted options class is accepted.
@@ -199,11 +279,28 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     }
     fragments = schemas.build();
     fragmentIds = ids.buildOrThrow();
+    var snapshotShapeMap = new LinkedHashMap<Shape, Integer>();
+    for (var fragment : fragments) {
+      for (var field : fragment.fields()) {
+        addSnapshotShape(snapshotShapeMap, field.shape());
+      }
+    }
+    for (Shape shape :
+        ImmutableList.of(
+            STRING, LABEL, STRINGS, REGEX, BOOLEAN, INTEGER, STARLARK_INTEGER, STARLARK_SET)) {
+      addSnapshotShape(snapshotShapeMap, shape);
+    }
+    snapshotShapes = ImmutableList.copyOf(snapshotShapeMap.keySet());
+    snapshotShapeIds = ImmutableMap.copyOf(snapshotShapeMap);
     schemaDigest = digest.digest();
   }
 
   public String formatId() {
-    return "strict-native-build-options-v6:" + HexFormat.of().formatHex(schemaDigest);
+    return "strict-native-build-options-v7:" + HexFormat.of().formatHex(schemaDigest);
+  }
+
+  public boolean supportsSnapshotValues() {
+    return snapshotValues;
   }
 
   /** Registers the finite options and identity-sensitive scalar codecs into one operation memo. */
@@ -215,6 +312,166 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     registry.add(new DottedVersionCodec());
     registry.add(new DottedVersionOptionCodec());
     registry.add(new TestShardingStrategyCodec());
+    if (snapshotValues) {
+      registry.add(new RawSnapshotCodec());
+      registry.addReferenceConstant(PlatformMappingKey.DEFAULT.getWorkspaceRelativeMappingPath());
+    }
+  }
+
+  private static Shape memoShape(Shape shape) {
+    Class<?> type = shape.type();
+    return type == boolean.class
+        ? BOOLEAN
+        : type == int.class
+            ? INTEGER
+            : type == long.class ? LONG : type == double.class ? DOUBLE : shape;
+  }
+
+  private static Class<?> nativeModifierClass() {
+    try {
+      return new ExecutionInfoModifier.Converter().convert("").getClass();
+    } catch (OptionsParsingException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
+
+  private static int snapshotListKind(List<?> value) throws SerializationException {
+    if (IMMUTABLE_LIST_CLASSES.contains(value.getClass())) {
+      return 0;
+    }
+    if (value.getClass() == ArrayList.class) {
+      return 1;
+    }
+    if (value.getClass() == ARRAY_LIST_VIEW_CLASS) {
+      return 2;
+    }
+    if (JDK_LIST_CLASSES.contains(value.getClass())) {
+      return 3;
+    }
+    if (value instanceof StarlarkList<?> list && list.isImmutable()) {
+      return 4;
+    }
+    if (value instanceof Tuple) {
+      return 5;
+    }
+    if (value.getClass() == SINGLETON_LIST_CLASS) {
+      return 6;
+    }
+    if (value.getClass() == EMPTY_LIST_CLASS) {
+      return 7;
+    }
+    throw failure(
+        "Unsupported raw native option list implementation: " + value.getClass().getName());
+  }
+
+  private static int snapshotMapKind(Map<?, ?> value) throws SerializationException {
+    if (value instanceof ImmutableMap<?, ?> && !(value instanceof java.util.SortedMap<?, ?>)) {
+      return 0;
+    }
+    if (value.getClass() == LinkedHashMap.class) {
+      return 1;
+    }
+    if (value.getClass() == EnumMap.class) {
+      return 2;
+    }
+    if (value.getClass() == UNMODIFIABLE_MAP_CLASS) {
+      return 3;
+    }
+    throw failure(
+        "Unsupported raw native option map implementation: " + value.getClass().getName());
+  }
+
+  private static int snapshotEntryKind(Map.Entry<?, ?> value) throws SerializationException {
+    if (value.getClass() == GUAVA_ENTRY_CLASS) {
+      return 0;
+    }
+    if (value.getClass() == AbstractMap.SimpleImmutableEntry.class) {
+      return 1;
+    }
+    if (value.getClass() == AbstractMap.SimpleEntry.class) {
+      return 2;
+    }
+    throw failure("Unsupported raw native option entry implementation");
+  }
+
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static Map<Object, Object> newEnumMap(Class<?> type) {
+    return new EnumMap(type);
+  }
+
+  private static void addSnapshotShape(Map<Shape, Integer> shapes, Shape shape) {
+    shape = memoShape(shape);
+    if (!shapes.containsKey(shape)) {
+      shapes.put(shape, shapes.size());
+    }
+    if (shape.first() != null) {
+      addSnapshotShape(shapes, shape.first());
+    }
+    if (shape.second() != null) {
+      addSnapshotShape(shapes, shape.second());
+    }
+  }
+
+  private RawOptionValueState snapshotState(SerializationDependencyProvider context)
+      throws SerializationException {
+    if (!snapshotValues) {
+      throw failure("Raw snapshot values require the explicit snapshot schema");
+    }
+    RawOptionValueState state = context.getDependency(RawOptionValueState.class);
+    if (state == null) {
+      throw failure("Raw snapshot values require an admitted operation resource");
+    }
+    state.bind(requireAdmission(context), this);
+    return state;
+  }
+
+  private final class RawSnapshotCodec implements ObjectCodec<RawOptionValueState.Value> {
+    @Override
+    public Class<RawOptionValueState.Value> getEncodedClass() {
+      return RawOptionValueState.Value.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(
+        SerializationContext c, RawOptionValueState.Value value, CodedOutputStream out)
+        throws SerializationException, IOException {
+      RawOptionValueState state = snapshotState(c);
+      if (value.owner != state) {
+        throw failure("Raw option holder belongs to a different operation");
+      }
+      if (value.shape < 0 || value.shape >= snapshotShapes.size() || value.writing) {
+        throw failure("Invalid or cyclic raw option value");
+      }
+      value.writing = true;
+      try {
+        out.writeUInt32NoTag(value.shape);
+        writeValueInline(c, out, snapshotShapes.get(value.shape), value.raw, requireAdmission(c));
+      } finally {
+        value.writing = false;
+      }
+    }
+
+    @Override
+    public RawOptionValueState.Value deserialize(DeserializationContext c, CodedInputStream in)
+        throws SerializationException, IOException {
+      RawOptionValueState state = snapshotState(c);
+      int id = in.readUInt32();
+      if (id < 0 || id >= snapshotShapes.size()) {
+        throw failure("Unknown raw native option shape");
+      }
+      Admission admission = requireAdmission(c);
+      admission.reserveBytes(40);
+      Object raw = readValueInline(c, in, snapshotShapes.get(id), admission);
+      if (raw == null) {
+        throw failure("Null raw native option holder");
+      }
+      return new RawOptionValueState.Value(state, raw, id);
+    }
   }
 
   /** Native options and Apple fragments may point at the same exact version occurrence. */
@@ -532,6 +789,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private void write(SerializationContext context, BuildOptions value, CodedOutputStream out)
       throws SerializationException, IOException {
     Admission admission = requireAdmission(context);
+    if (snapshotValues) {
+      snapshotState(context);
+    }
     writeHeader(out);
     int count = value.getNativeOptions().size();
     reserveCollection(admission, count);
@@ -545,17 +805,22 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       context.serialize(options, out);
       previous = id;
     }
-    count = value.getStarlarkOptions().size();
-    reserveCollection(admission, count);
-    out.writeUInt32NoTag(count);
-    Label prior = null;
-    for (var entry : value.getStarlarkOptions().entrySet()) {
-      if (prior != null && prior.compareTo(entry.getKey()) >= 0) {
-        throw failure("Starlark option labels are not strictly ordered");
+    if (snapshotValues) {
+      validateSnapshotMap(value.getStarlarkOptions(), admission, true);
+      context.serialize(value.getStarlarkOptions(), out);
+    } else {
+      count = value.getStarlarkOptions().size();
+      reserveCollection(admission, count);
+      out.writeUInt32NoTag(count);
+      Label prior = null;
+      for (var entry : value.getStarlarkOptions().entrySet()) {
+        if (prior != null && prior.compareTo(entry.getKey()) >= 0) {
+          throw failure("Starlark option labels are not strictly ordered");
+        }
+        writeValue(context, out, LABEL, entry.getKey(), admission);
+        writeStarlark(context, out, entry.getValue(), admission);
+        prior = entry.getKey();
       }
-      writeValue(context, out, LABEL, entry.getKey(), admission);
-      writeStarlark(context, out, entry.getValue(), admission);
-      prior = entry.getKey();
     }
     // The recursive typed traversal above must validate limits before native checksum code walks
     // the same values. In particular, a cyclic/deep Starlark list must not reach fingerprinting.
@@ -575,6 +840,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private BuildOptions read(DeserializationContext context, CodedInputStream in)
       throws SerializationException, IOException {
     Admission admission = requireAdmission(context);
+    if (snapshotValues) {
+      snapshotState(context);
+    }
     readHeader(in, admission);
     int count = readCount(in, admission);
     if (count > fragments.size()) {
@@ -598,21 +866,36 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       builder.addNormalizedFragmentOptionsForSerialization(options);
       previous = id;
     }
-    count = readCount(in, admission);
-    Label prior = null;
-    for (int i = 0; i < count; i++) {
-      Label label = (Label) readValue(context, in, LABEL, admission);
-      if (label == null || (prior != null && prior.compareTo(label) >= 0)) {
-        throw failure("Null, duplicate or unordered Starlark option label");
+    ImmutableMap<Label, Object> starlarkSnapshot = null;
+    if (snapshotValues) {
+      Object decoded = context.deserialize(in);
+      if (!(decoded instanceof ImmutableMap<?, ?> map)) {
+        throw failure("Expected shared native Starlark options map");
       }
-      builder.addStarlarkOption(label, readStarlark(context, in, admission));
-      prior = label;
+      validateSnapshotMap(map, admission, true);
+      @SuppressWarnings("unchecked")
+      ImmutableMap<Label, Object> checked = (ImmutableMap<Label, Object>) map;
+      starlarkSnapshot = checked;
+    } else {
+      count = readCount(in, admission);
+      Label prior = null;
+      for (int i = 0; i < count; i++) {
+        Label label = (Label) readValue(context, in, LABEL, admission);
+        if (label == null || (prior != null && prior.compareTo(label) >= 0)) {
+          throw failure("Null, duplicate or unordered Starlark option label");
+        }
+        builder.addStarlarkOption(label, readStarlark(context, in, admission));
+        prior = label;
+      }
     }
     String checksum = readText(in, admission);
     if (!checksum.matches("[0-9a-f]{64}")) {
       throw failure("Malformed native options checksum");
     }
-    BuildOptions result = builder.build();
+    BuildOptions result =
+        snapshotValues
+            ? builder.buildWithStarlarkOptionsForSerialization(starlarkSnapshot)
+            : builder.build();
     if (!result.checksum().equals(checksum)) {
       throw failure("Native options checksum mismatch after full reconstruction");
     }
@@ -620,6 +903,185 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   private record Field(OptionDefinition definition, Shape shape) {}
+
+  void writeDetails(SerializationContext c, BuildOptionDetails details, CodedOutputStream out)
+      throws SerializationException, IOException {
+    snapshotState(c);
+    Admission a = requireAdmission(c);
+    a.reserveObjects(1); // Native immutable key-set view, if not already materialized.
+    var names = details.nativeOptionNamesForSerialization();
+    reserveCollection(a, names.size());
+    SnapshotSequence sequence = newSnapshotSequence(a);
+    writeHeader(out);
+    out.writeUInt32NoTag(names.size());
+    for (String name : names) {
+      Class<? extends FragmentOptions> type = details.getOptionClass(name);
+      Integer classId = fragmentIds.get(type);
+      if (classId == null) {
+        throw failure("Unknown native option snapshot class");
+      }
+      var fields = fragments.get(classId).fields();
+      int index = -1;
+      for (int i = 0; i < fields.size(); i++) {
+        if (fields.get(i).definition().getOptionName().equals(name)) {
+          index = i;
+          break;
+        }
+      }
+      Field field = sequence.accept(classId, index);
+      if (details.allowsMultipleValues(name) != field.definition().allowsMultiple()) {
+        throw failure("Native option snapshot multiplicity differs");
+      }
+      out.writeUInt32NoTag(classId);
+      out.writeUInt32NoTag(index);
+      writeValue(c, out, field.shape(), details.getOptionValue(name), a);
+    }
+    sequence.finish();
+    validateSnapshotOldNames(details.oldNamesForSerialization(), sequence, a);
+    c.serialize(details.oldNamesForSerialization(), out);
+    validateSnapshotMap(details.starlarkOptionsForSerialization(), a, false);
+    c.serialize(details.starlarkOptionsForSerialization(), out);
+  }
+
+  BuildOptionDetails readDetails(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    snapshotState(c);
+    Admission a = requireAdmission(c);
+    readHeader(in, a);
+    int entries = readCount(in, a);
+    a.reserveCollection(entries, 48, 64);
+    a.reserveObjects(entries + 2);
+    var builder = BuildOptionDetails.serializationBuilder(entries);
+    SnapshotSequence sequence = newSnapshotSequence(a);
+    for (int i = 0; i < entries; i++) {
+      int classId = in.readUInt32();
+      int fieldId = in.readUInt32();
+      Field field = sequence.accept(classId, fieldId);
+      Object value = readValue(c, in, field.shape(), a);
+      builder.add(
+          field.definition().getOptionName(),
+          fragments.get(classId).type(),
+          value,
+          field.definition().allowsMultiple());
+    }
+    sequence.finish();
+    Object decodedNames = c.deserialize(in);
+    if (!(decodedNames instanceof ImmutableMap<?, ?> oldNames)) {
+      throw failure("Expected recorded native old-name map");
+    }
+    validateSnapshotOldNames(oldNames, sequence, a);
+    Object decodedStarlark = c.deserialize(in);
+    if (!(decodedStarlark instanceof ImmutableMap<?, ?> starlark)) {
+      throw failure("Expected recorded native Starlark map");
+    }
+    validateSnapshotMap(starlark, a, false);
+    @SuppressWarnings("unchecked")
+    ImmutableMap<String, String> checkedNames = (ImmutableMap<String, String>) oldNames;
+    @SuppressWarnings("unchecked")
+    ImmutableMap<Label, Object> checkedStarlark = (ImmutableMap<Label, Object>) starlark;
+    return builder.build(checkedNames, checkedStarlark);
+  }
+
+  private SnapshotSequence newSnapshotSequence(Admission a) throws SerializationException {
+    a.reserveObjects(1);
+    a.reserveCollection(fragments.size(), 1, 32);
+    return new SnapshotSequence();
+  }
+
+  private final class SnapshotSequence {
+    final boolean[] represented = new boolean[fragments.size()];
+    int currentClass = -1;
+    int currentField = -1;
+
+    Field accept(int classId, int fieldId) throws SerializationException {
+      if (classId < 0 || classId >= fragments.size() || classId < currentClass) {
+        throw failure("Unknown or unordered native snapshot class");
+      }
+      if (classId != currentClass) {
+        finish();
+        currentClass = classId;
+        currentField = -1;
+        represented[classId] = true;
+      }
+      int expected = nextVisible(currentClass, currentField + 1);
+      if (fieldId != expected || fieldId >= fragments.get(classId).fields().size()) {
+        throw failure("Missing, duplicated, internal or unordered native snapshot field");
+      }
+      currentField = fieldId;
+      return fragments.get(classId).fields().get(fieldId);
+    }
+
+    void finish() throws SerializationException {
+      if (currentClass >= 0
+          && nextVisible(currentClass, currentField + 1)
+              != fragments.get(currentClass).fields().size()) {
+        throw failure("Incomplete native option snapshot class");
+      }
+    }
+  }
+
+  private int nextVisible(int classId, int start) {
+    var fields = fragments.get(classId).fields();
+    while (start < fields.size()) {
+      boolean internal = false;
+      for (var tag : fields.get(start).definition().getOptionMetadataTags()) {
+        if (tag == OptionMetadataTag.INTERNAL) {
+          internal = true;
+          break;
+        }
+      }
+      if (!internal) {
+        break;
+      }
+      start++;
+    }
+    return start;
+  }
+
+  private void validateSnapshotOldNames(
+      ImmutableMap<?, ?> aliases, SnapshotSequence sequence, Admission a)
+      throws SerializationException {
+    reserveCollection(a, aliases.size());
+    int expected = 0;
+    for (int classId = 0; classId < fragments.size(); classId++) {
+      if (!sequence.represented[classId]) {
+        continue;
+      }
+      var fields = fragments.get(classId).fields();
+      for (int index = nextVisible(classId, 0);
+          index < fields.size();
+          index = nextVisible(classId, index + 1)) {
+        var definition = fields.get(index).definition();
+        String oldName = definition.getOldOptionName();
+        if (!oldName.isEmpty()) {
+          expected++;
+          if (!definition.getOptionName().equals(aliases.get(oldName))) {
+            throw failure("Native snapshot old-name mapping differs");
+          }
+        }
+      }
+    }
+    if (aliases.size() != expected) {
+      throw failure("Unknown native snapshot old-name mapping");
+    }
+  }
+
+  private void validateSnapshotMap(ImmutableMap<?, ?> map, Admission a, boolean ordered)
+      throws SerializationException {
+    reserveCollection(a, map.size());
+    Label previous = null;
+    for (var entry : map.entrySet()) {
+      if (!(entry.getKey() instanceof Label label)) {
+        throw failure("Expected native snapshot Starlark label key");
+      }
+      validateSnapshotField(LABEL, label, a);
+      if (ordered && previous != null && previous.compareTo(label) >= 0) {
+        throw failure("Native snapshot Starlark labels are not ordered");
+      }
+      validateSnapshotStarlark(entry.getValue(), a);
+      previous = label;
+    }
+  }
 
   private record FragmentSchema(
       Class<? extends FragmentOptions> type,
@@ -719,6 +1181,30 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       @Nullable Object value,
       Admission a)
       throws SerializationException, IOException {
+    if (!snapshotValues) {
+      writeValueInline(context, out, shape, value, a);
+      return;
+    }
+    RawOptionValueState state = snapshotState(context);
+    validateSnapshotField(shape, value, a);
+    if (value == null || directSnapshotValue(shape, value)) {
+      context.serialize(value, out);
+      return;
+    }
+    Integer id = snapshotShapeIds.get(memoShape(shape));
+    if (id == null) {
+      throw failure("Unknown raw snapshot field schema");
+    }
+    context.serialize(state.value(value, id), out);
+  }
+
+  private void writeValueInline(
+      SerializationContext context,
+      CodedOutputStream out,
+      Shape shape,
+      @Nullable Object value,
+      Admission a)
+      throws SerializationException, IOException {
     a.enterValue();
     try {
       if (value == null) {
@@ -733,12 +1219,25 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       if (type == boolean.class || type == Boolean.class) {
         requireClass(value, Boolean.class);
         out.writeBoolNoTag((Boolean) value);
+        if (snapshotValues) {
+          out.writeBoolNoTag(value == Boolean.valueOf((Boolean) value));
+        }
       } else if (type == int.class || type == Integer.class) {
         requireClass(value, Integer.class);
         out.writeSInt32NoTag((Integer) value);
+        if (snapshotValues) {
+          a.reserveObjects(1);
+          a.reserveBytes(24);
+          out.writeBoolNoTag(value == Integer.valueOf((Integer) value));
+        }
       } else if (type == long.class || type == Long.class) {
         requireClass(value, Long.class);
         out.writeSInt64NoTag((Long) value);
+        if (snapshotValues) {
+          a.reserveObjects(1);
+          a.reserveBytes(24);
+          out.writeBoolNoTag(value == Long.valueOf((Long) value));
+        }
       } else if (type == double.class || type == Double.class) {
         requireClass(value, Double.class);
         out.writeFixed64NoTag(Double.doubleToRawLongBits((Double) value));
@@ -775,6 +1274,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
             return;
           }
         }
+        if (snapshotValues) {
+          out.writeUInt32NoTag(snapshotListKind(list));
+        }
         reserveCollection(a, list.size());
         out.writeUInt32NoTag(list.size());
         for (Object item : list) {
@@ -796,6 +1298,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
             return;
           }
         }
+        if (snapshotValues) {
+          out.writeUInt32NoTag(snapshotMapKind(map));
+        }
         reserveCollection(a, map.size());
         out.writeUInt32NoTag(map.size());
         for (var entry : map.entrySet()) {
@@ -808,6 +1313,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       } else if (type == Map.Entry.class) {
         if (!(value instanceof Map.Entry<?, ?> entry)) {
           throw failure("Expected native option entry");
+        }
+        if (snapshotValues) {
+          out.writeUInt32NoTag(snapshotEntryKind(entry));
         }
         writeValue(context, out, shape.first(), entry.getKey(), a);
         writeValue(context, out, shape.second(), entry.getValue(), a);
@@ -830,16 +1338,16 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         switch (value) {
           case EnvVar.Set set -> {
             out.writeUInt32NoTag(1);
-            writeText(out, set.name(), a);
-            writeText(out, set.value(), a);
+            writeOptionText(context, out, set.name(), a);
+            writeOptionText(context, out, set.value(), a);
           }
           case EnvVar.Inherit inherit -> {
             out.writeUInt32NoTag(2);
-            writeText(out, inherit.name(), a);
+            writeOptionText(context, out, inherit.name(), a);
           }
           case EnvVar.Unset unset -> {
             out.writeUInt32NoTag(3);
-            writeText(out, unset.name(), a);
+            writeOptionText(context, out, unset.name(), a);
           }
           default -> throw failure("Unknown environment option shape");
         }
@@ -854,15 +1362,15 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         switch (value) {
           case RunUnder.LabelRunUnder run -> {
             out.writeUInt32NoTag(1);
-            writeText(out, run.value(), a);
+            writeOptionText(context, out, run.value(), a);
             writeValue(context, out, STRINGS, run.options(), a);
             writeValue(context, out, LABEL, run.label(), a);
           }
           case RunUnder.CommandRunUnder run -> {
             out.writeUInt32NoTag(2);
-            writeText(out, run.value(), a);
+            writeOptionText(context, out, run.value(), a);
             writeValue(context, out, STRINGS, run.options(), a);
-            writeText(out, run.command(), a);
+            writeOptionText(context, out, run.command(), a);
           }
           default -> throw failure("Unknown run-under option shape");
         }
@@ -879,7 +1387,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         } catch (OptionsParsingException e) {
           throw new SerializationException(e);
         }
-        writeText(out, input, a);
+        writeOptionText(context, out, input, a);
       } else if (type == PlatformMappingKey.class) {
         requireClass(value, PlatformMappingKey.class);
         PlatformMappingKey key = (PlatformMappingKey) value;
@@ -890,10 +1398,23 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           throw failure("Unsupported platform mapping provenance");
         }
         out.writeBoolNoTag(explicit);
-        writeText(out, key.getWorkspaceRelativeMappingPath().getPathString(), a);
+        if (snapshotValues) {
+          writeValue(context, out, PATH, key.getWorkspaceRelativeMappingPath(), a);
+        } else {
+          writeText(out, key.getWorkspaceRelativeMappingPath().getPathString(), a);
+        }
       } else if (type == DottedVersion.Option.class) {
         requireClass(value, DottedVersion.Option.class);
         context.serialize(value, out);
+      } else if (snapshotValues && type == StarlarkInt.class) {
+        writeStarlarkInline(context, out, value, a);
+      } else if (snapshotValues && type == StarlarkSet.class) {
+        StarlarkSet<?> set = (StarlarkSet<?>) value;
+        reserveCollection(a, set.size());
+        out.writeUInt32NoTag(set.size());
+        for (Object element : set) {
+          writeValue(context, out, STRING, element, a);
+        }
       } else {
         throw failure("Unsupported native option value shape: " + type.getName());
       }
@@ -906,6 +1427,26 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private Object readValue(
       DeserializationContext context, CodedInputStream in, Shape shape, Admission a)
       throws SerializationException, IOException {
+    if (!snapshotValues) {
+      return readValueInline(context, in, shape, a);
+    }
+    snapshotState(context);
+    Object decoded = context.deserialize(in);
+    if (decoded instanceof RawOptionValueState.Value holder) {
+      checkSnapshotHolder(holder, context);
+      if (!snapshotShapes.get(holder.shape).equals(memoShape(shape))) {
+        throw failure("Raw snapshot memo field schema differs");
+      }
+      decoded = holder.raw;
+    }
+    validateSnapshotField(shape, decoded, a);
+    return decoded;
+  }
+
+  @Nullable
+  private Object readValueInline(
+      DeserializationContext context, CodedInputStream in, Shape shape, Admission a)
+      throws SerializationException, IOException {
     a.enterValue();
     try {
       if (!readBoolean(in)) {
@@ -916,13 +1457,25 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
       Class<?> type = shape.type();
       if (type == boolean.class || type == Boolean.class) {
-        return readBoolean(in);
+        boolean value = readBoolean(in);
+        if (snapshotValues) {
+          return restoreBoolean(value, readBoolean(in), a);
+        }
+        return value;
       }
       if (type == int.class || type == Integer.class) {
-        return in.readSInt32();
+        int value = in.readSInt32();
+        if (snapshotValues) {
+          return restoreInteger(value, readBoolean(in), a);
+        }
+        return value;
       }
       if (type == long.class || type == Long.class) {
-        return in.readSInt64();
+        long value = in.readSInt64();
+        if (snapshotValues) {
+          return restoreLong(value, readBoolean(in), a);
+        }
+        return value;
       }
       if (type == double.class || type == Double.class) {
         return Double.longBitsToDouble(in.readFixed64());
@@ -966,7 +1519,14 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           validateSharedList(shape, list, a);
           return list;
         }
+        int kind = snapshotValues ? in.readUInt32() : 0;
+        if (kind < 0 || kind > 7) {
+          throw failure("Unknown raw native option list kind");
+        }
         int count = readCount(in, a);
+        if ((kind == 6 && count != 1) || (kind == 7 && count != 0)) {
+          throw failure("Native singleton/empty list cardinality differs");
+        }
         a.reserveObjects(1);
         var list = ImmutableList.builderWithExpectedSize(count);
         for (int i = 0; i < count; i++) {
@@ -976,7 +1536,21 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           }
           list.add(item);
         }
-        return list.build();
+        ImmutableList<Object> values = list.build();
+        if (!snapshotValues || kind == 0) {
+          return values;
+        }
+        a.reserveCollection(count, 8, 32);
+        return switch (kind) {
+          case 1 -> new ArrayList<>(values);
+          case 2 -> Arrays.asList(values.toArray());
+          case 3 -> List.copyOf(values);
+          case 4 -> StarlarkList.immutableCopyOf(values);
+          case 5 -> Tuple.copyOf(values);
+          case 6 -> Collections.singletonList(values.getFirst());
+          case 7 -> Collections.emptyList();
+          default -> throw failure("Unknown raw native option list kind");
+        };
       }
       if (type == Map.class || type == ImmutableMap.class) {
         if (memoizeConfigurationCollections && sharedMapShape(shape) && readBoolean(in)) {
@@ -987,9 +1561,25 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           validateSharedMap(shape, map, a);
           return map;
         }
+        int kind = snapshotValues ? in.readUInt32() : -1;
+        if (snapshotValues && (kind < 0 || kind > 3)) {
+          throw failure("Unknown raw native option map kind");
+        }
         int count = readCount(in, a);
         a.reserveObjects(count + 2);
-        var map = new LinkedHashMap<Object, Object>();
+        Map<Object, Object> map;
+        if (kind == 2) {
+          if (!shape.first().type().isEnum()) {
+            throw failure("Raw native EnumMap requires a finite enum key schema");
+          }
+          a.reserveCollection(shape.first().enumValues().size(), 8, 32);
+          map = newEnumMap(shape.first().type());
+        } else {
+          if (snapshotValues) {
+            a.reserveCollection(count, 48, 64);
+          }
+          map = new LinkedHashMap<>();
+        }
         for (int i = 0; i < count; i++) {
           Object key = readValue(context, in, shape.first(), a);
           Object value = readValue(context, in, shape.second(), a);
@@ -1002,13 +1592,31 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           map.put(key, value);
         }
         // Java's default bytecode_optimizers map deliberately contains a null Label value.
+        if (snapshotValues) {
+          return switch (kind) {
+            case 0 -> ImmutableMap.copyOf(map);
+            case 1, 2 -> map;
+            case 3 -> Collections.unmodifiableMap(map);
+            default -> throw failure("Unknown raw native option map kind");
+          };
+        }
         return type == ImmutableMap.class
             ? ImmutableMap.copyOf(map)
             : Collections.unmodifiableMap(map);
       }
       if (type == Map.Entry.class) {
-        return new AbstractMap.SimpleImmutableEntry<>(
-            readValue(context, in, shape.first(), a), readValue(context, in, shape.second(), a));
+        int kind = snapshotValues ? in.readUInt32() : 1;
+        if (kind < 0 || kind > 2) {
+          throw failure("Unknown raw native option entry kind");
+        }
+        Object key = readValue(context, in, shape.first(), a);
+        Object value = readValue(context, in, shape.second(), a);
+        return switch (kind) {
+          case 0 -> Maps.immutableEntry(key, value);
+          case 1 -> new AbstractMap.SimpleImmutableEntry<>(key, value);
+          case 2 -> new AbstractMap.SimpleEntry<>(key, value);
+          default -> throw failure("Unknown raw native option entry kind");
+        };
       }
       if (type == Pair.class) {
         return Pair.of(
@@ -1032,9 +1640,9 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
       if (type == EnvVar.class) {
         int tag = in.readUInt32();
-        String name = readText(in, a);
+        String name = readOptionText(context, in, a);
         return switch (tag) {
-          case 1 -> new EnvVar.Set(name, readText(in, a));
+          case 1 -> new EnvVar.Set(name, readOptionText(context, in, a));
           case 2 -> new EnvVar.Inherit(name);
           case 3 -> new EnvVar.Unset(name);
           default -> throw failure("Unknown environment option tag");
@@ -1049,7 +1657,10 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
       if (type == PerLabelOptions.class) {
         var filter = (RegexFilter) readValue(context, in, REGEX, a);
-        var options = stringList(readValue(context, in, STRINGS, a));
+        Object decodedOptions = readValue(context, in, STRINGS, a);
+        @SuppressWarnings("unchecked")
+        List<String> options =
+            snapshotValues ? (List<String>) decodedOptions : stringList(decodedOptions);
         if (filter == null) {
           throw failure("Null per-label option filter");
         }
@@ -1057,7 +1668,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
       if (type == RunUnder.class) {
         int tag = in.readUInt32();
-        String value = readText(in, a);
+        String value = readOptionText(context, in, a);
         ImmutableList<String> options = stringList(readValue(context, in, STRINGS, a));
         if (tag == 1) {
           Label label = (Label) readValue(context, in, LABEL, a);
@@ -1067,12 +1678,12 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
           return new RunUnder.LabelRunUnder(value, options, label);
         }
         if (tag == 2) {
-          return new RunUnder.CommandRunUnder(value, options, readText(in, a));
+          return new RunUnder.CommandRunUnder(value, options, readOptionText(context, in, a));
         }
         throw failure("Unknown run-under option tag");
       }
       if (type == ExecutionInfoModifier.class) {
-        String text = readText(in, a);
+        String text = readOptionText(context, in, a);
         checkModifier(text, a);
         try {
           return new ExecutionInfoModifier.Converter().convert(text);
@@ -1082,12 +1693,21 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
       if (type == PlatformMappingKey.class) {
         boolean explicit = readBoolean(in);
-        PathFragment path = readPath(in, a);
+        PathFragment path =
+            snapshotValues ? (PathFragment) readValue(context, in, PATH, a) : readPath(in, a);
+        if (path == null) {
+          throw failure("Null raw platform mapping path");
+        }
         if (!explicit
             && !path.equals(PlatformMappingKey.DEFAULT.getWorkspaceRelativeMappingPath())) {
           throw failure("Noncanonical default platform mapping path");
         }
-        return explicit ? PlatformMappingKey.createExplicitlySet(path) : PlatformMappingKey.DEFAULT;
+        PlatformMappingKey result =
+            explicit ? PlatformMappingKey.createExplicitlySet(path) : PlatformMappingKey.DEFAULT;
+        if (snapshotValues && result.getWorkspaceRelativeMappingPath() != path) {
+          throw failure("Native platform mapping interner replaced the recorded path occurrence");
+        }
+        return result;
       }
       if (type == DottedVersion.Option.class) {
         Object value = context.deserialize(in);
@@ -1096,7 +1716,200 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         }
         return option;
       }
+      if (snapshotValues && type == StarlarkInt.class) {
+        Object value = readStarlarkInline(context, in, a);
+        if (!(value instanceof StarlarkInt)) {
+          throw failure("Expected raw Starlark integer payload");
+        }
+        return value;
+      }
+      if (snapshotValues && type == StarlarkSet.class) {
+        int size = readCount(in, a);
+        a.reserveCollection(size, 40, 96);
+        var elements = ImmutableSet.builderWithExpectedSize(size);
+        for (int i = 0; i < size; i++) {
+          Object item = readValue(context, in, STRING, a);
+          if (item == null) {
+            throw failure("Null raw Starlark string-set element");
+          }
+          elements.add(item);
+        }
+        var built = elements.build();
+        if (built.size() != size) {
+          throw failure("Duplicate raw Starlark string-set element");
+        }
+        return StarlarkSet.immutableCopyOf(built);
+      }
       throw failure("Unsupported nonnull native option type: " + type.getName());
+    } finally {
+      a.exitValue();
+    }
+  }
+
+  private static boolean directSnapshotValue(Shape shape, Object value) {
+    Class<?> type = shape.type();
+    return type == String.class
+        || type == Label.class
+        || type == PathFragment.class
+        || type == RegexFilter.class
+        || type == DottedVersion.Option.class
+        || type == TestShardingStrategy.class
+        || type == Duration.class
+        || type == double.class
+        || type == Double.class
+        || type == TestTimeout.class
+        || type == TestSize.class
+        || value instanceof ImmutableMap<?, ?>
+        || (value instanceof ImmutableList<?> list && (list.isEmpty() || sharedListShape(shape)));
+  }
+
+  // Fresh wrappers are intentional: valueOf would merge distinct recorded occurrences in its
+  // cache range. The marker separately preserves references to the native cached singleton.
+  @SuppressWarnings({"removal", "BoxedPrimitiveConstructor"})
+  private static Boolean restoreBoolean(boolean value, boolean canonical, Admission a)
+      throws SerializationException {
+    if (canonical) {
+      return Boolean.valueOf(value);
+    }
+    a.reserveObjects(1);
+    a.reserveBytes(24);
+    return new Boolean(value);
+  }
+
+  @SuppressWarnings({"removal", "BoxedPrimitiveConstructor", "BoxedPrimitiveEquality"})
+  private static Integer restoreInteger(int value, boolean canonical, Admission a)
+      throws SerializationException {
+    a.reserveObjects(canonical ? 2 : 1);
+    a.reserveBytes(canonical ? 48 : 24);
+    if (!canonical) {
+      return new Integer(value);
+    }
+    Integer result = Integer.valueOf(value);
+    if (result != Integer.valueOf(value)) {
+      throw failure("Noncanonical cached raw integer marker");
+    }
+    return result;
+  }
+
+  @SuppressWarnings({"removal", "BoxedPrimitiveConstructor", "BoxedPrimitiveEquality"})
+  private static Long restoreLong(long value, boolean canonical, Admission a)
+      throws SerializationException {
+    a.reserveObjects(canonical ? 2 : 1);
+    a.reserveBytes(canonical ? 48 : 24);
+    if (!canonical) {
+      return new Long(value);
+    }
+    Long result = Long.valueOf(value);
+    if (result != Long.valueOf(value)) {
+      throw failure("Noncanonical cached raw long marker");
+    }
+    return result;
+  }
+
+  /** Typed checks also run when the enclosing memo returns a previously decoded occurrence. */
+  private void validateSnapshotField(Shape shape, @Nullable Object value, Admission a)
+      throws SerializationException {
+    a.enterValue();
+    try {
+      if (value == null) {
+        if (shape.type().isPrimitive()) {
+          throw failure("Null primitive snapshot field");
+        }
+        return;
+      }
+      Class<?> type = memoShape(shape).type();
+      if (type == List.class) {
+        if (!(value instanceof List<?> list)) {
+          throw failure("Expected raw native option list");
+        }
+        snapshotListKind(list);
+        reserveCollection(a, list.size());
+        for (Object item : list) {
+          if (item == null) {
+            throw failure("Null raw native option list element");
+          }
+          validateSnapshotField(shape.first(), item, a);
+        }
+      } else if (type == Map.class || type == ImmutableMap.class) {
+        if (!(value instanceof Map<?, ?> map)
+            || (type == ImmutableMap.class && !(value instanceof ImmutableMap<?, ?>))) {
+          throw failure("Expected raw native option map");
+        }
+        snapshotMapKind(map);
+        reserveCollection(a, map.size());
+        for (var entry : map.entrySet()) {
+          validateSnapshotField(shape.first(), entry.getKey(), a);
+          validateSnapshotField(shape.second(), entry.getValue(), a);
+        }
+      } else if (type == Map.Entry.class) {
+        if (!(value instanceof Map.Entry<?, ?> entry)) {
+          throw failure("Expected raw native option entry");
+        }
+        snapshotEntryKind(entry);
+        validateSnapshotField(shape.first(), entry.getKey(), a);
+        validateSnapshotField(shape.second(), entry.getValue(), a);
+      } else if (type == Pair.class) {
+        requireClass(value, Pair.class);
+        validateSnapshotField(shape.first(), ((Pair<?, ?>) value).first, a);
+        validateSnapshotField(shape.second(), ((Pair<?, ?>) value).second, a);
+      } else if (type.isEnum()) {
+        if (!(value instanceof Enum<?> enumeration) || enumeration.getDeclaringClass() != type) {
+          throw failure("Raw native option enum type differs");
+        }
+      } else if (type == String.class) {
+        requireClass(value, String.class);
+        validateMemoText((String) value);
+      } else if (type == Label.class) {
+        requireClass(value, Label.class);
+        Label label = (Label) value;
+        if (!label.getRepository().isVisible()) {
+          throw failure("Nonvisible raw native option label");
+        }
+        long bytes =
+            3L
+                + (label.getRepository().isMain() ? 0 : 2)
+                + validateMemoText(label.getRepository().getName())
+                + validateMemoText(label.getPackageName())
+                + validateMemoText(label.getName());
+        if (bytes > maximumTextBytes) {
+          throw failure("Raw native option label exceeds text limit");
+        }
+      } else if (type == PathFragment.class) {
+        if (!(value instanceof PathFragment)) {
+          throw failure("Expected raw native option path");
+        }
+      } else if (type == EnvVar.class) {
+        if (!(value instanceof EnvVar.Set
+            || value instanceof EnvVar.Inherit
+            || value instanceof EnvVar.Unset)) {
+          throw failure("Unknown raw environment option shape");
+        }
+      } else if (type == RunUnder.class) {
+        if (!(value instanceof RunUnder.LabelRunUnder
+            || value instanceof RunUnder.CommandRunUnder)) {
+          throw failure("Unknown raw run-under option shape");
+        }
+      } else if (type == TestShardingStrategy.class) {
+        if (!(value instanceof TestShardingStrategy strategy)) {
+          throw failure("Expected raw native test sharding strategy");
+        }
+        TestShardingStrategy.serializationCode(strategy);
+      } else if (type == ExecutionInfoModifier.class) {
+        if (value.getClass() != NATIVE_MODIFIER_CLASS) {
+          throw failure("Unknown raw execution-info modifier implementation");
+        }
+      } else if (type == StarlarkInt.class) {
+        if (!(value instanceof StarlarkInt)) {
+          throw failure("Expected raw Starlark integer");
+        }
+      } else if (type == StarlarkSet.class) {
+        if (!(value instanceof StarlarkSet<?> set) || !set.isImmutable()) {
+          throw failure("Expected immutable raw Starlark set");
+        }
+        validateStringSet(set, a);
+      } else {
+        requireClass(value, type);
+      }
     } finally {
       a.exitValue();
     }
@@ -1211,6 +2024,98 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private void writeStarlark(
       SerializationContext context, CodedOutputStream out, Object value, Admission a)
       throws SerializationException, IOException {
+    if (snapshotValues) {
+      writeSnapshotStarlark(context, value, out);
+      return;
+    }
+    writeStarlarkInline(context, out, value, a);
+  }
+
+  /**
+   * Shares native setting values with current options, recorded defaults and on-leave snapshots.
+   */
+  public void writeSnapshotStarlark(
+      SerializationContext context, Object value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    snapshotState(context);
+    Admission a = requireAdmission(context);
+    if (value instanceof ImmutableSet<?> set) {
+      validateStringSet(set, a);
+      context.serialize(set, out);
+    } else {
+      writeValue(context, out, snapshotStarlarkShape(value), value, a);
+    }
+  }
+
+  public Object readSnapshotStarlark(DeserializationContext context, CodedInputStream in)
+      throws SerializationException, IOException {
+    snapshotState(context);
+    Object value = context.deserialize(in);
+    if (value instanceof RawOptionValueState.Value holder) {
+      checkSnapshotHolder(holder, context);
+      value = holder.raw;
+    }
+    validateSnapshotStarlark(value, requireAdmission(context));
+    return value;
+  }
+
+  private void checkSnapshotHolder(
+      RawOptionValueState.Value holder, SerializationDependencyProvider context)
+      throws SerializationException {
+    if (holder.owner != snapshotState(context)
+        || holder.shape < 0
+        || holder.shape >= snapshotShapes.size()
+        || holder.writing) {
+      throw failure("Foreign or invalid raw option memo holder");
+    }
+  }
+
+  private Shape snapshotStarlarkShape(Object value) throws SerializationException {
+    if (value instanceof String) {
+      return STRING;
+    }
+    if (value instanceof Label) {
+      return LABEL;
+    }
+    if (value instanceof Boolean) {
+      return BOOLEAN;
+    }
+    if (value instanceof Integer) {
+      return INTEGER;
+    }
+    if (value instanceof StarlarkInt) {
+      return STARLARK_INTEGER;
+    }
+    if (value instanceof StarlarkSet<?>) {
+      return STARLARK_SET;
+    }
+    if (value instanceof List<?>) {
+      return STRINGS;
+    }
+    throw failure("Unsupported raw Starlark setting value");
+  }
+
+  private void validateSnapshotStarlark(Object value, Admission a) throws SerializationException {
+    if (value instanceof ImmutableSet<?> set) {
+      validateStringSet(set, a);
+    } else {
+      validateSnapshotField(snapshotStarlarkShape(value), value, a);
+    }
+  }
+
+  private void validateStringSet(Set<?> set, Admission a) throws SerializationException {
+    reserveCollection(a, set.size());
+    for (Object value : set) {
+      if (!(value instanceof String text)) {
+        throw failure("Expected raw Starlark string-set element");
+      }
+      validateMemoText(text);
+    }
+  }
+
+  private void writeStarlarkInline(
+      SerializationContext context, CodedOutputStream out, Object value, Admission a)
+      throws SerializationException, IOException {
     a.enterValue();
     try {
       if (value instanceof Boolean bool) {
@@ -1262,6 +2167,12 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
 
   private Object readStarlark(DeserializationContext context, CodedInputStream in, Admission a)
       throws SerializationException, IOException {
+    return snapshotValues ? readSnapshotStarlark(context, in) : readStarlarkInline(context, in, a);
+  }
+
+  private Object readStarlarkInline(
+      DeserializationContext context, CodedInputStream in, Admission a)
+      throws SerializationException, IOException {
     a.enterValue();
     try {
       int tag = in.readUInt32();
@@ -1303,6 +2214,31 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     } finally {
       a.exitValue();
     }
+  }
+
+  private void writeOptionText(
+      SerializationContext c, CodedOutputStream out, String text, Admission a)
+      throws SerializationException, IOException {
+    if (text == null) {
+      throw failure("Null raw native option text");
+    }
+    if (snapshotValues) {
+      writeValue(c, out, STRING, text, a);
+    } else {
+      writeText(out, text, a);
+    }
+  }
+
+  private String readOptionText(DeserializationContext c, CodedInputStream in, Admission a)
+      throws SerializationException, IOException {
+    if (!snapshotValues) {
+      return readText(in, a);
+    }
+    Object value = readValue(c, in, STRING, a);
+    if (!(value instanceof String text)) {
+      throw failure("Null raw native option text");
+    }
+    return text;
   }
 
   private void writeText(CodedOutputStream out, String text, Admission a)

@@ -20,6 +20,7 @@ import static java.util.Arrays.stream;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.common.options.OptionDefinition;
 import com.google.devtools.common.options.OptionMetadataTag;
@@ -47,8 +48,7 @@ public final class BuildOptionDetails {
 
   /** Builds a {@code BuildOptionDetails} for the given set of native options */
   @VisibleForTesting
-  static BuildOptionDetails forOptionsForTesting(
-      Iterable<? extends FragmentOptions> buildOptions) {
+  static BuildOptionDetails forOptionsForTesting(Iterable<? extends FragmentOptions> buildOptions) {
     return forOptions(buildOptions, ImmutableMap.of());
   }
 
@@ -134,6 +134,69 @@ public final class BuildOptionDetails {
     this.nativeOptionsMap = nativeOptionsMap;
     this.oldNameToCanonicalName = oldNameToCanonicalName;
     this.starlarkOptionsMap = starlarkOptionsMap;
+  }
+
+  /** The recorded names, without rebuilding the snapshot from possibly changed options. */
+  public ImmutableSet<String> nativeOptionNamesForSerialization() {
+    return nativeOptionsMap.keySet();
+  }
+
+  public ImmutableMap<String, String> oldNamesForSerialization() {
+    return oldNameToCanonicalName;
+  }
+
+  public ImmutableMap<Label, Object> starlarkOptionsForSerialization() {
+    return starlarkOptionsMap;
+  }
+
+  /**
+   * Restores exact recorded entries. The caller authenticates the finite option schema and admits
+   * the declared entry count before constructing this builder or adding its private entry objects.
+   */
+  public static SerializationBuilder serializationBuilder(int entries) {
+    return new SerializationBuilder(entries);
+  }
+
+  public static final class SerializationBuilder {
+    private final ImmutableMap.Builder<String, OptionDetails> nativeOptions;
+    private int remaining;
+    private boolean built;
+
+    private SerializationBuilder(int entries) {
+      if (entries < 0) {
+        throw new IllegalArgumentException("Negative native snapshot entry count");
+      }
+      remaining = entries;
+      nativeOptions = ImmutableMap.builderWithExpectedSize(entries);
+    }
+
+    public void add(
+        String name,
+        Class<? extends FragmentOptions> type,
+        @Nullable Object value,
+        boolean multiple) {
+      if (built || remaining == 0) {
+        throw new IllegalStateException("Native snapshot entry count exceeded");
+      }
+      nativeOptions.put(
+          java.util.Objects.requireNonNull(name),
+          multiple
+              ? new MultiValueOptionDetails(java.util.Objects.requireNonNull(type), value)
+              : new OptionDetails(java.util.Objects.requireNonNull(type), value));
+      remaining--;
+    }
+
+    public BuildOptionDetails build(
+        ImmutableMap<String, String> oldNames, ImmutableMap<Label, Object> starlarkOptions) {
+      if (built || remaining != 0) {
+        throw new IllegalStateException("Native snapshot entry count differs");
+      }
+      built = true;
+      return new BuildOptionDetails(
+          nativeOptions.buildOrThrow(),
+          java.util.Objects.requireNonNull(oldNames),
+          java.util.Objects.requireNonNull(starlarkOptions));
+    }
   }
 
   /**

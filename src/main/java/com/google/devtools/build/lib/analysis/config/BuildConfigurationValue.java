@@ -301,7 +301,107 @@ public class BuildConfigurationValue
     return fragments.buildOrThrow();
   }
 
-  // Package-visible for serialization purposes.
+  /** Exact materialized state; cached events are observed without forcing initialization. */
+  public record SerializationData(
+      OutputDirectories outputDirectories,
+      ImmutableSortedMap<Class<? extends Fragment>, Fragment> fragments,
+      ImmutableMap<String, Class<? extends Fragment>> starlarkVisibleFragments,
+      String workspaceName,
+      ImmutableSet<String> reservedActionMnemonics,
+      CommandLineLimits commandLineLimits,
+      ImmutableMap<String, String> globalMakeEnv,
+      ActionEnvironment actionEnv,
+      ActionEnvironment testEnv,
+      BuildOptions buildOptions,
+      CoreOptions options,
+      StarlarkBuildSettingsDetailsValue starlarkFlagDetails,
+      String platformCpu,
+      String mnemonic,
+      boolean mnemonicDependsOnBaseline,
+      ImmutableMap<String, String> commandLineBuildVariables,
+      BuildOptionDetails buildOptionDetails,
+      FeatureSet defaultFeatures,
+      @Nullable BuildConfigurationEvent buildEvent,
+      @Nullable BuildEventId buildEventId) {
+    public SerializationData {
+      Objects.requireNonNull(outputDirectories);
+      Objects.requireNonNull(fragments);
+      Objects.requireNonNull(starlarkVisibleFragments);
+      Objects.requireNonNull(workspaceName);
+      Objects.requireNonNull(reservedActionMnemonics);
+      Objects.requireNonNull(commandLineLimits);
+      Objects.requireNonNull(globalMakeEnv);
+      Objects.requireNonNull(actionEnv);
+      Objects.requireNonNull(testEnv);
+      Objects.requireNonNull(buildOptions);
+      Objects.requireNonNull(options);
+      Objects.requireNonNull(starlarkFlagDetails);
+      Objects.requireNonNull(platformCpu);
+      Objects.requireNonNull(mnemonic);
+      Objects.requireNonNull(commandLineBuildVariables);
+      Objects.requireNonNull(buildOptionDetails);
+      Objects.requireNonNull(defaultFeatures);
+    }
+  }
+
+  /** Takes the two lazy event fields atomically with their native initialization monitor. */
+  public synchronized SerializationData serializationData() {
+    return new SerializationData(
+        outputDirectories,
+        fragments,
+        starlarkVisibleFragments,
+        workspaceName,
+        reservedActionMnemonics,
+        commandLineLimits,
+        globalMakeEnv,
+        actionEnv,
+        testEnv,
+        buildOptions,
+        options,
+        starlarkFlagDetails,
+        platformCpu,
+        mnemonic,
+        mnemonicDependsOnBaseline,
+        commandLineBuildVariables,
+        buildOptionDetails,
+        defaultFeatures,
+        buildEvent,
+        buildEventId);
+  }
+
+  private BuildConfigurationValue(SerializationData value) {
+    this.outputDirectories = value.outputDirectories();
+    this.fragments = value.fragments();
+    this.starlarkVisibleFragments = value.starlarkVisibleFragments();
+    this.workspaceName = value.workspaceName();
+    this.reservedActionMnemonics = value.reservedActionMnemonics();
+    this.commandLineLimits = value.commandLineLimits();
+    this.globalMakeEnv = value.globalMakeEnv();
+    this.actionEnv = value.actionEnv();
+    this.testEnv = value.testEnv();
+    this.buildOptions = value.buildOptions();
+    this.options = value.options();
+    this.starlarkFlagDetails = value.starlarkFlagDetails();
+    this.platformCpu = value.platformCpu();
+    this.mnemonic = value.mnemonic();
+    this.mnemonicDependsOnBaseline = value.mnemonicDependsOnBaseline();
+    this.commandLineBuildVariables = value.commandLineBuildVariables();
+    this.buildOptionDetails = value.buildOptionDetails();
+    this.defaultFeatures = value.defaultFeatures();
+    this.buildEvent = value.buildEvent();
+    this.buildEventId = value.buildEventId();
+  }
+
+  /**
+   * Restores exact audited fields without fragment interning, options derivation or event creation.
+   * The caller must validate the finite snapshot schema and runtime identity before publication.
+   */
+  public static BuildConfigurationValue fromSerialization(SerializationData value) {
+    return new BuildConfigurationValue(Objects.requireNonNull(value));
+  }
+
+  // Preserve the existing ordinary AutoCodec construction path.
+  @AutoCodec.Instantiator
   BuildConfigurationValue(
       BuildOptions buildOptions,
       String mnemonic,

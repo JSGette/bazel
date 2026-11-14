@@ -13,7 +13,10 @@ import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.Fragment;
 import com.google.devtools.build.lib.analysis.config.FragmentFactory.FragmentKey;
+import com.google.devtools.build.lib.analysis.config.Scope;
+import com.google.devtools.build.lib.analysis.starlark.StarlarkBuildSettingsDetailsValue.CustomExecScopeValue;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelValidator;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -26,6 +29,7 @@ import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
 import com.google.devtools.build.lib.packages.TestSize;
 import com.google.devtools.build.lib.packages.TestTimeout;
+import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
@@ -54,6 +58,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Optional;
 import javax.annotation.Nullable;
+import net.starlark.java.eval.StarlarkInt;
 
 /**
  * Explicit local codecs for the immutable object DAG inside a supported analysis value.
@@ -70,7 +75,7 @@ import javax.annotation.Nullable;
  * interners and implementation overhead require separate accounting before enabling a value pager.
  */
 final class NativeAnalysisObjectCodecs {
-  static final String FORMAT = "strict-native-analysis-objects-v5";
+  static final String FORMAT = "strict-native-analysis-objects-v6";
   private static final int MAX_TEXT_BYTES = 65536;
   private static final int MAX_COLLECTION = 65536;
   private static final int MAX_DAG_DEPTH = 256;
@@ -96,38 +101,57 @@ final class NativeAnalysisObjectCodecs {
       throws SerializationException {
     var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false);
     addTo(registry, options);
-    return operation(registry.build(), fileSystem, limits);
+    return operation(registry.build(), fileSystem, limits, options.supportsSnapshotValues());
   }
 
   /** The local validation tables cannot outlive or be reused beyond this one admitted operation. */
   static Operation operation(
       ObjectCodecRegistry registry, FileSystem fileSystem, SerializationLimits limits)
       throws SerializationException {
+    return operation(registry, fileSystem, limits, false);
+  }
+
+  static Operation operation(
+      ObjectCodecRegistry registry,
+      FileSystem fileSystem,
+      SerializationLimits limits,
+      boolean snapshotValues)
+      throws SerializationException {
     Admission admission = limits.newAdmission();
     admission.reserveObjects(2);
     admission.reserveBytes(96);
     DagState state = new DagState(admission, Math.min(MAX_DAG_DEPTH, limits.maxDepth()));
+    RawOptionValueState rawValues = null;
+    var dependencies =
+        ImmutableClassToInstanceMap.builder()
+            .put(FileSystem.class, fileSystem)
+            .put(DagState.class, state);
+    if (snapshotValues) {
+      admission.reserveObjects(1);
+      admission.reserveBytes(32);
+      rawValues = new RawOptionValueState(admission);
+      dependencies.put(RawOptionValueState.class, rawValues);
+    }
     return new Operation(
-        new ObjectCodecs(
-            registry,
-            ImmutableClassToInstanceMap.builder()
-                .put(FileSystem.class, fileSystem)
-                .put(DagState.class, state)
-                .build()),
-        admission,
-        state);
+        new ObjectCodecs(registry, dependencies.build()), admission, state, rawValues);
   }
 
   static final class Operation {
     private final ObjectCodecs codecs;
     private final Admission admission;
     private final DagState state;
+    @Nullable private final RawOptionValueState rawValues;
     private boolean started;
 
-    private Operation(ObjectCodecs codecs, Admission admission, DagState state) {
+    private Operation(
+        ObjectCodecs codecs,
+        Admission admission,
+        DagState state,
+        @Nullable RawOptionValueState rawValues) {
       this.codecs = codecs;
       this.admission = admission;
       this.state = state;
+      this.rawValues = rawValues;
     }
 
     void serializeMemoizedToStream(Object value, OutputStream out, int bufferSize)
@@ -137,6 +161,9 @@ final class NativeAnalysisObjectCodecs {
         codecs.serializeMemoizedToStream(value, out, bufferSize, admission);
       } finally {
         state.clear();
+        if (rawValues != null) {
+          rawValues.clear();
+        }
       }
     }
 
@@ -146,6 +173,9 @@ final class NativeAnalysisObjectCodecs {
         return codecs.deserializeMemoized(bytes, admission);
       } finally {
         state.clear();
+        if (rawValues != null) {
+          rawValues.clear();
+        }
       }
     }
 
@@ -162,6 +192,10 @@ final class NativeAnalysisObjectCodecs {
 
     DagSnapshot dagSnapshot() {
       return state.snapshot();
+    }
+
+    int retainedRawOptionValues() {
+      return rawValues == null ? 0 : rawValues.size();
     }
 
     /** Charges the bounded extra body copy used by an envelope after validating its header. */
@@ -369,8 +403,8 @@ final class NativeAnalysisObjectCodecs {
     registry.add(
         typed(
             ImmutableMap.class,
-            NativeAnalysisObjectCodecs::writeMap,
-            NativeAnalysisObjectCodecs::readMap));
+            (c, value, out) -> writeMap(c, value, out, options),
+            (c, in) -> readMap(c, in, options)));
     registry.add(
         typed(
             TestTimeout.class,
@@ -843,6 +877,12 @@ final class NativeAnalysisObjectCodecs {
   private static final int TEST_TIMEOUTS = 2;
   private static final int RESOURCE_GROUPS = 3;
   private static final int RESOURCE_AMOUNTS = 4;
+  private static final int FRAGMENT_NAMES = 5;
+  private static final int STARLARK_RAW_VALUES = 6;
+  private static final int STARLARK_TYPES = 7;
+  private static final int CUSTOM_EXEC_SCOPES = 8;
+  private static final int SCOPE_TYPES = 9;
+  private static final int SCOPES = 10;
 
   private static <T> T enumValue(CodedInputStream in, T[] values)
       throws IOException, SerializationException {
@@ -853,7 +893,8 @@ final class NativeAnalysisObjectCodecs {
     return values[index];
   }
 
-  private static int mapShape(ImmutableMap<?, ?> value) throws SerializationException {
+  private static int mapShape(ImmutableMap<?, ?> value, NativeBuildOptionsCodec options)
+      throws SerializationException {
     if (value instanceof java.util.SortedMap) {
       throw invalid("Sorted analysis map is unsupported");
     }
@@ -866,7 +907,13 @@ final class NativeAnalysisObjectCodecs {
             ? TEST_TIMEOUTS
             : first.getKey() instanceof TestSize
                 ? RESOURCE_GROUPS
-                : first.getValue() instanceof Double ? RESOURCE_AMOUNTS : LEAF_MAP;
+                : first.getValue() instanceof Double
+                    ? RESOURCE_AMOUNTS
+                    : first.getValue() instanceof Class<?>
+                        ? FRAGMENT_NAMES
+                        : first.getKey() instanceof Label
+                            ? labeledMapShape(first.getValue(), options)
+                            : LEAF_MAP;
     checkMapSize(shape, value.size());
     for (var entry : value.entrySet()) {
       checkMapEntry(shape, entry.getKey(), entry.getValue());
@@ -874,9 +921,37 @@ final class NativeAnalysisObjectCodecs {
     return shape;
   }
 
+  private static int labeledMapShape(Object value, NativeBuildOptionsCodec options) {
+    if (value instanceof Type<?>) {
+      return STARLARK_TYPES;
+    }
+    if (value instanceof CustomExecScopeValue) {
+      return CUSTOM_EXEC_SCOPES;
+    }
+    if (value instanceof Scope.ScopeType) {
+      return SCOPE_TYPES;
+    }
+    if (value instanceof Scope) {
+      return SCOPES;
+    }
+    return options.supportsSnapshotValues() && isSnapshotRawValue(value)
+        ? STARLARK_RAW_VALUES
+        : LEAF_MAP;
+  }
+
+  private static boolean isSnapshotRawValue(Object value) {
+    return value instanceof String
+        || value instanceof Boolean
+        || value instanceof Integer
+        || value instanceof StarlarkInt
+        || value instanceof Label
+        || value instanceof java.util.List<?>
+        || value instanceof java.util.Set<?>;
+  }
+
   private static void checkMapSize(int shape, int size) throws SerializationException {
     if (shape < EMPTY_MAP
-        || shape > RESOURCE_AMOUNTS
+        || shape > SCOPES
         || size > MAX_COLLECTION
         || ((shape == EMPTY_MAP) != (size == 0))
         || ((shape == TEST_TIMEOUTS || shape == RESOURCE_GROUPS) && size > 4)) {
@@ -890,6 +965,38 @@ final class NativeAnalysisObjectCodecs {
       case LEAF_MAP -> {
         requireHashSafeLeaf(key);
         requireHashSafeLeaf(value);
+      }
+      case FRAGMENT_NAMES -> {
+        if (!(key instanceof String)
+            || !(value instanceof Class<?> type)
+            || !Fragment.class.isAssignableFrom(type)) {
+          throw invalid("Invalid visible fragment map entry");
+        }
+      }
+      case STARLARK_RAW_VALUES -> {
+        if (!(key instanceof Label) || !isSnapshotRawValue(value)) {
+          throw invalid("Invalid raw Starlark snapshot map entry");
+        }
+      }
+      case STARLARK_TYPES -> {
+        if (!(key instanceof Label) || !(value instanceof Type<?>)) {
+          throw invalid("Invalid Starlark type map entry");
+        }
+      }
+      case CUSTOM_EXEC_SCOPES -> {
+        if (!(key instanceof Label) || !(value instanceof CustomExecScopeValue)) {
+          throw invalid("Invalid custom execution scope map entry");
+        }
+      }
+      case SCOPE_TYPES -> {
+        if (!(key instanceof Label) || !(value instanceof Scope.ScopeType)) {
+          throw invalid("Invalid scope type map entry");
+        }
+      }
+      case SCOPES -> {
+        if (!(key instanceof Label) || !(value instanceof Scope)) {
+          throw invalid("Invalid project scope map entry");
+        }
       }
       case TEST_TIMEOUTS -> {
         if (!(key instanceof TestTimeout) || !(value instanceof Duration)) {
@@ -919,28 +1026,43 @@ final class NativeAnalysisObjectCodecs {
   }
 
   private static void writeMap(
-      SerializationContext c, ImmutableMap<?, ?> value, CodedOutputStream out)
+      SerializationContext c,
+      ImmutableMap<?, ?> value,
+      CodedOutputStream out,
+      NativeBuildOptionsCodec options)
       throws SerializationException, IOException {
-    int shape = mapShape(value);
+    int shape = mapShape(value, options);
     collection(admission(c), value.size(), 16, 32);
     out.writeUInt32NoTag(shape);
     out.writeUInt32NoTag(value.size());
     for (var entry : value.entrySet()) {
       c.serialize(entry.getKey(), out);
-      c.serialize(entry.getValue(), out);
+      if (shape == STARLARK_RAW_VALUES) {
+        options.writeSnapshotStarlark(c, entry.getValue(), out);
+      } else {
+        c.serialize(entry.getValue(), out);
+      }
     }
   }
 
-  private static ImmutableMap<?, ?> readMap(DeserializationContext c, CodedInputStream in)
+  private static ImmutableMap<?, ?> readMap(
+      DeserializationContext c, CodedInputStream in, NativeBuildOptionsCodec options)
       throws SerializationException, IOException {
     int shape = in.readUInt32();
+    if (shape == STARLARK_RAW_VALUES && !options.supportsSnapshotValues()) {
+      throw invalid("Raw Starlark maps require snapshot mode");
+    }
     int size = count(c, in, 48, 96);
     checkMapSize(shape, size);
     admission(c).reserveObjects(size + 2);
     var result = ImmutableMap.builderWithExpectedSize(size);
     for (int i = 0; i < size; i++) {
       Object key = nonnull(c.deserialize(in));
-      Object value = nonnull(c.deserialize(in));
+      Object value =
+          nonnull(
+              shape == STARLARK_RAW_VALUES
+                  ? options.readSnapshotStarlark(c, in)
+                  : c.deserialize(in));
       // Finite entry shapes bound direct map nesting to two. Codec call-stack nesting is not
       // structural map nesting: a permitted metadata/key leaf may itself contain other maps.
       // Admission bounds all decoding recursion; reject recursive keys before builder hashing.

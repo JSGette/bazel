@@ -440,6 +440,27 @@ public final class BuildOptions implements Cloneable {
           sortedImmutableHashMap(starlarkOptions, naturalOrder()));
     }
 
+    /** Restores an already ordered Starlark map without replacing its shared occurrence. */
+    @VisibleForSerialization
+    public BuildOptions buildWithStarlarkOptionsForSerialization(
+        ImmutableMap<Label, Object> options) {
+      if (!starlarkOptions.isEmpty()) {
+        throw new IllegalStateException("Starlark snapshot cannot replace builder entries");
+      }
+      Label previous = null;
+      for (var entry : options.entrySet()) {
+        Label label = entry.getKey();
+        if (!label.getRepository().isVisible()
+            || (previous != null && previous.compareTo(label) >= 0)) {
+          throw new IllegalArgumentException(
+              "Starlark snapshot keys are not canonical and ordered");
+        }
+        previous = label;
+      }
+      return new BuildOptions(
+          sortedImmutableHashMap(fragmentOptions, LEXICAL_FRAGMENT_OPTIONS_COMPARATOR), options);
+    }
+
     /**
      * Constructs a hash-based {@link ImmutableMap} copy of the given map, with an iteration order
      * defined by the given key comparator.
