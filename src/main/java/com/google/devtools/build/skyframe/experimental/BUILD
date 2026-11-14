@@ -7,7 +7,10 @@ package(
 
 java_library(
     name = "disk_graph",
-    srcs = ["DiskBackedProcessableGraph.java"],
+    srcs = [
+        "DiskBackedProcessableGraph.java",
+        "ExternalValueRestorationRegistry.java",
+    ],
     visibility = [
         "//src/main/java/com/google/devtools/build/lib/skywalker:__pkg__",
         "//src/test/java:__subpackages__",

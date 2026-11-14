@@ -558,6 +558,11 @@ public final class NativeActionPublicationIntegrationTest {
     }
 
     @Override
+    public ListenableFuture<Void> releaseRestored(SkyValueReference reference) {
+      return delegate.releaseRestored(reference);
+    }
+
+    @Override
     public ListenableFuture<Void> release(ExternalValueOwner owner, byte[] descriptor) {
       return delegate.release(owner, descriptor);
     }

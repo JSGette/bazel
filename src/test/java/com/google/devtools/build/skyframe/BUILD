@@ -61,6 +61,7 @@ java_library(
         exclude = TESTUTIL_FILES + [
             "DiskBackedProcessableGraphTest.java",
             "DiskGraphAdjacencyTest.java",
+            "ExternalValueRestorationRegistryTest.java",
             "OwnedGraphEvaluatorTest.java",
         ],
     ),
@@ -189,6 +190,22 @@ java_test(
         "//third_party/java/guava:testing",
         "//third_party/java/junit",
         "//third_party/java/testparameterinjector",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "ExternalValueRestorationRegistryTest",
+    size = "medium",
+    srcs = ["ExternalValueRestorationRegistryTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/guava:testing",
+        "//third_party/java/junit",
         "//third_party/java/truth",
     ],
 )

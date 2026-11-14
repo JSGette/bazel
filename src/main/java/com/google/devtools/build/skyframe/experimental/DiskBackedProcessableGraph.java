@@ -159,6 +159,16 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     ListenableFuture<SkyValueReference> restore(
         SkyKey key, ExternalValueOwner owner, byte[] descriptor);
 
+    /**
+     * Releases exactly one successful restoration's independent read pin, never its durable graph
+     * owner. Called outside graph monitors after all wrapped decoded leases and hydration calls
+     * finish. Return promptly; successful future completion must establish actual resource release.
+     * Failure is nonterminal: the graph retains the same reference and retries this idempotent
+     * operation. A failed restore must clean up its own partial acquisitions before reporting
+     * failure.
+     */
+    ListenableFuture<Void> releaseRestored(SkyValueReference reference);
+
     ListenableFuture<Void> release(ExternalValueOwner owner, byte[] descriptor);
 
     ListenableFuture<Void> discard(
@@ -268,11 +278,13 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private static final int ADJACENCY_PAGE_ROWS = 32;
   private final Codec codec;
   @Nullable private final ExternalValues externalValues;
+  @Nullable private final ExternalValueRestorationRegistry restorations;
   private ListenableFuture<Void> externalTail = Futures.immediateVoidFuture();
   private SettableFuture<Void> externalIdle = completedIdle();
   private int externalOperations;
   private boolean externalClosing;
   private boolean externalCloseFailureReported;
+  private boolean restorationCloseFailureReported;
   private boolean releasingExternal;
   private boolean dispatchingExternalReleases;
   private boolean dispatchExternalAgain;
@@ -474,6 +486,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       throws IOException {
     this.codec = codec;
     this.externalValues = externalValues;
+    this.restorations =
+        externalValues == null
+            ? null
+            : new ExternalValueRestorationRegistry(
+                this::reserveRestoration, externalValues::releaseRestored);
     this.limits = limits;
     this.growthLimits = growthLimits;
     String codecId = codec.formatId();
@@ -739,7 +756,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     if (externalOperations == 0 && externalFailure != null) {
       return Futures.immediateFailedFuture(externalFailure);
     }
-    return Futures.nonCancellationPropagating(externalIdle);
+    return Futures.nonCancellationPropagating(
+        restorations == null
+            ? externalIdle
+            : Futures.whenAllSucceed(externalIdle, restorations.whenIdle())
+                .call(() -> null, MoreExecutors.directExecutor()));
   }
 
   /** Retries required cleanup after a failed drain. Call only after current I/O has settled. */
@@ -749,6 +770,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
     if (externalOperations != 0 || releasingExternal) {
       return Futures.immediateFailedFuture(new IOException("External operations are still active"));
+    }
+    if (restorations != null) {
+      restorations.retry();
     }
     List<PendingDiscard> retry = List.copyOf(pendingDiscards);
     pendingDiscards.clear();
@@ -986,7 +1010,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
     private PreparedValue(
         SkyKey key, ExternalValueOwner owner, byte[] descriptor, SkyValueReference original) {
-      super(key, owner, descriptor, Futures.immediateFuture(original));
+      super(key, owner, descriptor, original);
       this.original = original;
     }
 
@@ -1025,43 +1049,43 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     final SkyKey key;
     final ExternalValueOwner owner;
     final byte[] descriptor;
-    final ListenableFuture<SkyValueReference> restored;
-    private volatile boolean referenceClosed;
+    @Nullable final SkyValueReference original;
+    @Nullable final ExternalValueRestorationRegistry.Owner restoration;
+
+    StoredReference(
+        SkyKey key, ExternalValueOwner owner, byte[] descriptor, SkyValueReference original) {
+      this.key = key;
+      this.owner = owner;
+      this.descriptor = descriptor;
+      this.original = original;
+      this.restoration = null;
+    }
 
     StoredReference(
         SkyKey key,
         ExternalValueOwner owner,
         byte[] descriptor,
-        ListenableFuture<SkyValueReference> restored) {
+        ExternalValueRestorationRegistry.Owner restoration) {
       this.key = key;
       this.owner = owner;
       this.descriptor = descriptor;
-      this.restored = restored;
+      this.original = null;
+      this.restoration = restoration;
+      restoration.attach(this);
     }
 
     @Override
     public Lease acquireResident() {
-      if (referenceClosed) {
-        throw new UnavailableException("External graph reference is closed", null);
-      }
-      if (!restored.isDone()) {
-        return null;
-      }
-      try {
-        return Futures.getDone(restored).acquireResident();
-      } catch (ExecutionException e) {
-        throw new UnavailableException("Cannot restore graph payload", e.getCause());
-      }
+      return restoration != null
+          ? restoration.acquireResident()
+          : java.util.Objects.requireNonNull(original).acquireResident();
     }
 
     @Override
     public ListenableFuture<Void> requestResident() {
-      if (referenceClosed) {
-        return Futures.immediateFailedFuture(new IOException("External graph reference is closed"));
-      }
-      return Futures.nonCancellationPropagating(
-          Futures.transformAsync(
-              restored, SkyValueReference::requestResident, MoreExecutors.directExecutor()));
+      return restoration != null
+          ? restoration.requestResident()
+          : java.util.Objects.requireNonNull(original).requestResident();
     }
 
     @Override
@@ -1074,24 +1098,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
     @Override
     public void close() {
-      referenceClosed = true;
-      restored.addListener(
-          () -> {
-            try {
-              SkyValueReference reference = Futures.getDone(restored);
-              if (reference instanceof AutoCloseable closeable) {
-                closeable.close();
-              }
-            } catch (ExecutionException e) {
-              // A failed acquisition created no returned read-pin owner. Its read failure is
-              // reported through residency, not a second, unrecoverable cleanup failure.
-            } catch (Exception e) {
-              synchronized (DiskBackedProcessableGraph.this) {
-                externalFailure = new IOException("Cannot close restored graph reference", e);
-              }
-            }
-          },
-          MoreExecutors.directExecutor());
+      if (restoration != null) {
+        restoration.close();
+      }
     }
   }
 
@@ -1206,6 +1215,21 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     peakReservedBytes = Math.max(peakReservedBytes, reservedBytes);
   }
 
+  private synchronized Runnable reserveRestoration(long bytes) {
+    if (closed) {
+      throw new CapacityException("Graph restoration storage is retiring");
+    }
+    reserve(bytes);
+    AtomicBoolean returned = new AtomicBoolean();
+    return () -> {
+      synchronized (DiskBackedProcessableGraph.this) {
+        if (returned.compareAndSet(false, true)) {
+          reservedBytes -= bytes;
+        }
+      }
+    };
+  }
+
   private void drainWrappers() {
     boolean removed = false;
     WrapperReference ref;
@@ -1223,6 +1247,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private void checkOpen() {
     if (closed || poisoned != null) {
       throw new GraphStorageException("Disk graph is closed or unusable", poisoned);
+    }
+    if (restorations != null) {
+      restorations.collect();
     }
     drainWrappers();
     try {
@@ -3225,9 +3252,23 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       }
       // Acquire the read pin before this reference escapes the graph monitor. The serialized
       // operation chain makes any later row deletion/replacement release wait for this acquisition.
-      ListenableFuture<SkyValueReference> restored =
-          externalOperation(() -> externalValues.restore(key, owner, descriptor));
-      return new StoredReference(key, owner, descriptor, restored);
+      var restoration =
+          java.util.Objects.requireNonNull(restorations)
+              .admit(512L + descriptor.length + keyBytes(key).length);
+      var reference = new StoredReference(key, owner, descriptor, restoration);
+      ListenableFuture<Void> acquisition =
+          externalOperation(
+              () -> restoration.start(() -> externalValues.restore(key, owner, descriptor)));
+      acquisition.addListener(
+          () -> {
+            try {
+              Futures.getDone(acquisition);
+            } catch (ExecutionException | RuntimeException e) {
+              restoration.schedulingFailed(e);
+            }
+          },
+          MoreExecutors.directExecutor());
+      return reference;
     } catch (IllegalArgumentException e) {
       throw new IOException("Invalid external graph descriptor", e);
     }
@@ -3330,6 +3371,12 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       return;
     }
     externalClosing = true;
+    if (restorations != null) {
+      if (restorationCloseFailureReported && restorations.failure() != null) {
+        restorations.retry();
+      }
+      restorations.beginClose();
+    }
     if (externalValues != null) {
       if (externalOperations == 0
           && !releasingExternal
@@ -3355,6 +3402,16 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         throw new IOException(
             "External graph cleanup failed; retry required cleanup before close", externalFailure);
       }
+    }
+    if (restorations != null && !restorations.isTerminal()) {
+      IOException failure = restorations.failure();
+      if (failure != null) {
+        restorationCloseFailureReported = true;
+        throw new IOException("Restored graph owner cleanup failed; retry close", failure);
+      }
+      throw new IOException(
+          "External graph cleanup is pending for restored read-pin owners; await its fence and"
+              + " retry close");
     }
     // This transition invalidates all graph views before either the clean certificate or physical
     // connection close. Metadata cleanup is attempted only once. A failed cleanup leaves an unclean

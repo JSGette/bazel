@@ -100,6 +100,23 @@ public final class NativeActionGraphAdapter implements ExternalValues {
   }
 
   @Override
+  public ListenableFuture<Void> releaseRestored(SkyValueReference reference) {
+    if (!(reference instanceof SkyWalkerActionValuePager.Handle handle)) {
+      return Futures.immediateFailedFuture(
+          new IOException("Unsupported restored action reference"));
+    }
+    try {
+      // The graph gates all decoded leases and hydration uses before this call. With no readers,
+      // Handle.close synchronously runs Retention and releases the store pin. Candidate collection
+      // may be queued later; it is distinct from this independent read-pin lifetime.
+      handle.close();
+      return Futures.immediateVoidFuture();
+    } catch (RuntimeException e) {
+      return Futures.immediateFailedFuture(e);
+    }
+  }
+
+  @Override
   public ListenableFuture<Void> release(ExternalValueOwner owner, byte[] descriptor) {
     try {
       return Futures.nonCancellationPropagating(

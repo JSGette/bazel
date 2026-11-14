@@ -268,6 +268,55 @@ public final class OwnedGraphEvaluatorTest {
   }
 
   @Test
+  public void restoredPinFailurePreventsCleanCertificateAndRetainsEvaluatorUntilRetry()
+      throws Exception {
+    Path path = path("restored-owner.sqlite");
+    var external = new External();
+    var backend = disk(path, external);
+    var evaluator = evaluator(backend, (key, env) -> new Value(1));
+    start(backend, ROOT);
+    var prepared = backend.prepareExternalValue(ROOT, new Reference()).get(10, TimeUnit.SECONDS);
+    backend.getIfPresent(ROOT).setValue(prepared, IntVersion.of(1), null);
+    var restored =
+        (SkyValueReference) backend.getIfPresent(ROOT).getValueMaybeWithMetadataNonBlocking();
+    restored.requestResident().get(10, TimeUnit.SECONDS);
+    var lease = restored.acquireResident();
+    ((AutoCloseable) restored).close();
+    backend.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    assertThat(external.restoredReleaseCalls.get()).isEqualTo(0);
+    assertThat(assertThrows(IllegalStateException.class, evaluator::cleanupInterningPools))
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains("External graph cleanup is pending for restored read-pin owners");
+    assertThrows(IOException.class, () -> disk(path, external));
+    assertThat(lease.value()).isEqualTo(new Value(1));
+    var release = SettableFuture.<Void>create();
+    external.restoredRelease = release;
+    lease.close();
+    var fence = backend.whenExternalOperationsComplete();
+    release.setException(new IOException("injected restored pin cleanup failure"));
+    assertThrows(
+        java.util.concurrent.ExecutionException.class, () -> fence.get(10, TimeUnit.SECONDS));
+    assertThrows(IllegalStateException.class, evaluator::cleanupInterningPools);
+    assertThat(backend.isResourceClosedForTesting()).isFalse();
+    assertThat(evaluator.getInMemoryGraph()).isSameInstanceAs(backend);
+    assertThrows(IOException.class, () -> disk(path, external));
+    external.restoredRelease = Futures.immediateVoidFuture();
+    try {
+      evaluator.cleanupInterningPools();
+    } catch (IllegalStateException pending) {
+      assertThat(pending).hasCauseThat().hasMessageThat().contains("cleanup is pending");
+      backend.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+      evaluator.cleanupInterningPools();
+    }
+    assertThat(external.restoredReleaseCalls.get()).isEqualTo(2);
+    assertThat(backend.isResourceClosedForTesting()).isTrue();
+    try (var reopened = disk(path, external)) {
+      assertThat(reopened.getIfPresent(ROOT).isDone()).isTrue();
+    }
+  }
+
+  @Test
   public void failedPhysicalCloseRetriesOnlyConnectionAfterAnotherOwnerReopens() throws Exception {
     Path path = path("physical.sqlite");
     var backend = disk(path);
@@ -426,9 +475,13 @@ public final class OwnedGraphEvaluatorTest {
   private static final class Reference implements SkyValueReference {
     final AtomicInteger readers = new AtomicInteger();
     final AtomicBoolean failLease = new AtomicBoolean();
+    final AtomicBoolean closed = new AtomicBoolean();
 
     @Override
     public Lease acquireResident() {
+      if (closed.get()) {
+        throw new UnavailableException("Restored fixture reference is closed", null);
+      }
       readers.incrementAndGet();
       return new Lease() {
         private final AtomicBoolean closed = new AtomicBoolean();
@@ -464,6 +517,8 @@ public final class OwnedGraphEvaluatorTest {
     private final Map<ExternalValueOwner, SkyValueReference> owners = new HashMap<>();
     ListenableFuture<byte[]> retain = Futures.immediateFuture(new byte[] {1});
     ListenableFuture<Void> release = Futures.immediateVoidFuture();
+    volatile ListenableFuture<Void> restoredRelease = Futures.immediateVoidFuture();
+    final AtomicInteger restoredReleaseCalls = new AtomicInteger();
     int releaseCalls;
     int discardCalls;
 
@@ -495,7 +550,22 @@ public final class OwnedGraphEvaluatorTest {
     @Override
     public ListenableFuture<SkyValueReference> restore(
         SkyKey key, ExternalValueOwner owner, byte[] descriptor) {
-      return Futures.immediateFuture(owners.get(owner));
+      assertThat(owners).containsKey(owner);
+      return Futures.immediateFuture(new Reference());
+    }
+
+    @Override
+    public ListenableFuture<Void> releaseRestored(SkyValueReference reference) {
+      restoredReleaseCalls.incrementAndGet();
+      Reference restored = (Reference) reference;
+      assertThat(restored.readers.get()).isEqualTo(0);
+      return Futures.transform(
+          restoredRelease,
+          unused -> {
+            restored.closed.set(true);
+            return null;
+          },
+          MoreExecutors.directExecutor());
     }
 
     @Override

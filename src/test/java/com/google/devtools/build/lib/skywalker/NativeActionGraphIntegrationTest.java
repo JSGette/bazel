@@ -439,6 +439,58 @@ public final class NativeActionGraphIntegrationTest {
   }
 
   @Test(timeout = 60000)
+  public void delayedRestorePrecedesDeletionAndReplacementKeepsTheOldReaderAlive()
+      throws Exception {
+    for (WeakReference<?> original : publishAndForget(1)) {
+      GcFinalization.awaitClear(original);
+    }
+    GcFinalization.awaitDone(() -> store.pinCountForTesting() == 0);
+    var entered = new CountDownLatch(1);
+    var allow = new CountDownLatch(1);
+    var blocker =
+        io.submit(
+            () -> {
+              entered.countDown();
+              assertThat(allow.await(30, TimeUnit.SECONDS)).isTrue();
+              return null;
+            });
+    assertThat(entered.await(30, TimeUnit.SECONDS)).isTrue();
+    SkyValueReference old;
+    NodeEntry replacement;
+    var nextHandle = pager.register(KEY, value(KEY, 2));
+    com.google.common.util.concurrent.ListenableFuture<DiskBackedProcessableGraph.PreparedValue>
+        next;
+    try {
+      old =
+          (SkyValueReference)
+              graph.get(null, Reason.OTHER, KEY).getValueMaybeWithMetadataNonBlocking();
+      assertThat(old.acquireResident()).isNull();
+      graph.remove(KEY);
+      replacement = start(KEY);
+      next = graph.prepareExternalValue(KEY, nextHandle);
+      assertThat(next.isDone()).isFalse();
+      // The durable owner cannot disappear before the dispatcher acquires its independent pin.
+      assertThat(ownerCount()).isEqualTo(1);
+    } finally {
+      allow.countDown();
+    }
+    blocker.get(30, TimeUnit.SECONDS);
+    replacement.setValue(next.get(30, TimeUnit.SECONDS), IntVersion.of(2), null);
+    old.requestResident().get(30, TimeUnit.SECONDS);
+    try (var lease = old.acquireResident()) {
+      ((AutoCloseable) old).close();
+      graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
+      assertThat(lease.value()).isEqualTo(value(KEY, 1));
+      assertThat(ownerCount()).isEqualTo(1);
+      assertThat(replacement.getVersion()).isEqualTo(IntVersion.of(2));
+      assertThat(store.collectGarbage()).isEqualTo(0);
+    }
+    graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
+    nextHandle.close();
+    assertThat(ownerCount()).isEqualTo(1);
+  }
+
+  @Test(timeout = 60000)
   public void cancelledPreparationReleasesDurableOwnerWithoutPublishingRow() throws Exception {
     NodeEntry entry = start(KEY);
     var handle = pager.register(KEY, value(KEY, 1));

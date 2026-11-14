@@ -124,7 +124,15 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   @After
   public void closeGraph() throws Exception {
     if (disk != null) {
-      disk.close();
+      try {
+        disk.close();
+      } catch (IOException pending) {
+        if (!pending.getMessage().contains("cleanup is pending")) {
+          throw pending;
+        }
+        disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+        disk.close();
+      }
     }
   }
 
@@ -2441,6 +2449,12 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       return restoreGate != null
           ? restoreGate
           : Futures.immediateFuture(new FakeReference(new String(descriptor, UTF_8)));
+    }
+
+    @Override
+    public ListenableFuture<Void> releaseRestored(SkyValueReference reference) {
+      ((FakeReference) reference).close();
+      return Futures.immediateVoidFuture();
     }
 
     @Override
