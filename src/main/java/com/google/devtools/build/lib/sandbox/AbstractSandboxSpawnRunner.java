@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
 import com.google.devtools.build.lib.actions.EnvironmentalExecException;
 import com.google.devtools.build.lib.actions.ExecException;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourceHandle;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
@@ -285,7 +286,22 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
     Stopwatch executionStopwatch = Stopwatch.createStarted();
     TerminationStatus terminationStatus;
     try {
+      NativeExecutionTrace trace = context.getContext(NativeExecutionTrace.class);
+      if (trace != null) {
+        trace.spawn(
+            NativeExecutionTrace.Event.SANDBOX_HELPER_LAUNCH_BEGIN,
+            originalSpawn,
+            context.getId(),
+            getName());
+      }
       Subprocess subprocess = subprocessBuilder.start();
+      if (trace != null) {
+        trace.spawn(
+            NativeExecutionTrace.Event.SANDBOX_HELPER_LAUNCH_RETURN,
+            originalSpawn,
+            context.getId(),
+            getName());
+      }
       subprocess.getOutputStream().close();
       try {
         subprocess.waitFor();

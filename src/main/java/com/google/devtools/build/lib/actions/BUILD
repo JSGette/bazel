@@ -1007,6 +1007,7 @@ java_library(
         "LostInputsActionExecutionException.java",
         "LostInputsExecException.java",
         "MissingDepExecException.java",
+        "NativeExecutionTrace.java",
         "Spawn.java",
         "SpawnActionExecutionException.java",
         "SpawnInputs.java",

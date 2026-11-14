@@ -311,6 +311,8 @@ public interface MemoizingEvaluator {
    *
    * <p>May destroy this evaluator's {@linkplain #getInMemoryGraph graph}. Only call when the graph
    * is about to be thrown away. Must complete {@link #prepareForDiscard} before mutating pools.
+   * Also retires explicitly owned backend resources. If backend closure fails after pool cleanup,
+   * retain this evaluator and retry; the pools need not remain installed at that later failure.
    */
   void cleanupInterningPools();
 }

@@ -23,6 +23,13 @@ import static com.google.devtools.build.lib.testutil.MoreAsserts.assertEventCoun
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
@@ -64,9 +71,11 @@ import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.OutputChecker;
 import com.google.devtools.build.lib.actions.ProxyMetadataFactory;
 import com.google.devtools.build.lib.actions.ResourceManager;
+import com.google.devtools.build.lib.actions.cache.ActionCache;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.actions.util.DummyExecutor;
 import com.google.devtools.build.lib.actions.util.InjectedActionLookupKey;
@@ -178,9 +187,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -910,6 +921,167 @@ public final class SequencedSkyframeExecutorTest extends BuildViewTestCase {
         eventCollector, "output '" + output1.prettyPrint() + "' was not created");
     MoreAsserts.assertContainsEvent(eventCollector, "not all outputs were created or valid");
     assertEventCount(2, eventCollector);
+  }
+
+  @Test
+  public void nativeTimingCorrelatesLaterSharedAliasWithAlreadyCompletedWinner() throws Exception {
+    Path root = getExecRoot();
+    var outputRoot = ArtifactRoot.asDerivedRoot(root, RootType.OUTPUT, "out");
+    var path = PathFragment.create("out/shared-timing");
+    ActionLookupKey winner = new InjectedActionLookupKey("timing-winner");
+    ActionLookupKey alias = new InjectedActionLookupKey("timing-alias");
+    var winnerKey = ActionLookupData.create(winner, 0);
+    var aliasKey = ActionLookupData.create(alias, 0);
+    var executions = new AtomicInteger();
+    Action winnerAction =
+        new DummyAction(
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+            DerivedArtifact.create(outputRoot, path, winner)) {
+          @Override
+          public ActionResult execute(ActionExecutionContext context)
+              throws ActionExecutionException, InterruptedException {
+            executions.incrementAndGet();
+            return super.execute(context);
+          }
+        };
+    Action aliasAction =
+        new DummyAction(
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+            DerivedArtifact.create(outputRoot, path, alias)) {
+          @Override
+          public ActionResult execute(ActionExecutionContext context)
+              throws ActionExecutionException, InterruptedException {
+            executions.incrementAndGet();
+            return super.execute(context);
+          }
+        };
+    skyframeExecutor
+        .getDifferencerForTesting()
+        .inject(
+            ImmutableMap.of(
+                winner, Delta.justNew(createActionLookupValue(winnerAction, winner)),
+                alias, Delta.justNew(createActionLookupValue(aliasAction, alias))));
+    prepareNativeTimingActions(NULL_CHECKER);
+    var trace = mock(NativeExecutionTrace.class);
+    skyframeExecutor.setNativeExecutionTrace(trace);
+    try {
+      // Sequential evaluations within one prepared execution command force the second lookup to
+      // find the existing winner. It cannot exercise the computeIfAbsent race hook instead.
+      assertThat(evaluate(ImmutableList.of(winnerKey)).hasError()).isFalse();
+      assertThat(evaluate(ImmutableList.of(aliasKey)).hasError()).isFalse();
+      assertThat(executions.get()).isEqualTo(1);
+      verify(trace).binding(aliasKey, aliasAction);
+      verify(trace).executionOwner(winnerKey, winnerKey);
+      verify(trace).executionOwner(aliasKey, winnerKey);
+      verify(trace).action(NativeExecutionTrace.Event.ACTION_CACHE_MISS, winnerKey);
+      verify(trace, never()).action(NativeExecutionTrace.Event.ACTION_CACHE_MISS, aliasKey);
+    } finally {
+      skyframeExecutor.setNativeExecutionTrace(null);
+    }
+  }
+
+  @Test
+  public void nativeTimingCacheDecisionUsesRequestedAliasNotPrimaryOutputGeneratingOwner()
+      throws Exception {
+    ActionLookupKey generatingOwner = new InjectedActionLookupKey("timing-output-owner");
+    ActionLookupKey aliasOne = new InjectedActionLookupKey("timing-request-one");
+    ActionLookupKey aliasTwo = new InjectedActionLookupKey("timing-request-two");
+    Artifact output =
+        DerivedArtifact.create(
+            ArtifactRoot.asDerivedRoot(getExecRoot(), RootType.OUTPUT, "out"),
+            PathFragment.create("out/aliased-timing"),
+            generatingOwner);
+    Action action = new DummyAction(NestedSetBuilder.emptySet(Order.STABLE_ORDER), output);
+    ActionLookupValue value = createActionLookupValue(action, generatingOwner);
+    // Two requested lookup keys intentionally return the same action representation. Its output
+    // generating owner is not either requested identity; ACTION_BINDING preserves that relation.
+    skyframeExecutor
+        .getDifferencerForTesting()
+        .inject(ImmutableMap.of(aliasOne, Delta.justNew(value), aliasTwo, Delta.justNew(value)));
+    // Keep actual native ActionCache.Entry records while exercising the real cache checker.
+    var entries = new ConcurrentHashMap<String, ActionCache.Entry>();
+    ActionCache cache = mock(ActionCache.class);
+    when(cache.get(anyString())).thenAnswer(call -> entries.get(call.<String>getArgument(0)));
+    doAnswer(
+            call -> {
+              entries.put(call.getArgument(0), call.getArgument(1));
+              return null;
+            })
+        .when(cache)
+        .put(anyString(), any(ActionCache.Entry.class));
+    doAnswer(
+            call -> {
+              entries.remove(call.<String>getArgument(0));
+              return null;
+            })
+        .when(cache)
+        .remove(anyString());
+    var checker =
+        new ActionCacheChecker(
+            cache,
+            new ActionsTestUtil.FakeArtifactResolverBase(),
+            new ActionKeyContext(),
+            Predicates.alwaysTrue(),
+            ProxyMetadataFactory.NO_PROXIES,
+            /* cacheConfig= */ null);
+    var trace = mock(NativeExecutionTrace.class);
+    try {
+      for (ActionLookupKey alias : ImmutableList.of(aliasOne, aliasTwo)) {
+        prepareNativeTimingActions(checker); // Fresh execution map; native action cache stays warm.
+        skyframeExecutor.setNativeExecutionTrace(trace);
+        ActionLookupData requested = ActionLookupData.create(alias, 0);
+        assertThat(evaluate(ImmutableList.of(requested)).hasError()).isFalse();
+        verify(trace).binding(requested, action);
+        verify(trace)
+            .action(
+                alias.equals(aliasOne)
+                    ? NativeExecutionTrace.Event.ACTION_CACHE_MISS
+                    : NativeExecutionTrace.Event.ACTION_CACHE_HIT,
+                requested);
+      }
+      verify(trace, never())
+          .action(
+              NativeExecutionTrace.Event.ACTION_CACHE_MISS,
+              ActionLookupData.create(generatingOwner, 0));
+      verify(trace, never())
+          .action(
+              NativeExecutionTrace.Event.ACTION_CACHE_HIT,
+              ActionLookupData.create(generatingOwner, 0));
+      verify(trace, never()).action(NativeExecutionTrace.Event.ACTION_CACHE_MISS, action);
+      verify(trace, never()).action(NativeExecutionTrace.Event.ACTION_CACHE_HIT, action);
+    } finally {
+      skyframeExecutor.setNativeExecutionTrace(null);
+    }
+  }
+
+  private void prepareNativeTimingActions(ActionCacheChecker checker) throws Exception {
+    configureActionExecutor();
+    skyframeExecutor.setActionOutputRoot(getOutputPath());
+    skyframeExecutor.setActionExecutionProgressReportingObjects(
+        EMPTY_PROGRESS_SUPPLIER,
+        EMPTY_COMPLETION_RECEIVER,
+        ActionExecutionStatusReporter.create(reporter));
+    var unused =
+        skyframeExecutor.buildArtifacts(
+            reporter,
+            new ResourceManager(),
+            new DummyExecutor(fileSystem, rootDirectory),
+            ImmutableSet.of(),
+            ImmutableSet.of(),
+            ImmutableSet.of(),
+            ImmutableSet.of(),
+            ImmutableSet.of(),
+            options,
+            checker,
+            ActionOutputDirectoryHelper.createForTesting(),
+            null,
+            null);
+    skyframeExecutor.prepareBuildingForTestingOnly(
+        reporter,
+        new DummyExecutor(fileSystem, rootDirectory),
+        options,
+        checker,
+        ActionOutputDirectoryHelper.createForTesting());
   }
 
   /** Shared actions can race and both check the action cache and try to execute. */

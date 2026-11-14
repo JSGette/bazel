@@ -663,6 +663,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
           throws E1, E2, E3, E4, InterruptedException {
     checkActive();
     checkInvocationValueRead(depKey);
+    evaluatorContext.getProgressReceiver().dependencyRequested(skyKey, depKey);
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     SkyValue depValue = lookupRequestedDep(depKey);
     if (depValue != null) {
@@ -691,6 +692,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     for (SkyKey depKey : depKeys) {
       checkInvocationValueRead(depKey);
+      evaluatorContext.getProgressReceiver().dependencyRequested(skyKey, depKey);
       SkyValue value = lookupRequestedDep(depKey);
       if (value == PENDING_MARKER) {
         continue; // Duplicate key in this request.
@@ -1397,6 +1399,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     for (SkyKey key : keys) {
       checkInvocationValueRead(key);
+      evaluatorContext.getProgressReceiver().dependencyRegistered(skyKey, key);
       if (!previouslyRequestedDepsValues.containsKey(key)) {
         newlyRequestedDepsValues.putIfAbsent(key, MANUALLY_REGISTERED_MARKER);
       }

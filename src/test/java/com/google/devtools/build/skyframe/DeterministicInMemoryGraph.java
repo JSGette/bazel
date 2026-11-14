@@ -90,6 +90,11 @@ class DeterministicInMemoryGraph extends DeterministicHelper.DeterministicProces
   }
 
   @Override
+  public IntVersion nextEvaluationVersion(@Nullable IntVersion previous) {
+    return ((InMemoryGraph) delegate).nextEvaluationVersion(previous);
+  }
+
+  @Override
   public void cleanupInterningPools() {
     ((InMemoryGraph) delegate).cleanupInterningPools();
   }
@@ -104,5 +109,4 @@ class DeterministicInMemoryGraph extends DeterministicHelper.DeterministicProces
   public InMemoryNodeEntry getIfPresent(SkyKey key) {
     return ((InMemoryGraph) delegate).getIfPresent(key);
   }
-
 }

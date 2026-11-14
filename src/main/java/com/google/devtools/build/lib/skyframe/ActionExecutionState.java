@@ -84,6 +84,11 @@ final class ActionExecutionState {
     this.state = Preconditions.checkNotNull(state);
   }
 
+  /** Immutable physical-owner selection, including aliases requested by another graph key. */
+  ActionLookupData executionOwner() {
+    return actionLookupData;
+  }
+
   synchronized boolean isDone() {
     return state.isDone();
   }

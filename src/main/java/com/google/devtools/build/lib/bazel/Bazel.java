@@ -69,6 +69,7 @@ public final class Bazel {
           com.google.devtools.build.lib.starlarkdebug.module.StarlarkDebuggerModule.class,
           CacheHitReportingModule.class,
           com.google.devtools.build.lib.bazel.SpawnLogModule.class,
+          com.google.devtools.build.lib.skywalker.SkyWalkerNativeTimingModule.class,
           com.google.devtools.build.lib.bazel.bzlmod.BazelLockFileModule.class,
           com.google.devtools.build.lib.outputfilter.OutputFilteringModule.class,
           com.google.devtools.build.lib.worker.WorkerModule.class,

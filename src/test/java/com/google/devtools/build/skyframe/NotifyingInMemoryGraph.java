@@ -105,6 +105,11 @@ class NotifyingInMemoryGraph extends NotifyingHelper.NotifyingProcessableGraph
   }
 
   @Override
+  public IntVersion nextEvaluationVersion(@Nullable IntVersion previous) {
+    return ((InMemoryGraph) delegate).nextEvaluationVersion(previous);
+  }
+
+  @Override
   public void cleanupInterningPools() {
     ((InMemoryGraph) delegate).cleanupInterningPools();
   }
@@ -119,5 +124,4 @@ class NotifyingInMemoryGraph extends NotifyingHelper.NotifyingProcessableGraph
   public InMemoryNodeEntry getIfPresent(SkyKey key) {
     return ((InMemoryGraph) delegate).getIfPresent(key);
   }
-
 }

@@ -66,15 +66,15 @@ import javax.annotation.Nullable;
 /**
  * Experimental disk-authoritative completed-node metadata backend for native evaluator tests.
  *
- * <p>No production graph factory selects this backend. Tests inject its {@link InMemoryGraph}
- * facade into the native {@link InMemoryMemoizingEvaluator}. It delegates the active node state
- * machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no strong resident delegate or
- * key index. A bounded weak registry preserves identity of escaped wrappers. SQLite transactions
- * atomically publish a small checked header, separate value payload, immutable dependency groups,
- * and revisioned reverse edges. Completed reverse-edge point mutations never fetch the payload or
- * rewrite direct dependencies. A deleted incarnation can never modify its replacement. Schema,
- * codec identity and an exclusive clean-close marker are validated before reopening; no unclean
- * shutdown recovery is attempted.
+ * <p>No production graph factory selects this backend. An explicitly constructed {@link
+ * InMemoryMemoizingEvaluator} can own its {@link InMemoryGraph} facade. It delegates the active
+ * node state machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no strong resident
+ * delegate or key index. A bounded weak registry preserves identity of escaped wrappers. SQLite
+ * transactions atomically publish a small checked header, separate value payload, immutable
+ * dependency groups, and revisioned reverse edges. Completed reverse-edge point mutations never
+ * fetch the payload or rewrite direct dependencies. A deleted incarnation can never modify its
+ * replacement. Schema, codec identity and an exclusive clean-close marker are validated before
+ * reopening; no unclean shutdown recovery is attempted.
  *
  * <p>The reservation ledger bounds encoded records, fixed active slots, and live wrapper slots. It
  * is NOT an exact Java heap bound: native active state, returned collections, codec expansion, and
@@ -272,6 +272,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private SettableFuture<Void> externalIdle = completedIdle();
   private int externalOperations;
   private boolean externalClosing;
+  private boolean externalCloseFailureReported;
   private boolean releasingExternal;
   private boolean dispatchingExternalReleases;
   private boolean dispatchExternalAgain;
@@ -316,7 +317,27 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private final ReferenceQueue<AdjacencyToken> adjacencyQueue = new ReferenceQueue<>();
   private final Map<Long, AdjacencyReference> adjacencyViews = new TreeMap<>();
   private boolean closed;
+  private boolean databaseClosed;
+  private Consumer<ClosePoint> closeHook = unused -> {};
   @Nullable private Throwable poisoned;
+
+  enum ClosePoint {
+    BEFORE_ADJACENCY_CLEANUP,
+    BEFORE_CLEAN_MARKER,
+    BEFORE_CONNECTION_CLOSE
+  }
+
+  synchronized void setCloseHookForTesting(Consumer<ClosePoint> hook) {
+    closeHook = java.util.Objects.requireNonNull(hook);
+  }
+
+  synchronized boolean isResourceClosedForTesting() {
+    return databaseClosed;
+  }
+
+  synchronized long retainedBytesForTesting() {
+    return reservedBytes;
+  }
 
   private static final class WrapperReference extends WeakReference<NodeEntry> {
     final long id;
@@ -723,7 +744,10 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   /** Retries required cleanup after a failed drain. Call only after current I/O has settled. */
   public synchronized ListenableFuture<Void> retryExternalCleanup() {
-    if (externalOperations != 0) {
+    if (closed) {
+      return Futures.immediateFailedFuture(new IOException("Graph metadata is already retired"));
+    }
+    if (externalOperations != 0 || releasingExternal) {
       return Futures.immediateFailedFuture(new IOException("External operations are still active"));
     }
     List<PendingDiscard> retry = List.copyOf(pendingDiscards);
@@ -1637,8 +1661,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   @Override
   public void cleanupInterningPools() {
-    // This experimental graph never installs a global SkyKey or Label pool. Its test-injected
-    // memoizing evaluator must explicitly use usePooledInterning=false as well.
+    // This backend never installs a global SkyKey or Label pool. The explicit-owner evaluator
+    // constructor likewise allocates no temporary graph or interning pool.
   }
 
   @Override
@@ -3296,11 +3320,25 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   @Override
   public synchronized void close() throws IOException {
+    if (databaseClosed) {
+      return;
+    }
     if (closed) {
+      // The clean certificate may already have admitted a different graph owner. Never issue SQL,
+      // even a repeated clean-marker UPDATE, after the terminal metadata attempt.
+      closeDatabase();
       return;
     }
     externalClosing = true;
     if (externalValues != null) {
+      if (externalOperations == 0
+          && !releasingExternal
+          && (externalFailure != null || !pendingDiscards.isEmpty())
+          && externalCloseFailureReported) {
+        // A previous close reported the failed drain. A later coordinator attempt may schedule one
+        // bounded retry, but never wait for an asynchronous worker while holding the graph monitor.
+        var unusedRetry = retryExternalCleanup();
+      }
       try (Statement retire = database.createStatement()) {
         retire.executeUpdate(
             "UPDATE external_values SET state=2 WHERE "
@@ -3313,36 +3351,37 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         throw new IOException("External graph cleanup is pending; await its fence and retry close");
       }
       if (externalFailure != null || !pendingDiscards.isEmpty()) {
+        externalCloseFailureReported = true;
         throw new IOException(
             "External graph cleanup failed; retry required cleanup before close", externalFailure);
       }
     }
+    // This transition invalidates all graph views before either the clean certificate or physical
+    // connection close. Metadata cleanup is attempted only once. A failed cleanup leaves an unclean
+    // database (or an ambiguous certificate) and must never be "repaired" by a subsequent close.
     closed = true;
-    SQLException failure = null;
+    IOException failure = null;
     try {
+      closeHook.accept(ClosePoint.BEFORE_ADJACENCY_CLEANUP);
       // Closing explicitly invalidates escaped I/O views, so their history can now be reclaimed.
       // Drain one bounded registry entry at a time; do not materialize a graph-sized cleanup list.
       while (!adjacencyViews.isEmpty()) {
         Iterator<AdjacencyReference> iterator = adjacencyViews.values().iterator();
         AdjacencyReference reference = iterator.next();
         iterator.remove();
-        reservedBytes -= reference.charge + reference.pageBytes;
         collectAdjacencyHistory(reference.nodeId);
+        reservedBytes -= reference.charge + reference.pageBytes;
       }
       if (poisoned == null && active.isEmpty()) {
+        closeHook.accept(ClosePoint.BEFORE_CLEAN_MARKER);
         setCleanShutdown(true);
       }
-    } catch (SQLException e) {
-      failure = e;
-    } finally {
-      active.clear();
-      wrappers.clear();
-      adjacencyViews.clear();
-      reservedBytes = 0;
+    } catch (SQLException | RuntimeException e) {
+      failure = new IOException("Cannot retire disk graph metadata", e);
     }
     try {
-      database.close();
-    } catch (SQLException e) {
+      closeDatabase();
+    } catch (IOException e) {
       if (failure == null) {
         failure = e;
       } else {
@@ -3350,7 +3389,23 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       }
     }
     if (failure != null) {
-      throw new IOException(failure);
+      throw failure;
     }
+  }
+
+  private void closeDatabase() throws IOException {
+    try {
+      closeHook.accept(ClosePoint.BEFORE_CONNECTION_CLOSE);
+      database.close();
+    } catch (SQLException | RuntimeException e) {
+      // An exception does not establish that JDBC released its resource. Retain the owner and its
+      // reservations until a subsequent close returns normally; that retry performs no SQL.
+      throw new IOException("Cannot close disk graph connection", e);
+    }
+    databaseClosed = true;
+    active.clear();
+    wrappers.clear();
+    adjacencyViews.clear();
+    reservedBytes = 0;
   }
 }

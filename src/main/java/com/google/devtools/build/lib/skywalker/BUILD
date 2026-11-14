@@ -11,6 +11,72 @@ filegroup(
 )
 
 java_library(
+    name = "native_repository_graph_codec",
+    srcs = ["NativeRepositoryGraphCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/rules:repository/repository_directory_value",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+    ],
+)
+
+java_library(
+    name = "native_semantics_graph_codec",
+    srcs = ["NativeSemanticsGraphCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/packages/semantics",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:precomputed_value",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//src/main/java/net/starlark/java/eval",
+        "//third_party/java/guava:collect",
+    ],
+)
+
+java_library(
+    name = "native_timing_recorder",
+    srcs = ["SkyWalkerNativeTimingRecorder.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions:action_input_prefetcher",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_options",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:workspace_status_value",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/config",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party/java/jsr305_annotations",
+    ],
+)
+
+java_library(
+    name = "native_timing_module",
+    srcs = ["SkyWalkerNativeTimingModule.java"],
+    deps = [
+        ":native_timing_recorder",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_input_prefetcher",
+        "//src/main/java/com/google/devtools/build/lib/buildtool:build_request",
+        "//src/main/java/com/google/devtools/build/lib/buildtool:build_request_options",
+        "//src/main/java/com/google/devtools/build/lib/exec:module_action_context_registry",
+        "//src/main/java/com/google/devtools/build/lib/runtime:blaze_command_cluster",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/util:abrupt_exit_exception",
+        "//src/main/java/com/google/devtools/build/lib/util:detailed_exit_code",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/common/options",
+        "//src/main/protobuf:failure_details_java_proto",
+        "//third_party/java/jsr305_annotations",
+    ],
+)
+
+java_library(
     name = "native_traversal_graph_codec",
     srcs = ["NativeTraversalGraphCodec.java"],
     deps = [
@@ -182,33 +248,5 @@ java_library(
         "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
         "//src/main/protobuf:failure_details_java_proto",
         "//third_party/java/protobuf",
-    ],
-)
-
-java_library(
-    name = "native_semantics_graph_codec",
-    srcs = ["NativeSemanticsGraphCodec.java"],
-    deps = [
-        "//src/main/java/com/google/devtools/build/lib/packages/semantics",
-        "//src/main/java/com/google/devtools/build/lib/skyframe:precomputed_value",
-        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
-        "//src/main/java/com/google/devtools/build/skyframe:version",
-        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
-        "//src/main/java/net/starlark/java/eval",
-        "//third_party/java/guava:collect",
-    ],
-)
-
-java_library(
-    name = "native_repository_graph_codec",
-    srcs = ["NativeRepositoryGraphCodec.java"],
-    deps = [
-        "//src/main/java/com/google/devtools/build/lib/cmdline",
-        "//src/main/java/com/google/devtools/build/lib/rules:repository/repository_directory_value",
-        "//src/main/java/com/google/devtools/build/lib/vfs",
-        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
-        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
-        "//src/main/java/com/google/devtools/build/skyframe:version",
-        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
     ],
 )

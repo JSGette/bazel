@@ -31,6 +31,20 @@ import javax.annotation.Nullable;
  * A delegating {@link InflightTrackingProgressReceiver} that tracks both inflight and dirty keys.
  */
 public class DirtyAndInflightTrackingProgressReceiver implements InflightTrackingProgressReceiver {
+  @Override
+  public boolean observesDependencyRequests() {
+    return progressReceiver.observesDependencyRequests();
+  }
+
+  @Override
+  public void dependencyRequested(@Nullable SkyKey parent, SkyKey child) {
+    progressReceiver.dependencyRequested(parent, child);
+  }
+
+  @Override
+  public void dependencyRegistered(SkyKey parent, SkyKey child) {
+    progressReceiver.dependencyRegistered(parent, child);
+  }
 
   protected final EvaluationProgressReceiver progressReceiver;
   private Set<SkyKey> dirtyKeys = Sets.newConcurrentHashSet();

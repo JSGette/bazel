@@ -582,6 +582,18 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerTrace();
 
   @Option(
+      name = "experimental_skywalker_native_trace",
+      defaultValue = "",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Write bounded native lifecycle evidence to a new file; empty disables observation. Works"
+              + " with SkyWalker disabled. Unsupported identity/runner or lost records fail the"
+              + " trace and command. Sandbox helper launch is not payload execution start.")
+  public abstract String getSkyWalkerNativeTrace();
+
+  @Option(
       name = "experimental_skywalker_page_action_values",
       defaultValue = "false",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

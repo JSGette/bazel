@@ -325,6 +325,7 @@ java_test(
     deps = [
         "//src/main/java/com/google/devtools/build/lib/actions",
         "//src/main/java/com/google/devtools/build/lib/actions:action_execution_status_reporter",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_input_prefetcher",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
         "//src/main/java/com/google/devtools/build/lib/actions:action_output_directory_helper",
@@ -333,6 +334,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
         "//src/main/java/com/google/devtools/build/lib/actions:output_checker",
         "//src/main/java/com/google/devtools/build/lib/actions:resource_manager",
+        "//src/main/java/com/google/devtools/build/lib/actions/cache",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_options",
         "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
@@ -401,6 +403,7 @@ java_test(
         "//third_party/java/guava:testing",
         "//third_party/java/jsr305_annotations",
         "//third_party/java/junit",
+        "//third_party/java/mockito",
         "//third_party/java/protobuf:protobuf_lite",
         "//third_party/java/testparameterinjector",
         "//third_party/java/truth",
@@ -1727,6 +1730,29 @@ java_test(
 )
 
 java_test(
+    name = "SkyWalkerEvaluatorRetirementIntegrationTest",
+    size = "large",
+    timeout = "long",
+    srcs = ["SkyWalkerEvaluatorRetirementIntegrationTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/buildtool:build_result",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:action_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "ActionExecutionStateTest",
     timeout = "short",
     srcs = ["ActionExecutionStateTest.java"],
@@ -2582,29 +2608,6 @@ java_test(
         "//third_party/java/guava:collect",
         "//third_party/java/junit",
         "//third_party/java/testparameterinjector",
-        "//third_party/java/truth",
-    ],
-)
-
-java_test(
-    name = "SkyWalkerEvaluatorRetirementIntegrationTest",
-    size = "large",
-    timeout = "long",
-    srcs = ["SkyWalkerEvaluatorRetirementIntegrationTest.java"],
-    deps = [
-        "//src/main/java/com/google/devtools/build/lib/buildtool:build_result",
-        "//src/main/java/com/google/devtools/build/lib/events",
-        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
-        "//src/main/java/com/google/devtools/build/lib/skywalker:action_value_pager",
-        "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
-        "//src/main/java/com/google/devtools/build/lib/vfs",
-        "//src/main/java/com/google/devtools/build/skyframe",
-        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
-        "//src/main/java/com/google/devtools/build/skyframe:version",
-        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
-        "//third_party/java/guava:collect",
-        "//third_party/java/guava:concurrent",
-        "//third_party/java/junit",
         "//third_party/java/truth",
     ],
 )

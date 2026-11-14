@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.skyframe;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -33,6 +34,9 @@ public final class InMemoryMemoizingEvaluator extends AbstractInMemoryMemoizingE
 
   // Not final only for testing.
   private InMemoryGraph graph;
+  // A testing view must never replace the resource owner of a successfully constructed evaluator.
+  private final InMemoryGraph ownedBackend;
+  private boolean backendClosed;
 
   public InMemoryMemoizingEvaluator(
       Map<SkyFunctionName, SkyFunction> skyFunctions, Differencer differencer) {
@@ -76,6 +80,56 @@ public final class InMemoryMemoizingEvaluator extends AbstractInMemoryMemoizingE
         keepEdges
             ? InMemoryGraph.create(usePooledInterning)
             : InMemoryGraph.createEdgeless(usePooledInterning);
+    this.ownedBackend = graph;
+  }
+
+  /**
+   * Creates an incremental evaluator that owns the supplied edge-preserving backend.
+   *
+   * <p>Successful construction transfers exclusive backend ownership to this evaluator. The caller
+   * retains ownership if construction fails. No temporary heap graph or global interning pool is
+   * created. The backend must preserve dependencies and must not be used by another evaluator.
+   * Terminal {@link #cleanupInterningPools} closes an {@link AutoCloseable} backend after all value
+   * leases retire; a failed close retains the same owner for another cleanup attempt. Pool cleanup
+   * may already have succeeded when backend closure fails.
+   */
+  public InMemoryMemoizingEvaluator(
+      Map<SkyFunctionName, SkyFunction> skyFunctions,
+      Differencer differencer,
+      EvaluationProgressReceiver progressReceiver,
+      GraphInconsistencyReceiver graphInconsistencyReceiver,
+      EventFilter eventFilter,
+      EmittedEventState emittedEventState,
+      InMemoryGraph ownedBackend) {
+    super(
+        ImmutableMap.copyOf(skyFunctions),
+        differencer,
+        new DirtyAndInflightTrackingProgressReceiver(progressReceiver),
+        eventFilter,
+        emittedEventState,
+        graphInconsistencyReceiver,
+        /* keepEdges= */ true,
+        Version.minimal());
+    this.ownedBackend = checkNotNull(ownedBackend);
+    this.graph = ownedBackend;
+  }
+
+  @Override
+  protected void closeGraphForDiscard() {
+    if (backendClosed) {
+      return;
+    }
+    if (ownedBackend instanceof AutoCloseable closeable) {
+      try {
+        closeable.close();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("Interrupted closing evaluator-owned graph backend", e);
+      } catch (Exception e) {
+        throw new IllegalStateException("Cannot close evaluator-owned graph backend", e);
+      }
+    }
+    backendClosed = true;
   }
 
   @Override

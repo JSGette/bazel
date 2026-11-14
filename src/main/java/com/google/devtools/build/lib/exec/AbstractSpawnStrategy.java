@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.EnvironmentalExecException;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.SandboxedSpawnStrategy;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
@@ -108,6 +109,14 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
     final Duration timeout = Spawns.getTimeout(spawn);
     SpawnExecutionContext context =
         new SpawnExecutionContextImpl(spawn, actionExecutionContext, stopConcurrentSpawns, timeout);
+    NativeExecutionTrace trace = actionExecutionContext.getContext(NativeExecutionTrace.class);
+    if (trace != null) {
+      trace.spawn(
+          NativeExecutionTrace.Event.SPAWN_STRATEGY_ENTER,
+          spawn,
+          context.getId(),
+          spawnRunner.getName());
+    }
 
     // Avoid caching for runners which handle caching internally e.g. RemoteSpawnRunner.
     SpawnCache cache =
@@ -130,10 +139,24 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
     try (CacheHandle cacheHandle = cache.lookup(spawn, context)) {
       if (cacheHandle.hasResult()) {
         spawnResult = Preconditions.checkNotNull(cacheHandle.getResult());
+        if (trace != null) {
+          trace.spawn(
+              NativeExecutionTrace.Event.SPAWN_CACHE_HIT,
+              spawn,
+              context.getId(),
+              spawnRunner.getName());
+        }
       } else {
         Instant startTime =
             Instant.ofEpochMilli(actionExecutionContext.getClock().currentTimeMillis());
         // Actual execution.
+        if (trace != null) {
+          trace.spawn(
+              NativeExecutionTrace.Event.RUNNER_DISPATCH,
+              spawn,
+              context.getId(),
+              spawnRunner.getName());
+        }
         spawnResult = spawnRunner.exec(spawn, context);
 
         String spawnIdentifier = null;

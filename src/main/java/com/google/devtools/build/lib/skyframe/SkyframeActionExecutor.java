@@ -74,6 +74,7 @@ import com.google.devtools.build.lib.actions.ImportantOutputHandler.ImportantOut
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsActionExecutionException;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.NotifyOnActionCacheHit;
 import com.google.devtools.build.lib.actions.NotifyOnActionCacheHit.ActionCachedContext;
 import com.google.devtools.build.lib.actions.OutputChecker;
@@ -225,6 +226,17 @@ public final class SkyframeActionExecutor {
   @Nullable
   private volatile BiFunction<ActionLookupData, ActionExecutionValue, SkyValueReference>
       completedActionValueFactory;
+
+  @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
+
+  void setNativeExecutionTrace(@Nullable NativeExecutionTrace trace) {
+    nativeExecutionTrace = trace;
+  }
+
+  @Nullable
+  NativeExecutionTrace nativeExecutionTrace() {
+    return nativeExecutionTrace;
+  }
 
   // We also keep track of actions which were rewound this build, possibly from a
   // previously-completed state. When re-evaluated, these actions should not emit progress events,
@@ -796,6 +808,10 @@ public final class SkyframeActionExecutor {
 
     SharedActionCallback callback =
         getSharedActionCallback(env.getListener(), hasDiscoveredInputs, action, actionLookupData);
+    NativeExecutionTrace trace = nativeExecutionTrace;
+    if (trace != null) {
+      trace.executionOwner(actionLookupData, activeAction.executionOwner());
+    }
 
     ActionExecutionValue result = null;
     ActionExecutionException finalException = null;
@@ -901,6 +917,7 @@ public final class SkyframeActionExecutor {
    */
   Token checkActionCache(
       ExtendedEventHandler eventHandler,
+      ActionLookupData actionLookupData,
       Action action,
       InputMetadataProvider inputMetadataProvider,
       OutputMetadataStore outputMetadataStore,
@@ -1010,6 +1027,14 @@ public final class SkyframeActionExecutor {
       if (cacheHitSemaphore != null) {
         cacheHitSemaphore.release();
       }
+    }
+    NativeExecutionTrace trace = nativeExecutionTrace;
+    if (trace != null) {
+      trace.action(
+          token == null
+              ? NativeExecutionTrace.Event.ACTION_CACHE_HIT
+              : NativeExecutionTrace.Event.ACTION_CACHE_MISS,
+          actionLookupData);
     }
     return token;
   }

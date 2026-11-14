@@ -49,6 +49,7 @@ import com.google.devtools.build.lib.actions.DiscoveredInputsEvent;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsActionExecutionException;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.OutputMetadataStore;
 import com.google.devtools.build.lib.actions.PackageRootResolver;
 import com.google.devtools.build.lib.actions.RichArtifactData;
@@ -176,6 +177,10 @@ public class ActionExecutionFunction implements SkyFunction {
   public SkyValue compute(SkyKey skyKey, Environment env)
       throws ActionExecutionFunctionException, InterruptedException {
     ActionLookupData actionLookupData = (ActionLookupData) skyKey.argument();
+    NativeExecutionTrace trace = skyframeActionExecutor.nativeExecutionTrace();
+    if (trace != null) {
+      trace.action(NativeExecutionTrace.Event.COMPUTE_ATTEMPT, actionLookupData);
+    }
     RemoteAnalysisCacheReaderDepsProvider remoteCachingDependencies =
         cachingDependenciesSupplier.get();
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
@@ -200,6 +205,9 @@ public class ActionExecutionFunction implements SkyFunction {
                 .isRetrievalEnabled());
     if (action == null) {
       return null;
+    }
+    if (trace != null) {
+      trace.binding(actionLookupData, action);
     }
 
     try {
@@ -748,6 +756,10 @@ public class ActionExecutionFunction implements SkyFunction {
         // details.
         actionWithDiscoveredInputsState.setAdditionalInputs(state.discoveredInputs);
       }
+      NativeExecutionTrace trace = skyframeActionExecutor.nativeExecutionTrace();
+      if (trace != null) {
+        trace.executionOwner(actionLookupData, previousAction.executionOwner());
+      }
       return previousAction.getResultOrDependOnFuture(
           env,
           actionLookupData,
@@ -798,6 +810,7 @@ public class ActionExecutionFunction implements SkyFunction {
       state.token =
           skyframeActionExecutor.checkActionCache(
               env.getListener(),
+              actionLookupData,
               action,
               state.actionInputMetadataProvider,
               outputMetadataStore,

@@ -77,6 +77,7 @@ import com.google.devtools.build.lib.actions.Executor;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.MapBasedActionGraph;
+import com.google.devtools.build.lib.actions.NativeExecutionTrace;
 import com.google.devtools.build.lib.actions.OutputChecker;
 import com.google.devtools.build.lib.actions.PackageRoots;
 import com.google.devtools.build.lib.actions.ResourceManager;
@@ -848,6 +849,14 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
+  @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
+
+  /** Installs a command-scoped optional observer; null performs no identity or clock work. */
+  public void setNativeExecutionTrace(@Nullable NativeExecutionTrace trace) {
+    nativeExecutionTrace = trace;
+    skyframeActionExecutor.setNativeExecutionTrace(trace);
+  }
+
   // Graph-retained cold references can outlive commands. Their I/O shares the same ledger for
   // this executor's lifetime, including staged store copies admitted before publication starts.
   // This is the encoded-buffer domain, not a total graph or Java heap bound.
@@ -4203,6 +4212,27 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
   /** A progress receiver to track analysis invalidation and update progress messages. */
   protected class SkyframeProgressReceiver implements EvaluationProgressReceiver {
+    @Override
+    public boolean observesDependencyRequests() {
+      return nativeExecutionTrace != null;
+    }
+
+    @Override
+    public void dependencyRequested(@Nullable SkyKey parent, SkyKey child) {
+      NativeExecutionTrace trace = nativeExecutionTrace;
+      if (trace != null) {
+        trace.requested(parent, child, false);
+      }
+    }
+
+    @Override
+    public void dependencyRegistered(SkyKey parent, SkyKey child) {
+      NativeExecutionTrace trace = nativeExecutionTrace;
+      if (trace != null) {
+        trace.requested(parent, child, true);
+      }
+    }
+
     /**
      * This flag is needed in order to avoid invalidating legacy data when we clear the analysis
      * cache because of --discard_analysis_cache flag. For that case we want to keep the legacy data

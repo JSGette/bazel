@@ -20,6 +20,16 @@ import javax.annotation.Nullable;
 /** Receiver for various stages of the lifetime of a skyframe node evaluation. */
 @ThreadSafety.ThreadSafe
 public interface EvaluationProgressReceiver {
+  /** Whether root requests should be enumerated before graph lookup. Off avoids an extra pass. */
+  default boolean observesDependencyRequests() {
+    return false;
+  }
+
+  /** An explicit value request, before any cache/DONE lookup; null parent denotes an eval root. */
+  default void dependencyRequested(@Nullable SkyKey parent, SkyKey child) {}
+
+  /** A dependency registered without requesting its value; distinct from a value demand. */
+  default void dependencyRegistered(SkyKey parent, SkyKey child) {}
 
   /** A no-op {@link EvaluationProgressReceiver}. */
   EvaluationProgressReceiver NULL = new EvaluationProgressReceiver() {};

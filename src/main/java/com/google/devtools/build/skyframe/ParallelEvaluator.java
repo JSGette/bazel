@@ -827,6 +827,11 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
   private <T extends SkyValue> EvaluationResult<T> evalInternal(Iterable<? extends SkyKey> skyKeys)
       throws InterruptedException {
     ImmutableSet<SkyKey> skyKeySet = ImmutableSet.copyOf(skyKeys);
+    if (evaluatorContext.getProgressReceiver().observesDependencyRequests()) {
+      for (SkyKey root : skyKeySet) {
+        evaluatorContext.getProgressReceiver().dependencyRequested(null, root);
+      }
+    }
 
     NodeBatch batch =
         evaluatorContext.getGraph().getBatch(null, Reason.PRE_OR_POST_EVALUATION, skyKeySet);

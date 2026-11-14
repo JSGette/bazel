@@ -508,10 +508,16 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
         getInMemoryGraph().cleanupInterningPools();
         interningPoolsCleaned = true;
       }
+      if (cleanPools) {
+        closeGraphForDiscard();
+      }
     } finally {
       evaluating.set(false);
     }
   }
+
+  /** Closes an explicitly owned backend after leases and interning pools have retired. */
+  protected void closeGraphForDiscard() {}
 
   private void invalidate(Iterable<SkyKey> diff) {
     Iterables.addAll(valuesToDirty, diff);

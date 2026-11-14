@@ -61,6 +61,7 @@ java_library(
         exclude = TESTUTIL_FILES + [
             "DiskBackedProcessableGraphTest.java",
             "DiskGraphAdjacencyTest.java",
+            "OwnedGraphEvaluatorTest.java",
         ],
     ),
     deps = [
@@ -188,6 +189,24 @@ java_test(
         "//third_party/java/guava:testing",
         "//third_party/java/junit",
         "//third_party/java/testparameterinjector",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "OwnedGraphEvaluatorTest",
+    size = "medium",
+    srcs = ["OwnedGraphEvaluatorTest.java"],
+    deps = [
+        ":testutil",
+        "//src/main/java/com/google/devtools/build/lib/concurrent",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
         "//third_party/java/truth",
     ],
 )
