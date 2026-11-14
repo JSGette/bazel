@@ -605,6 +605,41 @@ public abstract class BuildRequestOptions extends OptionsBase {
               + " Zero evicts every eligible payload; the default disables automatic eviction.")
   public abstract long getSkyWalkerActionPayloadTargetBytes();
 
+  @Option(
+      name = "experimental_skywalker_page_package_values",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Persist supported native genrule/filegroup PackageValue payloads. Requires SkyWalker;"
+              + " unsupported packages stay resident. This does not bound the native graph or"
+              + " heap.")
+  public abstract boolean getSkyWalkerPagePackageValues();
+
+  @Option(
+      name = "experimental_skywalker_package_payload_target_bytes",
+      defaultValue = "9223372036854775807",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Soft encoded-resident package payload target; requires package-value paging."
+              + " Zero evicts eligible values. Active readers, publication, label ownership, and"
+              + " hydration handoffs can exceed it. Default disables automatic eviction.")
+  public abstract long getSkyWalkerPackagePayloadTargetBytes();
+
+  @Option(
+      name = "experimental_skywalker_graph_inventory",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.TERMINAL_OUTPUT},
+      help =
+          "Emit bounded aggregate raw retained-graph diagnostics without hydration."
+              + " This is not the current-request closure, heap size, or semantic coverage.")
+  public abstract boolean getSkyWalkerGraphInventory();
+
   /** Converter for filesystem value checker threads. */
   public static class ThreadConverter extends ResourceConverter.IntegerConverter {
     public ThreadConverter() {

@@ -215,6 +215,7 @@ public final class CleanCommand implements BlazeCommand {
         // Discard native graph references before closing SQLite, and close before deleting its
         // directory. If retirement fails, leave the output base intact with an empty live graph.
         env.getSkyframeExecutor().closeSkyWalkerActionValuePaging();
+        env.getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
       } catch (IOException e) {
         throw new CleanException(Code.ACTION_CACHE_CLEAN_FAILURE, e);
       }

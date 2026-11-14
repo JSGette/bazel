@@ -106,14 +106,16 @@ final class ChangePrunableNodesFinder {
         // A partial scan only ever results in fewer nodes being kept, which is always safe.
         return;
       }
-      if (!(graph.getIfPresent(skyKey) instanceof IncrementalInMemoryNodeEntry entry)) {
+      InMemoryNodeEntry entry = graph.getIfPresent(skyKey);
+      if (entry == null) {
         continue;
       }
-      Iterable<SkyKey> lastBuildDeps = entry.lastBuildDepsIfChangePrunable();
-      if (lastBuildDeps == null) {
+      InMemoryNodeEntry.ChangePruningMetadata metadata = entry.getChangePruningMetadata();
+      if (metadata == null) {
         continue;
       }
-      Version lastEvaluated = entry.lastEvaluatedVersion();
+      Iterable<SkyKey> lastBuildDeps = metadata.lastBuildDeps();
+      Version lastEvaluated = metadata.lastEvaluatedVersion();
       var dirtyDeps = new ArrayList<SkyKey>();
       for (var dep : lastBuildDeps) {
         NodeEntry depEntry = graph.getIfPresent(dep);

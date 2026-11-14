@@ -132,6 +132,39 @@ public final class TreeArtifactValueReferenceTest {
     assertThat(parent.closes).isEqualTo(1);
   }
 
+  @Test
+  public void diagnosticResidencyDelegatesWithoutReadingOrLeasingParent() {
+    for (var state : SkyValueReference.Residency.values()) {
+      SkyValueReference parent =
+          new SkyValueReference() {
+            @Override
+            public Residency residencyForDiagnostics() {
+              return state;
+            }
+
+            @Override
+            public Lease acquireResident() {
+              throw new AssertionError("Diagnostic must not acquire parent");
+            }
+
+            @Override
+            public ListenableFuture<Void> requestResident() {
+              throw new AssertionError("Diagnostic must not hydrate parent");
+            }
+
+            @Override
+            public SkyValue readBlocking() {
+              throw new AssertionError("Diagnostic must not read parent");
+            }
+
+            @Override
+            public void graphPublished(SkyKey key, Version version) {}
+          };
+      var projection = new TreeArtifactValueReference(parent, tree("tree"));
+      assertThat(projection.residencyForDiagnostics()).isEqualTo(state);
+    }
+  }
+
   private static TreeArtifact tree(String path) {
     TreeArtifact tree =
         TreeArtifact.create(ROOT, ROOT.getExecPath().getRelative(path), OWNER.getActionLookupKey());

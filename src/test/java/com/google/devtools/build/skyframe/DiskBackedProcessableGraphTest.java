@@ -25,12 +25,14 @@ import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.GrowthLimits;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.Limits;
 import com.google.devtools.build.skyframe.EvaluationContext.UnnecessaryTemporaryStateDropperReceiver;
 import com.google.devtools.build.skyframe.GraphTester.StringValue;
 import com.google.devtools.build.skyframe.NodeEntry.DependencyState;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
+import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import com.google.devtools.build.skyframe.SkyFunctionException.ReifiedSkyFunctionException;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import java.io.IOException;
@@ -655,6 +657,83 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void nativeDirtyGcUsesDiskMetadataToKeepOnlyChangePrunableDiamond(
+      @TestParameter boolean changedInput) throws Exception {
+    AtomicInteger derivedDecodes = new AtomicInteger();
+    reopenWithCodec(countingCodec("derived:", derivedDecodes));
+    GraphTester tester = new GraphTester();
+    SkyKey leaf = GraphTester.nonHermeticKey("gc-input");
+    SkyKey left = key("gc-left");
+    SkyKey right = key("gc-right");
+    SkyKey top = key("gc-top");
+    AtomicReference<String> input = new AtomicReference<>("one");
+    AtomicInteger derivedComputes = new AtomicInteger();
+    tester.getOrCreate(leaf).setBuilder((unused, env) -> new StringValue(input.get()));
+    for (SkyKey child : List.of(left, right)) {
+      tester
+          .getOrCreate(child)
+          .setBuilder(
+              (unused, env) -> {
+                derivedComputes.incrementAndGet();
+                SkyValue value = env.getValue(leaf);
+                return value == null
+                    ? null
+                    : new StringValue("derived:" + ((StringValue) value).getValue());
+              });
+    }
+    tester
+        .getOrCreate(top)
+        .setBuilder(
+            (unused, env) -> {
+              derivedComputes.incrementAndGet();
+              SkyframeLookupResult deps = env.getValuesAndExceptions(List.of(left, right));
+              StringValue leftValue = (StringValue) deps.get(left);
+              StringValue rightValue = (StringValue) deps.get(right);
+              return env.valuesMissing()
+                  ? null
+                  : new StringValue(leftValue.getValue() + "+" + rightValue.getValue());
+            });
+    SequencedRecordingDifferencer differencer = new SequencedRecordingDifferencer();
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, differencer);
+    assertThat(evaluator.evaluate(List.of(top), evaluationContext()).get(top))
+        .isEqualTo(new StringValue("derived:one+derived:one"));
+    int initialComputes = derivedComputes.get();
+    if (changedInput) {
+      input.set("two");
+    }
+    differencer.invalidate(List.of(leaf));
+    // Rebuild only the external observation, leaving all three derived nodes idle and dirty.
+    evaluator.evaluate(List.of(leaf), evaluationContext());
+    derivedDecodes.set(0);
+    InMemoryNodeEntry.ChangePruningMetadata metadata =
+        disk.getIfPresent(top).getChangePruningMetadata();
+    assertThat(metadata.lastBuildDeps()).containsExactly(left, right).inOrder();
+    assertThat(metadata.lastEvaluatedVersion()).isEqualTo(IntVersion.of(0));
+    assertThat(disk.getIfPresent(leaf).getChangePruningMetadata()).isNull();
+    evaluator.deleteDirty(0, /* keepChangePrunableNodes= */ true);
+    assertThat(derivedDecodes.get()).isEqualTo(0);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    evaluator.evaluate(List.of(), evaluationContext());
+    for (SkyKey node : List.of(left, right, top)) {
+      if (changedInput) {
+        assertThat(disk.getIfPresent(node)).isNull();
+      } else {
+        assertThat(disk.getIfPresent(node).isDirty()).isTrue();
+      }
+    }
+    assertThat(derivedDecodes.get()).isEqualTo(0);
+    String expected = changedInput ? "derived:two+derived:two" : "derived:one+derived:one";
+    assertThat(evaluator.evaluate(List.of(top), evaluationContext()).get(top))
+        .isEqualTo(new StringValue(expected));
+    if (changedInput) {
+      assertThat(derivedComputes.get()).isGreaterThan(initialComputes);
+    } else {
+      assertThat(derivedComputes.get()).isEqualTo(initialComputes);
+    }
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
   public void liveViewsAndFencedKeysetIterationDoNotDecodePayloadsForMetadata() throws Exception {
     AtomicInteger decodes = new AtomicInteger();
     reopenWithCodec(countingCodec("view:", decodes));
@@ -858,6 +937,262 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     assertThat(graph.get(null, Reason.OTHER, key("c"))).isSameInstanceAs(third);
   }
 
+  @Test
+  public void activeLimitRejectsBeforeSchedulingAndReleasesCompletedIndexEntry() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(1, 2, 2, 2, 2, 128));
+    NodeEntry first =
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key("first"))).get(key("first"));
+    NodeEntry second =
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key("second"))).get(key("second"));
+    assertThat(first.addReverseDepAndCheckIfDone(null)).isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> second.addReverseDepAndCheckIfDone(null));
+    assertThat(second.getLifecycleState()).isEqualTo(NodeEntry.LifecycleState.NOT_YET_EVALUATING);
+    first.markRebuilding();
+    first.setValue(new StringValue("first"), IntVersion.of(1), null);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    complete(second, new StringValue("second"), 1);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(disk.snapshot().peakActiveDelegates()).isEqualTo(1);
+    assertThat(disk.snapshot().capacityRejections()).isEqualTo(1);
+  }
+
+  @Test
+  public void directGrowthRejectionLeavesNativeGroupsAndAdmissionUnchanged() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(2, 1, 1, 2, 2, 128));
+    NodeEntry entry = startNode("direct-limit");
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> entry.addTemporaryDirectDepGroup(List.of(key("a"), key("b"))));
+    assertThat(entry.getTemporaryDirectDeps().numElements()).isEqualTo(0);
+    assertThat(entry.getTemporaryDirectDeps().numGroups()).isEqualTo(0);
+    entry.addSingletonTemporaryDirectDep(key("a"));
+    assertThat(entry.getTemporaryDirectDeps().getAllElementsAsIterable()).containsExactly(key("a"));
+    GroupedDeps escaped = entry.getTemporaryDirectDeps();
+    escaped.appendGroup(List.of(key("outside"), key("mutation")));
+    assertThat(entry.getTemporaryDirectDeps().getAllElementsAsIterable()).containsExactly(key("a"));
+    graph.remove(key("direct-limit"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void edgeKeyByteRejectionDoesNotPartiallyAdmitAGroup() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(2, 4, 4, 4, 4, 8));
+    NodeEntry entry = startNode("key-limit");
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> entry.addTemporaryDirectDepGroup(List.of(key("four"), key("five"))));
+    assertThat(entry.getTemporaryDirectDeps().numElements()).isEqualTo(0);
+    entry.addSingletonTemporaryDirectDep(key("a"));
+    assertThat(entry.getTemporaryDirectDeps().getAllElementsAsIterable()).containsExactly(key("a"));
+    graph.remove(key("key-limit"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void reverseGrowthRejectionPreservesOriginalParentAndSignalSet() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(2, 2, 2, 1, 2, 128));
+    NodeEntry entry =
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key("child"))).get(key("child"));
+    assertThat(entry.addReverseDepAndCheckIfDone(key("parent")))
+        .isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> entry.addReverseDepAndCheckIfDone(key("other")));
+    entry.markRebuilding();
+    assertThat(entry.setValue(new StringValue("done"), IntVersion.of(1), null))
+        .containsExactly(key("parent"));
+    assertThat(entry.getReverseDepsForDoneEntry()).containsExactly(key("parent"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void pendingReverseOperationLimitRejectsBeforeAppendingCheck() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(2, 2, 2, 4, 1, 128));
+    NodeEntry entry =
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key("child"))).get(key("child"));
+    entry.addReverseDepAndCheckIfDone(key("parent"));
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> entry.checkIfDoneForDirtyReverseDep(key("parent")));
+    assertThat(entry.getInProgressReverseDeps()).containsExactly(key("parent"));
+    graph.remove(key("child"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void nativeCapacityAbortCanBeDeletedWithoutLeakingActiveReservations(
+      @TestParameter boolean excessiveDepth) throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(2, 2, 2, 4, 4, 256));
+    GraphTester tester = new GraphTester();
+    SkyKey root = key("abort-root");
+    SkyKey middle = key("abort-middle");
+    SkyKey leaf = key("abort-leaf");
+    SkyKey third = key("abort-third");
+    tester.set(leaf, new StringValue("leaf"));
+    tester.set(third, new StringValue("third"));
+    tester.getOrCreate(middle).setBuilder((unused, env) -> env.getValue(leaf));
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              if (excessiveDepth) {
+                return env.getValue(middle);
+              }
+              env.getValuesAndExceptions(List.of(middle, leaf, third));
+              return env.valuesMissing() ? null : new StringValue("unexpected");
+            });
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, new SequencedRecordingDifferencer());
+    RuntimeException failure =
+        assertThrows(
+            RuntimeException.class, () -> evaluator.evaluate(List.of(root), evaluationContext()));
+    assertThat(hasCapacityCause(failure)).isTrue();
+    assertThat(disk.snapshot().activeDelegates()).isAtMost(2);
+    assertThat(disk.snapshot().capacityRejections()).isGreaterThan(0);
+    evaluator.delete(unused -> true);
+    evaluator.evaluate(List.of(), evaluationContext());
+    for (SkyKey removed : List.of(root, middle, leaf, third)) {
+      assertThat(disk.getIfPresent(removed)).isNull();
+    }
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    tester.set("after-abort", new StringValue("recovered"));
+    assertThat(
+            evaluator
+                .evaluate(List.of(key("after-abort")), evaluationContext())
+                .get(key("after-abort")))
+        .isEqualTo(new StringValue("recovered"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void nativeWindowedDiamondsBoundActiveRegistryAsCompletedRowsGrow(
+      @TestParameter({"4", "32"}) int diamonds) throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(8, 128, 128, 4, 8, 8192));
+    GraphTester tester = new GraphTester();
+    AtomicInteger completions = new AtomicInteger();
+    List<SkyKey> roots = new ArrayList<>();
+    for (int i = 0; i < diamonds; i++) {
+      SkyKey leaf = key("window-" + i + "-leaf");
+      SkyKey left = key("window-" + i + "-left");
+      SkyKey right = key("window-" + i + "-right");
+      SkyKey top = key("window-" + i + "-top");
+      roots.add(top);
+      tester
+          .getOrCreate(leaf)
+          .setBuilder(
+              (unused, env) -> {
+                completions.incrementAndGet();
+                return new StringValue("value");
+              });
+      for (SkyKey child : List.of(left, right)) {
+        tester
+            .getOrCreate(child)
+            .setBuilder(
+                (unused, env) -> {
+                  SkyValue value = env.getValue(leaf);
+                  if (value != null) {
+                    completions.incrementAndGet();
+                  }
+                  return value;
+                });
+      }
+      tester
+          .getOrCreate(top)
+          .setBuilder(
+              (unused, env) -> {
+                SkyframeLookupResult deps = env.getValuesAndExceptions(List.of(left, right));
+                SkyValue value = deps.get(left);
+                deps.get(right);
+                if (env.valuesMissing()) {
+                  return null;
+                }
+                completions.incrementAndGet();
+                return value;
+              });
+    }
+    SkyKey controller = GraphTester.skipBatchPrefetchKey("window-controller");
+    tester
+        .getOrCreate(controller)
+        .setBuilder(
+            (unused, env) -> {
+              WindowState state = env.getState(WindowState::new);
+              while (state.next < roots.size()) {
+                if (env.getValue(roots.get(state.next)) == null) {
+                  return null;
+                }
+                state.next++;
+              }
+              return new StringValue("all done");
+            });
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, new SequencedRecordingDifferencer());
+    assertThat(evaluator.evaluate(List.of(controller), evaluationContext()).get(controller))
+        .isEqualTo(new StringValue("all done"));
+    assertThat(completions.get()).isEqualTo(4 * diamonds);
+    assertThat(disk.snapshot().peakActiveDelegates()).isAtMost(8);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(disk.snapshot().nodes()).isAtLeast(4L * diamonds + 1);
+    GcFinalization.awaitDone(() -> disk.snapshot().liveWrappers() == 0);
+    assertThat(disk.snapshot().reservedBytes()).isEqualTo(0);
+    evaluator.evaluate(List.of(roots.getFirst(), roots.getLast()), evaluationContext());
+    assertThat(completions.get()).isEqualTo(4 * diamonds);
+    assertThat(disk.snapshot().capacityRejections()).isEqualTo(0);
+  }
+
+  private static final class WindowState implements SkyKeyComputeState {
+    int next;
+  }
+
+  private static boolean hasCapacityCause(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof DiskBackedProcessableGraph.CapacityException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private NodeEntry startNode(String name) throws Exception {
+    SkyKey key = key(name);
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key);
+    assertThat(entry.addReverseDepAndCheckIfDone(null)).isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    entry.markRebuilding();
+    return entry;
+  }
+
+  private void reopenWithGrowthLimits(GrowthLimits growthLimits) throws IOException {
+    disk.close();
+    disk = new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS, growthLimits);
+    graph = disk;
+  }
+
+  @Test
+  public void restoredReverseDepsPreserveNativeRepresentationForDoneAppend(
+      @TestParameter({"0", "1", "2", "3", "4", "5"}) int existingParents) throws Exception {
+    SkyKey child = key("restored-reverse-child");
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(child)).get(child);
+    assertThat(entry.addReverseDepAndCheckIfDone(null)).isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    List<SkyKey> parents = new ArrayList<>();
+    for (int i = 0; i < existingParents; i++) {
+      SkyKey parent = key("restored-parent-" + i);
+      parents.add(parent);
+      assertThat(entry.addReverseDepAndCheckIfDone(parent))
+          .isEqualTo(DependencyState.ALREADY_EVALUATING);
+    }
+    entry.markRebuilding();
+    assertThat(entry.setValue(new StringValue("child"), IntVersion.of(1), null))
+        .containsExactlyElementsIn(parents);
+    reopen();
+    NodeEntry restored = graph.get(null, Reason.OTHER, child);
+    SkyKey lateParent = key("late-parent");
+    assertThat(restored.addReverseDepAndCheckIfDone(lateParent)).isEqualTo(DependencyState.DONE);
+    parents.add(lateParent);
+    assertThat(restored.getReverseDepsForDoneEntry()).containsExactlyElementsIn(parents);
+    assertThat(restored.getVersion()).isEqualTo(IntVersion.of(1));
+    assertThat(restored.getValue()).isEqualTo(new StringValue("child"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
   private static void complete(NodeEntry entry, SkyValue value, long version) throws Exception {
     assertThat(entry.addReverseDepAndCheckIfDone(null)).isEqualTo(DependencyState.NEEDS_SCHEDULING);
     entry.markRebuilding();
@@ -874,7 +1209,7 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   private static class TestCodec implements DiskBackedProcessableGraph.Codec {
     @Override
     public String formatId() {
-      return "skywalker-graph-tester-string-metadata-v2";
+      return "skywalker-graph-tester-string-metadata-v3";
     }
 
     @Override
@@ -890,6 +1225,9 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       } else if (key instanceof GraphTester.NonHermeticKey typed) {
         tag = 2;
         argument = typed.argument();
+      } else if (key instanceof GraphTester.SkipBatchPrefetchKey typed) {
+        tag = 3;
+        argument = typed.argument();
       } else {
         throw new IOException("Unsupported test key: " + key.getClass());
       }
@@ -902,11 +1240,16 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       if (bytes.length == 1 && bytes[0] == 1) {
         return ErrorTransienceValue.KEY;
       }
-      if (bytes.length == 0 || (bytes[0] != 0 && bytes[0] != 2)) {
+      if (bytes.length == 0 || (bytes[0] != 0 && bytes[0] != 2 && bytes[0] != 3)) {
         throw new IOException("Invalid test key tag");
       }
       String argument = new String(bytes, 1, bytes.length - 1, UTF_8);
-      return bytes[0] == 0 ? key(argument) : GraphTester.nonHermeticKey(argument);
+      return switch (bytes[0]) {
+        case 0 -> key(argument);
+        case 2 -> GraphTester.nonHermeticKey(argument);
+        case 3 -> GraphTester.skipBatchPrefetchKey(argument);
+        default -> throw new AssertionError();
+      };
     }
 
     @Override

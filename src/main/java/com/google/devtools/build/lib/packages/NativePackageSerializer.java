@@ -8,6 +8,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.analysis.config.FeatureSet;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.LabelValidator;
 import com.google.devtools.build.lib.packages.RuleOrMacroInstance.FrozenAttributes;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationContext;
@@ -137,6 +138,7 @@ public final class NativePackageSerializer implements PackageSerializerInterface
     require(in.readStringRequireUtf8().equals(runtimeIdentity), "native runtime/schema mismatch");
     try {
       Package.Metadata metadata = context.deserialize(in);
+      validateMetadata(metadata);
       PackageArgs args = readPackageArgs(context, in);
       ImmutableMap<String, String> makeEnv = context.deserialize(in);
       Package.Declarations declarations =
@@ -165,7 +167,11 @@ public final class NativePackageSerializer implements PackageSerializerInterface
         for (int i = 0; i < storedCount; i++) {
           indices[i] = in.readInt32();
           values[i] = context.deserialize(in);
-          validateLiteral(values[i]);
+          require(
+              indices[i] >= 0 && indices[i] < ruleClass.getAttributeProvider().getAttributeCount(),
+              "invalid stored attribute index");
+          validateTypedLiteral(
+              ruleClass.getAttributeProvider().getAttribute(indices[i]).getType(), values[i]);
         }
         long[] explicitWords =
             new long[count(in, (ruleClass.getAttributeProvider().getAttributeCount() + 63) / 64)];
@@ -227,8 +233,11 @@ public final class NativePackageSerializer implements PackageSerializerInterface
         pkg.getTargets() != null && pkg.getTargets().size() <= MAX_RECORDS,
         "incomplete/large package");
     require(pkg.getDeclarations().getClass() == Package.Declarations.class, "mutable declarations");
+    require(pkg.getDeclarations().hasNoStarlarkLoadsForNativeSerialization(), "BZL loads");
+    validateMetadata(pkg.getMetadata());
     require(
-        pkg.getDeclarations().getOrComputeTransitivelyLoadedStarlarkFiles().isEmpty(), "BZL loads");
+        pkg.getBuildFile().getLabel().equals(pkg.getMetadata().buildFileLabel()),
+        "BUILD target/metadata label mismatch");
     require(pkg.getMacrosById().isEmpty(), "symbolic macros");
     require(pkg.getMacroNamespaceViolatingTargets().isEmpty(), "macro namespace state");
     require(pkg.getTargetsToDeclaringPackage().isEmpty(), "macro declaration state");
@@ -238,6 +247,7 @@ public final class NativePackageSerializer implements PackageSerializerInterface
             || pkg.getPackageArgs().license() == License.NO_LICENSE,
         "package license");
     for (Target target : pkg.getTargets()) {
+      validateLabel(target.getLabel());
       require(target.getPackageoid() == pkg, "package-piece or foreign target ownership");
       if (target instanceof Rule rule) {
         require(rule.getClass() == Rule.class, "rule subtype");
@@ -248,9 +258,13 @@ public final class NativePackageSerializer implements PackageSerializerInterface
         require(rule.getInteriorCallStack() == null, "legacy macro/callstack");
         require(rule.isFrozen() && !rule.containsErrors(), "mutable/errorful rule");
         require(rule.getAttributeProvider().getAttributeCount() <= MAX_ATTRIBUTES, "large schema");
-        for (Object value : rule.snapshotFrozenAttributes().values()) {
-          validateLiteral(value);
+        FrozenAttributes attrs = rule.snapshotFrozenAttributes();
+        for (int i = 0; i < attrs.indices().length; i++) {
+          validateTypedLiteral(
+              rule.getAttributeProvider().getAttribute(attrs.indices()[i]).getType(),
+              attrs.values()[i]);
         }
+        validateCapturedOutputs(rule, attrs);
         for (OutputFile output : rule.getOutputFiles()) {
           require(
               !output.isImplicit() && output.getOutputKey().equals("outs"),
@@ -278,10 +292,13 @@ public final class NativePackageSerializer implements PackageSerializerInterface
   }
 
   private static void validateLiteral(Object value) throws SerializationException {
+    if (value instanceof Label label) {
+      validateLabel(label);
+      return;
+    }
     if (value instanceof String
         || value instanceof Boolean
         || value instanceof StarlarkInt
-        || value instanceof Label
         || value instanceof TriState
         || value == License.NO_LICENSE) {
       return;
@@ -304,6 +321,82 @@ public final class NativePackageSerializer implements PackageSerializerInterface
     throw new SerializationException(
         "Unsupported native package: stored attribute kind "
             + (value == null ? "null" : value.getClass().getName()));
+  }
+
+  private static void validateTypedLiteral(Type<?> type, Object value)
+      throws SerializationException {
+    // This rejects selectors/callbacks before the type-specific checks. No conversion, default
+    // evaluation, or label resolution is performed on the frozen value.
+    validateLiteral(value);
+    try {
+      if (type instanceof Type.ListType<?> listType) {
+        require(value instanceof ImmutableList<?>, "stored attribute type mismatch: " + type);
+        for (Object element : (ImmutableList<?>) value) {
+          validateTypedLiteral(listType.getListElementType(), element);
+        }
+      } else if (type instanceof Type.DictType<?, ?> dictType) {
+        require(value instanceof ImmutableMap<?, ?>, "stored attribute type mismatch: " + type);
+        for (var entry : ((ImmutableMap<?, ?>) value).entrySet()) {
+          validateTypedLiteral(dictType.getKeyType(), entry.getKey());
+          validateTypedLiteral(dictType.getValueType(), entry.getValue());
+        }
+      } else {
+        require(type.cast(value) == value, "stored attribute type mismatch: " + type);
+      }
+    } catch (ClassCastException failure) {
+      throw new SerializationException(
+          "Unsupported native package: stored attribute type mismatch: " + type, failure);
+    }
+  }
+
+  private static void validateCapturedOutputs(Rule rule, FrozenAttributes attrs)
+      throws SerializationException {
+    if (!rule.getRuleClass().equals("genrule")) {
+      require(rule.getOutputFiles().isEmpty(), "filegroup has captured outputs");
+      return;
+    }
+    int outsIndex = rule.getAttributeProvider().getAttributeIndex("outs");
+    // Native genrule's absent frozen outs is its empty constant default. Never invoke defaults.
+    List<?> expected = ImmutableList.of();
+    for (int i = 0; i < attrs.indices().length; i++) {
+      if (attrs.indices()[i] == outsIndex) {
+        expected = (ImmutableList<?>) attrs.values()[i];
+        break;
+      }
+    }
+    require(
+        expected.size() == rule.getOutputFiles().size(),
+        "captured outputs differ from frozen outs");
+    for (int i = 0; i < expected.size(); i++) {
+      require(
+          rule.getOutputFiles().get(i).getLabel().equals(expected.get(i)),
+          "captured outputs differ from frozen outs");
+    }
+  }
+
+  private static void validateLabel(Label label) throws SerializationException {
+    require(
+        LabelValidator.validatePackageName(label.getPackageName()) == null,
+        "invalid label package name");
+    require(LabelValidator.validateTargetName(label.getName()) == null, "invalid target name");
+  }
+
+  private static void validateMetadata(Package.Metadata metadata) throws SerializationException {
+    validateLabel(metadata.buildFileLabel());
+    String buildName = metadata.buildFilename().getRootRelativePath().getBaseName();
+    require(
+        buildName.equals("BUILD") || buildName.equals("BUILD.bazel"), "unsupported BUILD basename");
+    require(
+        metadata.buildFileLabel().getPackageIdentifier().equals(metadata.packageIdentifier())
+            && metadata.buildFileLabel().getName().equals(buildName),
+        "BUILD metadata label mismatch");
+    require(
+        metadata.sourceRoot().asPath() != null
+            && metadata
+                .sourceRoot()
+                .getRelative(metadata.packageIdentifier().getSourceRoot())
+                .equals(metadata.getPackageDirectory()),
+        "BUILD metadata source root mismatch");
   }
 
   private static void validateVisibility(RuleVisibility visibility) throws SerializationException {
@@ -339,6 +432,7 @@ public final class NativePackageSerializer implements PackageSerializerInterface
 
   private static void addTarget(Package pkg, Map<String, Target> targets, Target target)
       throws SerializationException {
+    validateLabel(target.getLabel());
     require(
         target.getLabel().getPackageIdentifier().equals(pkg.getPackageIdentifier()),
         "foreign target label");

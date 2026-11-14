@@ -454,6 +454,13 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
   }
 
   @Override
+  @Nullable
+  public final synchronized ChangePruningMetadata getChangePruningMetadata() {
+    Iterable<SkyKey> deps = lastBuildDepsIfChangePrunable();
+    return deps == null ? null : new ChangePruningMetadata(deps, lastEvaluatedVersion());
+  }
+
+  @Override
   public final synchronized ImmutableSet<SkyKey> getAllDirectDepsForIncompleteNode()
       throws InterruptedException {
     checkState(!isDone(), this);

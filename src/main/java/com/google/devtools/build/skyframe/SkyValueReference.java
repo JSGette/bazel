@@ -29,6 +29,22 @@ import javax.annotation.Nullable;
  * computation, including its missing-dependency restarts, until commit/reset or evaluation exit.
  */
 public interface SkyValueReference extends SkyValue {
+  /** Observational state only; it does not identify a distinct persisted page or decoded value. */
+  enum Residency {
+    UNKNOWN,
+    RESIDENT,
+    NONRESIDENT,
+    UNAVAILABLE
+  }
+
+  /**
+   * Pure, non-I/O observation for diagnostics. Must not acquire a lease, clear a readiness handoff,
+   * schedule work, or expose the payload. The observation may immediately become stale.
+   */
+  default Residency residencyForDiagnostics() {
+    return Residency.UNKNOWN;
+  }
+
   /** A pin on one decoded generation. Closing a lease must be idempotent. */
   interface Lease extends AutoCloseable {
     SkyValue value();

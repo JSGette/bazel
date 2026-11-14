@@ -251,6 +251,7 @@ public class BuildTool {
     RemoteAnalysisCacheReaderDepsProvider analysisCacheReaderDeps = null;
     SerializationDependenciesProvider serializationDependenciesProvider = null;
     boolean catastrophe = false;
+    boolean interrupted = false;
     try {
       try (SilentCloseable c = Profiler.instance().profile("BuildStartingEvent")) {
         env.getEventBus()
@@ -263,6 +264,7 @@ public class BuildTool {
 
       initializeOutputFilter(request);
       env.getSkyframeExecutor().suspendSkyWalkerActionValuePaging();
+      env.getSkyframeExecutor().suspendSkyWalkerPackageValuePaging();
 
       if (request.getBuildOptions().getSkyWalkerPageActionValues()
           && !request.getBuildOptions().getSkyWalker()) {
@@ -276,6 +278,20 @@ public class BuildTool {
         throw new OptionsParsingException(
             "--experimental_skywalker_action_payload_target_bytes must be nonnegative and"
                 + " requires --experimental_skywalker_page_action_values");
+      }
+
+      if (request.getBuildOptions().getSkyWalkerPagePackageValues()
+          && !request.getBuildOptions().getSkyWalker()) {
+        throw new OptionsParsingException(
+            "--experimental_skywalker_page_package_values requires --experimental_skywalker");
+      }
+      long packagePayloadTarget = request.getBuildOptions().getSkyWalkerPackagePayloadTargetBytes();
+      if (packagePayloadTarget < 0
+          || (packagePayloadTarget != Long.MAX_VALUE
+              && !request.getBuildOptions().getSkyWalkerPagePackageValues())) {
+        throw new OptionsParsingException(
+            "--experimental_skywalker_package_payload_target_bytes must be nonnegative and"
+                + " requires --experimental_skywalker_page_package_values");
       }
 
       TargetPatternPhaseValue targetPatternPhaseValue;
@@ -339,8 +355,13 @@ public class BuildTool {
                     request.getBuildOptions().getSkyWalkerPageActionValues(),
                     env.getCommandId().toString(),
                     actionPayloadTarget);
+            env.getSkyframeExecutor()
+                .configureSkyWalkerPackageValuePaging(
+                    request.getBuildOptions().getSkyWalkerPagePackageValues(),
+                    env.getCommandId().toString(),
+                    packagePayloadTarget);
           } catch (IOException e) {
-            String message = "Cannot open the SkyWalker action payload store: " + e.getMessage();
+            String message = "Cannot open a SkyWalker payload store: " + e.getMessage();
             throw new BuildFailedException(
                 message,
                 DetailedExitCode.of(
@@ -509,12 +530,39 @@ public class BuildTool {
         Preconditions.checkState(!analysisCachingDeps.bailedOut());
         serializeValues(serializationDependenciesProvider);
       }
+    } catch (InterruptedException e) {
+      interrupted = true;
+      throw e;
     } catch (Error | RuntimeException e) {
       // Don't handle the error here. We will do so in stopRequest.
       catastrophe = true;
       throw e;
     } finally {
-      env.getSkyframeExecutor().finishSkyWalkerActionValuePaging(env.getReporter());
+      if (!catastrophe && request.getBuildOptions().getSkyWalkerGraphInventory()) {
+        try {
+          if (interrupted || Thread.currentThread().isInterrupted()) {
+            env.getReporter()
+                .handle(
+                    Event.info("SKYWALKER_RETAINED_GRAPH {\"status\":\"SKIPPED_INTERRUPTED\"}"));
+          } else {
+            env.getSkyframeExecutor().reportRetainedGraphInventory(env.getReporter());
+          }
+        } catch (RuntimeException diagnosticFailure) {
+          logger.atWarning().log("SKYWALKER_RETAINED_GRAPH {\"status\":\"ERROR\"}");
+        }
+      }
+      try {
+        env.getSkyframeExecutor().finishSkyWalkerActionValuePaging(env.getReporter());
+      } catch (RuntimeException diagnosticFailure) {
+        // Optional snapshot reporting must not replace the native build outcome or skip cleanup.
+        logger.atWarning().log("SkyWalker action-payload reporting failed after ownership release");
+      }
+      try {
+        env.getSkyframeExecutor().finishSkyWalkerPackageValuePaging(env.getReporter());
+      } catch (RuntimeException diagnosticFailure) {
+        logger.atWarning().log(
+            "SkyWalker package-payload reporting failed after ownership release");
+      }
       // The command root carries a traversal cursor and must never be reused by another command.
       SkyWalkerRequest skyWalkerRequest = env.getSkyframeExecutor().getSkyWalkerRequest();
       env.getSkyframeExecutor().setSkyWalkerRequest(null);

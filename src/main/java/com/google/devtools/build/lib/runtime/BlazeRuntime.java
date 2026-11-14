@@ -1026,6 +1026,12 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
               logger.atWarning().withCause(e).log(
                   "Could not close SkyWalker action payload storage");
             }
+            try {
+              workspace.getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+            } catch (IOException e) {
+              logger.atWarning().withCause(e).log(
+                  "Could not close SkyWalker package payload storage");
+            }
           }
         }
       } finally {

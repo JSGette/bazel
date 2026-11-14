@@ -347,6 +347,14 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       return resident != null;
     }
 
+    @Override
+    public synchronized Residency residencyForDiagnostics() {
+      if (closed || loadFailure != null) {
+        return Residency.UNAVAILABLE;
+      }
+      return resident == null ? Residency.NONRESIDENT : Residency.RESIDENT;
+    }
+
     private synchronized boolean hasResidentIdentity(ActionExecutionValue value) {
       return !closed && resident == value;
     }

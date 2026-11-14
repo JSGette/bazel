@@ -25,12 +25,16 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.IntVersion;
+import com.google.devtools.build.skyframe.QueryableGraph;
+import com.google.devtools.build.skyframe.RetainedGraphInventory;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -586,6 +590,49 @@ public final class SkyWalkerActionValuePagerTest {
     assertThat(pager.snapshot().serializations()).isEqualTo(1);
     assertThat(pager.snapshot().pressureEvictions()).isEqualTo(3);
     assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void graphInventoryLeavesNativeColdHandleCountersAndHydrationHandoffUnchanged()
+      throws Exception {
+    var handle = published(value(KEY, 2));
+    var graph = InMemoryGraph.create(/* usePooledInterning= */ false);
+    var entry = graph.createIfAbsentBatch(null, QueryableGraph.Reason.OTHER, List.of(KEY)).get(KEY);
+    entry.addReverseDepAndCheckIfDone(null);
+    entry.markRebuilding();
+    entry.setValue(handle, IntVersion.of(1), null);
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+    var coldBefore = pager.snapshot();
+    for (int i = 0; i < 10; i++) {
+      var inventory = RetainedGraphInventory.capture(graph);
+      assertThat(inventory.nodesVisited()).isEqualTo(1);
+      assertThat(inventory.buckets().get(0).bucket().residency()).isEqualTo("NONRESIDENT");
+    }
+    assertThat(pager.snapshot()).isEqualTo(coldBefore);
+    assertThat(executor.size()).isEqualTo(0);
+    assertThat(handle.isResident()).isFalse();
+
+    var ready = handle.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    var handoffBefore = pager.snapshot();
+    assertThat(handoffBefore.handoffProtectedEncodedResidentBytes()).isGreaterThan(0);
+    for (int i = 0; i < 10; i++) {
+      var inventory = RetainedGraphInventory.capture(graph);
+      assertThat(inventory.buckets().get(0).bucket().residency()).isEqualTo("RESIDENT");
+    }
+    assertThat(pager.snapshot()).isEqualTo(handoffBefore);
+    assertThat(executor.size()).isEqualTo(0);
+    assertThat(handle.tryEvict()).isFalse();
+    try (var lease = handle.acquireResident()) {
+      assertThat(lease.value()).isNotNull();
+    }
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+    handle.close();
+    assertThat(handle.residencyForDiagnostics()).isEqualTo(SkyValueReference.Residency.UNAVAILABLE);
   }
 
   @Test

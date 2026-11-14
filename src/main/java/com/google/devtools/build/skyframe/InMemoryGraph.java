@@ -77,6 +77,15 @@ public interface InMemoryGraph extends ProcessableGraph {
   }
 
   /**
+   * Whether diagnostics may inspect the live entry collection, sizes, lifecycle, keys and raw value
+   * getters without disk I/O or payload decoding. The interface name does not imply this
+   * capability: disk-backed adapters may implement it too. Implementations must explicitly opt in.
+   */
+  default boolean supportsNonHydratingRawNodeInspection() {
+    return false;
+  }
+
+  /**
    * Returns a read-only live view of the done values in the graph. Dirty, changed, and error values
    * are not present in the returned map
    */
@@ -129,5 +138,4 @@ public interface InMemoryGraph extends ProcessableGraph {
    */
   @Nullable
   InMemoryNodeEntry getIfPresent(SkyKey key);
-
 }

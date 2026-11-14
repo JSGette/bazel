@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
@@ -72,6 +73,12 @@ import javax.annotation.Nullable;
  * synchronous and serialized in this first functional slice. Unfinished-generation crash recovery,
  * arbitrary native value codecs, pooled key/label interning, and production enumeration are not
  * supported. These limitations must not be presented as a completed M1 memory gate.
+ *
+ * <p>Optional {@link GrowthLimits} reject native dependency/reverse-operation growth before
+ * mutation and separately cap retained active delegates. They cover calls through this graph's
+ * entry boundary, not SkyFunction-created input collections, compute states, scheduler queues or
+ * returned result aliases. The active index uses per-entry tree nodes rather than retaining a
+ * peak-sized bucket table. No admission path blocks waiting for another active node to finish.
  */
 public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoCloseable {
   /**
@@ -108,6 +115,30 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
+  /**
+   * Hard structural limits, separate from encoded buffer reservations. Edge slots/key bytes are
+   * cumulative for a resident incarnation: removals do not return credit while native backing
+   * arrays can still retain their capacity. These limits do not measure Java object sizes.
+   */
+  public record GrowthLimits(
+      int activeDelegates,
+      int directDepSlots,
+      int dependencyGroups,
+      int reverseDepSlots,
+      int reverseOperationSlots,
+      long edgeKeyBytes) {
+    public GrowthLimits {
+      if (activeDelegates <= 0
+          || directDepSlots < 0
+          || dependencyGroups < 0
+          || reverseDepSlots < 0
+          || reverseOperationSlots < 0
+          || edgeKeyBytes < 0) {
+        throw new IllegalArgumentException("Invalid native graph growth limits");
+      }
+    }
+  }
+
   public record Snapshot(
       long nodes,
       long doneNodes,
@@ -116,7 +147,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       long reservedBytes,
       long peakReservedBytes,
       long recordsWritten,
-      long recordsRead) {}
+      long recordsRead,
+      int peakActiveDelegates,
+      long capacityRejections) {}
 
   /**
    * Fatal for this experimental backend; never silently recompute or discard a completed record.
@@ -151,16 +184,21 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private static final long WRAPPER_BYTES = 512;
   private final Codec codec;
   private final Limits limits;
+  private final GrowthLimits growthLimits;
   private final Connection database;
   private final ReferenceQueue<NodeEntry> wrapperQueue = new ReferenceQueue<>();
   // TreeMap would also avoid retained HashMap capacity, but this map is bounded and rebuilt on
   // drain.
   private Map<Long, WrapperReference> wrappers = new HashMap<>();
-  private final Map<Long, NativeEntry> active = new HashMap<>();
+  // Per-entry tree nodes are covered by each active reservation. Unlike HashMap, this index
+  // retains no peak-sized bucket array after delegates finish or are removed.
+  private final Map<Long, NativeEntry> active = new TreeMap<>();
   private long reservedBytes;
   private long peakReservedBytes;
   private long recordsWritten;
   private long recordsRead;
+  private int peakActiveDelegates;
+  private long capacityRejections;
   private boolean closed;
   @Nullable private Throwable poisoned;
 
@@ -180,6 +218,12 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   /** The only imported native state is a complete, consolidated DONE record. */
   private static final class NativeEntry extends IncrementalInMemoryNodeEntry {
+    long admittedDirectDeps;
+    long admittedGroups;
+    long admittedReverseDeps;
+    long admittedReverseOperations;
+    long admittedEdgeKeyBytes;
+
     NativeEntry(SkyKey key) {
       super(key);
     }
@@ -193,14 +237,38 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       value = restoredValue;
       version = NodeVersionGetter.get(changed, evaluated);
       directDeps = deps.compress();
-      reverseDeps = reverse;
+      // Preserve the native compact representation: subsequent DONE reverse-edge mutations
+      // dispatch on cardinality and expect a bare key or small array, not an arbitrary List.
+      reverseDeps =
+          switch (reverse.size()) {
+            case 0 -> List.of();
+            case 1 -> reverse.getFirst();
+            case 2, 3, 4 -> reverse.toArray(SkyKey[]::new);
+            default -> new ArrayList<>(reverse);
+          };
       dirtyBuildingState = null;
     }
   }
 
   public DiskBackedProcessableGraph(Path path, Codec codec, Limits limits) throws IOException {
+    this(
+        path,
+        codec,
+        limits,
+        new GrowthLimits(
+            Integer.MAX_VALUE,
+            limits.maxRecordBytes(),
+            limits.maxRecordBytes(),
+            limits.maxRecordBytes(),
+            limits.maxRecordBytes(),
+            4L * limits.maxRecordBytes()));
+  }
+
+  public DiskBackedProcessableGraph(
+      Path path, Codec codec, Limits limits, GrowthLimits growthLimits) throws IOException {
     this.codec = codec;
     this.limits = limits;
+    this.growthLimits = growthLimits;
     String codecId = codec.formatId();
     if (codecId == null || codecId.isBlank() || codecId.length() > 256) {
       throw new IOException("Invalid experimental graph codec identity");
@@ -297,6 +365,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   private void reserve(long bytes) {
     if (bytes > limits.reservationBytes() - reservedBytes) {
+      capacityRejections++;
       throw new CapacityException(
           "Disk graph reservation exhausted: requested="
               + bytes
@@ -837,6 +906,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         if (metadataResult != NATIVE_OPERATION) {
           return metadataResult;
         }
+        if (row.state() != DONE
+            && !(row.state() == DIRTY
+                && (method.getName().equals("markDirty") || isIdleRead(method.getName())))) {
+          checkCapacity("active delegates", active.size() + 1L, growthLimits.activeDelegates());
+        }
         // Reserve before decoding, even when this call will only inspect a DONE record.
         reserve(activeCharge());
         acquiredActive = true;
@@ -854,11 +928,23 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         throw new IOException(
             "Reference-valued graph records are outside this prototype codec scope");
       }
+      admitGrowth(entry, method.getName(), arguments);
       try {
         invocationStarted = true;
         result = method.invoke(entry, arguments);
       } catch (InvocationTargetException e) {
         throw e.getCause();
+      }
+      if (method.getName().equals("getTemporaryDirectDeps")) {
+        // Native readers require grouped metadata, not a mutable alias that can grow the stored
+        // delegate outside this boundary. Preserve the skip-prefetch lookup representation.
+        GroupedDeps source = (GroupedDeps) result;
+        GroupedDeps snapshot =
+            key.skipsBatchPrefetch() ? new GroupedDeps.WithHashSet() : new GroupedDeps();
+        for (int group = 0; group < source.numGroups(); group++) {
+          snapshot.appendGroup(source.getDepGroup(group));
+        }
+        result = snapshot;
       }
       if (entry.isDone()) {
         if (row.state() != DONE || changesDoneRecord(method.getName(), arguments)) {
@@ -890,6 +976,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       } else {
         if (acquiredActive) {
           active.put(id, entry);
+          peakActiveDelegates = Math.max(peakActiveDelegates, active.size());
           acquiredActive = false; // Transfer reservation to the registry.
         }
         store(id, ACTIVE, row.dirtyType(), row.flags(), row.data());
@@ -910,6 +997,85 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       }
       reservedBytes -= operationCharge;
     }
+  }
+
+  private void checkCapacity(String component, long requested, long maximum) {
+    if (requested > maximum) {
+      capacityRejections++;
+      throw new CapacityException(
+          "Native graph " + component + " limit exceeded: " + requested + " > " + maximum);
+    }
+  }
+
+  /** Checks all proposed growth before changing counters or calling a native mutation. */
+  @SuppressWarnings("unchecked")
+  private void admitGrowth(NativeEntry entry, String method, Object[] arguments)
+      throws IOException {
+    Iterable<? extends SkyKey> keys = List.of();
+    long direct = 0;
+    long groups = 0;
+    long reverse = 0;
+    long reverseOperations = 0;
+    switch (method) {
+      case "addSingletonTemporaryDirectDep":
+        keys = List.of((SkyKey) arguments[0]);
+        direct = 1;
+        groups = 1;
+        break;
+      case "addTemporaryDirectDepGroup":
+        keys = (List<SkyKey>) arguments[0];
+        direct = ((List<?>) arguments[0]).size();
+        groups = direct == 0 ? 0 : 1;
+        break;
+      case "addTemporaryDirectDepsInGroups":
+        keys = (Set<SkyKey>) arguments[0];
+        direct = ((Set<?>) arguments[0]).size();
+        groups = ((List<?>) arguments[1]).size();
+        break;
+      case "addReverseDepAndCheckIfDone":
+        if (arguments[0] != null) {
+          keys = List.of((SkyKey) arguments[0]);
+          reverse = 1;
+          // Reserve the possible pending operation even when native DONE registration can
+          // directly append to its consolidated representation.
+          reverseOperations = 1;
+        }
+        break;
+      case "checkIfDoneForDirtyReverseDep", "removeReverseDep":
+        if (method.equals("checkIfDoneForDirtyReverseDep") && entry.isDone()) {
+          return;
+        }
+        // The native CHECK and REMOVE each append a pending reverse operation.
+        keys = List.of((SkyKey) arguments[0]);
+        reverseOperations = 1;
+        break;
+      default:
+        return;
+    }
+    checkCapacity(
+        "direct dependency slots",
+        entry.admittedDirectDeps + direct,
+        growthLimits.directDepSlots());
+    checkCapacity(
+        "dependency groups", entry.admittedGroups + groups, growthLimits.dependencyGroups());
+    checkCapacity(
+        "reverse dependency slots",
+        entry.admittedReverseDeps + reverse,
+        growthLimits.reverseDepSlots());
+    checkCapacity(
+        "reverse operations",
+        entry.admittedReverseOperations + reverseOperations,
+        growthLimits.reverseOperationSlots());
+    long keyBytes = entry.admittedEdgeKeyBytes;
+    for (SkyKey key : keys) {
+      keyBytes += keyBytes(key).length;
+      checkCapacity("edge key bytes", keyBytes, growthLimits.edgeKeyBytes());
+    }
+    entry.admittedDirectDeps += direct;
+    entry.admittedGroups += groups;
+    entry.admittedReverseDeps += reverse;
+    entry.admittedReverseOperations += reverseOperations;
+    entry.admittedEdgeKeyBytes = keyBytes;
   }
 
   private static boolean changesDoneRecord(String method, Object[] arguments) {
@@ -947,6 +1113,17 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         }
         try (DataInputStream input = recordInput(row.data())) {
           return codec.decodeVersion(readField(input));
+        }
+      case "getChangePruningMetadata":
+        if (row.state() != DIRTY || !NodeEntry.DirtyType.DIRTY.name().equals(row.dirtyType())) {
+          return null;
+        }
+        try (DataInputStream input = recordInput(row.data())) {
+          skipField(input); // last changed version
+          Version lastEvaluated = codec.decodeVersion(readField(input));
+          skipField(input); // opaque completed payload, deliberately not decoded
+          return new InMemoryNodeEntry.ChangePruningMetadata(
+              readEdges(input).deps().getAllElementsAsIterable(), lastEvaluated);
         }
       case "getValueMaybeWithMetadata", "getValueMaybeWithMetadataNonBlocking":
         if (row.state() != DONE) {
@@ -1194,24 +1371,42 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       SkyValue value = codec.decodeValue(readField(input));
       GroupedDeps deps = new GroupedDeps();
       int groups = readCount(input);
+      checkCapacity("dependency groups", groups, growthLimits.dependencyGroups());
+      long directSlots = 0;
+      long encodedKeyBytes = 0;
       for (int group = 0; group < groups; group++) {
         int size = readCount(input);
+        directSlots += size;
+        checkCapacity("direct dependency slots", directSlots, growthLimits.directDepSlots());
         List<SkyKey> keys = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
-          keys.add(codec.decodeKey(readField(input)));
+          byte[] encoded = readField(input);
+          checkCapacity("encoded edge key", encoded.length, limits.maxKeyBytes());
+          encodedKeyBytes += encoded.length;
+          checkCapacity("edge key bytes", encodedKeyBytes, growthLimits.edgeKeyBytes());
+          keys.add(codec.decodeKey(encoded));
         }
         deps.appendGroup(keys);
       }
       int count = readCount(input);
+      checkCapacity("reverse dependency slots", count, growthLimits.reverseDepSlots());
       List<SkyKey> reverse = new ArrayList<>(count);
       for (int i = 0; i < count; i++) {
-        reverse.add(codec.decodeKey(readField(input)));
+        byte[] encoded = readField(input);
+        checkCapacity("encoded edge key", encoded.length, limits.maxKeyBytes());
+        encodedKeyBytes += encoded.length;
+        checkCapacity("edge key bytes", encodedKeyBytes, growthLimits.edgeKeyBytes());
+        reverse.add(codec.decodeKey(encoded));
       }
       if (input.available() != 0) {
         throw new IOException("Trailing graph record data");
       }
       NativeEntry restored = new NativeEntry(key);
       restored.restore(value, changed, evaluated, deps, reverse);
+      restored.admittedDirectDeps = directSlots;
+      restored.admittedGroups = groups;
+      restored.admittedReverseDeps = count;
+      restored.admittedEdgeKeyBytes = encodedKeyBytes;
       recordsRead++;
       return restored;
     }
@@ -1236,7 +1431,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           reservedBytes,
           peakReservedBytes,
           recordsWritten,
-          recordsRead);
+          recordsRead,
+          peakActiveDelegates,
+          capacityRejections);
     } catch (SQLException e) {
       throw failure(e);
     }

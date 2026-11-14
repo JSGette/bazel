@@ -71,3 +71,21 @@ java_library(
         "//third_party/java/jsr305_annotations",
     ],
 )
+
+java_library(
+    name = "package_value_pager",
+    srcs = ["SkyWalkerPackageValuePager.java"],
+    deps = [
+        ":byte_budget",
+        ":completion_store",
+        ":package_value_page_codec",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:package_value",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/jsr305_annotations",
+    ],
+)

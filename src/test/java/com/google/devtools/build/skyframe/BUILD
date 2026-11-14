@@ -113,6 +113,13 @@ java_test(
 )
 
 java_test(
+    name = "RetainedGraphInventoryTest",
+    size = "small",
+    test_class = "com.google.devtools.build.skyframe.RetainedGraphInventoryTest",
+    runtime_deps = [":skyframe_tests"],
+)
+
+java_test(
     name = "WalkableGraphValueLeaseTest",
     size = "small",
     test_class = "com.google.devtools.build.skyframe.WalkableGraphValueLeaseTest",

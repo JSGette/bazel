@@ -25,6 +25,11 @@ final class TreeArtifactValueReference implements SkyValueReference {
   }
 
   @Override
+  public Residency residencyForDiagnostics() {
+    return actionReference.residencyForDiagnostics();
+  }
+
+  @Override
   @Nullable
   public Lease acquireResident() {
     Lease actionLease = actionReference.acquireResident();

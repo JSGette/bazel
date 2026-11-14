@@ -237,6 +237,11 @@ public class InMemoryGraphImpl implements InMemoryGraph {
   }
 
   @Override
+  public boolean supportsNonHydratingRawNodeInspection() {
+    return true;
+  }
+
+  @Override
   public Map<SkyKey, SkyValue> getValues() {
     return Collections.unmodifiableMap(Maps.transformValues(liveView, InMemoryNodeEntry::toValue));
   }

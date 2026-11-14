@@ -31,7 +31,9 @@ import javax.annotation.Nullable;
  * <p>The envelope binds the exact package key, pinned runtime/schema identity and codec registry.
  * It is not a semantic completion certificate or permission to reuse a package after inputs change.
  * Decode dependencies contain only the filesystem, native schemas and ordinary Package codec
- * dependencies; no original package, target, BUILD loader, graph or callback is captured.
+ * dependencies; no original package, target, BUILD loader, graph or callback is captured. Ordinary
+ * Label interning can still consult the runtime's global graph-backed label pool. These pages are
+ * checksum-verified, internally generated same-runtime data, not an untrusted AutoRegistry parser.
  *
  * <p>The ceiling bounds encoded buffers, not decoded heap, memo tables, graph metadata, labels,
  * scheduler state or caller aliases. Encoding uses one maximum-sized buffer plus its returned copy;

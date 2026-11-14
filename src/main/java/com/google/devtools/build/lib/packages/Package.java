@@ -1794,6 +1794,13 @@ public class Package extends Packageoid {
     @Nullable protected ImmutableList<Module> directLoads;
     @Nullable protected ImmutableList<Label> transitiveLoads;
 
+    /** Constant-time admission check; never traverses or retains a Starlark module load graph. */
+    boolean hasNoStarlarkLoadsForNativeSerialization() {
+      return directLoads != null
+          ? directLoads.isEmpty()
+          : transitiveLoads != null && transitiveLoads.isEmpty();
+    }
+
     @Override
     public boolean equals(Object obj) {
       if (this == obj) {

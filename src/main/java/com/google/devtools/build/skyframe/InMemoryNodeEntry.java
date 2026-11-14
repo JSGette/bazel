@@ -29,6 +29,22 @@ public interface InMemoryNodeEntry extends NodeEntry {
   /** Whether this node stores edges (deps and rdeps). */
   boolean keepsEdges();
 
+  /** Metadata used to decide whether an unchanged dirty node can survive dirty-node GC. */
+  record ChangePruningMetadata(Iterable<SkyKey> lastBuildDeps, Version lastEvaluatedVersion) {}
+
+  /**
+   * Returns last-build dependency/version metadata if this node may be kept by change pruning, or
+   * null otherwise. Every dependency must still exist and have changed no later than the returned
+   * last-evaluated version. This query must not resolve a retained value or hydrate its payload.
+   *
+   * <p>The default opts out, preserving the behavior of non-incremental entries. Implementations
+   * that support incremental dirty-node pruning return a consistent snapshot of both fields.
+   */
+  @Nullable
+  default ChangePruningMetadata getChangePruningMetadata() {
+    return null;
+  }
+
   /**
    * Returns the compressed {@link GroupedDeps} of direct deps. Can only be called if this node
    * {@link #isDone} and {@link #keepsEdges}.

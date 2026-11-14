@@ -17,6 +17,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
+import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
 import com.google.devtools.build.lib.analysis.TargetConfiguredEvent;
 import com.google.devtools.build.lib.buildeventservice.BuildEventServiceOptions.BesUploadMode;
@@ -33,6 +34,8 @@ import com.google.devtools.build.lib.buildeventstream.transports.BuildEventStrea
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.events.EventHandler;
+import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.packages.NativePackageSerializer;
 import com.google.devtools.build.lib.packages.OutputFile;
 import com.google.devtools.build.lib.packages.Package;
@@ -43,6 +46,7 @@ import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BuildEventStreamer;
+import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.CountingArtifactGroupNamer;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.PackageValue;
@@ -51,6 +55,7 @@ import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ResultTargets;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
+import com.google.devtools.build.lib.skywalker.SkyWalkerPackageValuePager;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.ReadyResult;
@@ -82,13 +87,15 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Manual ownership proofs for native packages; no production eviction policy. */
+/** Native package ownership proofs: manual references and the opt-in production pager. */
 @RunWith(JUnit4.class)
 public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegrationTestCase {
   private static final PackageIdentifier PAYLOAD = PackageIdentifier.createInMainRepo("payload");
   private static final String EARLY = "//roots/a:early";
   private static final String LATE = "//roots/z:late";
   @Nullable private HandoffObserver handoffObserver;
+  @Nullable private Runnable productionObserverCheck;
+  @Nullable private EventHandler failingPayloadReporter;
 
   @Override
   protected BlazeRuntime.Builder getRuntimeBuilder() throws Exception {
@@ -96,9 +103,19 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
         .addBlazeModule(
             new BlazeModule() {
               @Override
+              public void beforeCommand(CommandEnvironment env) {
+                if (failingPayloadReporter != null) {
+                  env.getReporter().addHandler(failingPayloadReporter);
+                }
+              }
+
+              @Override
               public void afterCommand() {
                 if (handoffObserver != null) {
                   handoffObserver.afterCommand();
+                }
+                if (productionObserverCheck != null) {
+                  productionObserverCheck.run();
                 }
               }
 
@@ -107,9 +124,569 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                 if (handoffObserver != null) {
                   handoffObserver.commandComplete();
                 }
+                if (productionObserverCheck != null) {
+                  productionObserverCheck.run();
+                }
               }
             });
   }
+
+  @Test(timeout = 120000)
+  public void continuousZeroPackageAndActionTargetsFinishMultiPackageDiamondWithoutReruns()
+      throws Exception {
+    enableLifecycleOptions();
+    addOptions(
+        "--experimental_skywalker_page_package_values",
+        "--experimental_skywalker_package_payload_target_bytes=0",
+        "--experimental_skywalker_page_action_values",
+        "--experimental_skywalker_action_payload_target_bytes=0",
+        "--jobs=1");
+    write("diamond/base/source.txt", "seed");
+    write(
+        "diamond/base/BUILD",
+        "package(default_visibility=['//visibility:public'])",
+        "genrule(name='produce', srcs=['source.txt'], outs=['produced.txt'], cmd='cat $(SRCS) >"
+            + " $@')");
+    for (String side : List.of("left", "right")) {
+      write(
+          "diamond/" + side + "/BUILD",
+          "package(default_visibility=['//visibility:public'])",
+          "genrule(name='produce', srcs=['//diamond/base:produce'], outs=['produced.txt'], cmd='cat"
+              + " $(SRCS) > $@; echo "
+              + side
+              + " >> $@')",
+          "filegroup(name='early_files', srcs=[':produce'])",
+          "filegroup(name='late_files', srcs=[':produce'])");
+    }
+    write(
+        "roots/a/BUILD",
+        "genrule(name='early', srcs=['//diamond/left:early_files','//diamond/right:early_files'],"
+            + " outs=['early.txt'], cmd='cat $(SRCS) > $@')");
+    write(
+        "roots/z/BUILD",
+        "genrule(name='late', srcs=['//diamond/left:late_files','//diamond/right:late_files'],"
+            + " outs=['late.txt'], cmd='cat $(SRCS) > $@')");
+    var paths =
+        List.of(
+            "diamond/base/produced.txt",
+            "diamond/left/produced.txt",
+            "diamond/right/produced.txt",
+            "roots/a/early.txt",
+            "roots/z/late.txt");
+    var spawns = new java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>();
+    paths.forEach(path -> spawns.put(path, new AtomicInteger()));
+    var earlyCompleted = new AtomicBoolean();
+    var gateVisits = new AtomicInteger();
+    var callbackFailure = new AtomicReference<Throwable>();
+    var beforeLatePackageReads = new java.util.concurrent.atomic.AtomicLong();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            for (var output : event.getSpawn().getOutputFiles()) {
+              String path = output.getExecPathString();
+              for (String expected : paths) {
+                if (path.endsWith("/" + expected)) {
+                  spawns.get(expected).incrementAndGet();
+                }
+              }
+            }
+          }
+
+          @Subscribe
+          public void progress(ProgressEvent event) {
+            if (event.event().equals("target_completed") && event.subject().equals(EARLY)) {
+              earlyCompleted.set(true);
+            }
+            if (!event.event().equals("before_directory") || !event.subject().equals("roots/z")) {
+              return;
+            }
+            try {
+              gateVisits.incrementAndGet();
+              assertThat(earlyCompleted.get()).isTrue();
+              assertThat(hasConfiguredSibling("//diamond/left:late_files")).isFalse();
+              assertThat(hasConfiguredSibling("//diamond/right:late_files")).isFalse();
+              var pager =
+                  checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+              // First-consumer completion releases both dependency package leases. Under continuous
+              // zero pressure, require the actual two native prerequisites cold before the late
+              // root.
+              // These handles/keys retain no decoded Package/Rule aliases in the observer.
+              var left =
+                  productionPackageHandle(PackageIdentifier.createInMainRepo("diamond/left"));
+              var right =
+                  productionPackageHandle(PackageIdentifier.createInMainRepo("diamond/right"));
+              left.durableReady().get(30, TimeUnit.SECONDS);
+              right.durableReady().get(30, TimeUnit.SECONDS);
+              GcFinalization.awaitDone(() -> !left.isResident() && !right.isResident());
+              assertThat(pager.snapshot().encodedResidentTargetBytes()).isEqualTo(0);
+              beforeLatePackageReads.set(pager.snapshot().deserializations());
+            } catch (Exception | AssertionError failure) {
+              callbackFailure.compareAndSet(null, failure);
+            }
+          }
+        });
+    try {
+      buildTarget("//roots/...");
+      if (callbackFailure.get() != null) {
+        throw new AssertionError(
+            "Continuous package/action pressure gate failed", callbackFailure.get());
+      }
+      assertThat(gateVisits.get()).isEqualTo(1);
+      paths.forEach(path -> assertThat(spawns.get(path).get()).isEqualTo(1));
+      var packagePager =
+          checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+      var actionPager =
+          checkNotNull(getSkyframeExecutor().getSkyWalkerActionValuePagerForTesting());
+      GcFinalization.awaitDone(
+          () -> {
+            var packageState = packagePager.snapshot();
+            var actionState = actionPager.snapshot();
+            return packageState.pendingSerializationHandles() == 0
+                && actionState.pendingSerializationHandles() == 0
+                && packageState.serializations() == packageState.publications()
+                && actionState.serializations() == actionState.publications()
+                && actionState.pressureEvictions() > 0;
+          });
+      var packages = packagePager.snapshot();
+      var actions = actionPager.snapshot();
+      assertThat(packages.encodedResidentTargetBytes()).isEqualTo(0);
+      assertThat(actions.encodedResidentTargetBytes()).isEqualTo(0);
+      assertThat(packages.deserializations()).isGreaterThan(beforeLatePackageReads.get());
+      assertThat(packages.pressureEvictions()).isGreaterThan(0);
+      assertThat(actions.pressureEvictions()).isGreaterThan(0);
+      // Fixed finite fixture: 5 packages, 5 demanded spawns and two late sibling analyses. This
+      // generous operation ceiling detects alternating-hydration livelock, not a timing or heap
+      // performance promise. Neither target is ever raised or manually evicted to make progress.
+      assertThat(packages.deserializations()).isAtMost(256);
+      assertThat(actions.deserializations()).isAtMost(256);
+      assertThat(packages.failures()).isEqualTo(0);
+      assertThat(packages.labelTransferFailures()).isEqualTo(0);
+      assertThat(actions.failures()).isEqualTo(0);
+      System.out.printf(
+          "SKYWALKER_DIAMOND_PROGRESS package_hydrations=%d package_evictions=%d"
+              + " action_hydrations=%d action_evictions=%d demanded_spawns=5"
+              + " targets_zero_from_start=true%n",
+          packages.deserializations(),
+          packages.pressureEvictions(),
+          actions.deserializations(),
+          actions.pressureEvictions());
+      assertOutput(EARLY, "seed\nleft\nseed\nright\n");
+      assertOutput(LATE, "seed\nleft\nseed\nright\n");
+    } finally {
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void productionPackageGenerationSurvivesPagingToggleAndChangesWithBuildAndSource()
+      throws Exception {
+    enableLifecycleOptions();
+    addOptions("--experimental_skywalker_page_package_values");
+    writeLifecycleFixture();
+    write(
+        "roots/zzz/BUILD",
+        "genrule(name='newest', srcs=['//payload:late_files'], outs=['newest.txt'], cmd='cat"
+            + " $(SRCS) > $@')");
+    var spawns = countPayloadProducerSpawns();
+    try {
+      buildTarget(EARLY);
+      var pager = checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+      var first = observeProductionPackage(PAYLOAD);
+      makeProductionPackageCold(pager, first);
+      long beforeDisabled = pager.snapshot().deserializations();
+      addOptions("--noexperimental_skywalker_page_package_values");
+      buildTarget(LATE);
+      assertThat(pager.snapshot().deserializations()).isGreaterThan(beforeDisabled);
+      assertThat(productionPackageHandle(PAYLOAD)).isSameInstanceAs(first.handle());
+      assertThat(payloadNode().getVersion()).isEqualTo(first.version());
+      assertOutput(LATE, "package-payload\n");
+
+      makeProductionPackageCold(pager, observeProductionPackage(PAYLOAD));
+      long beforeEnabled = pager.snapshot().deserializations();
+      addOptions("--experimental_skywalker_page_package_values");
+      buildTarget("//roots/zz:latest");
+      assertThat(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting())
+          .isSameInstanceAs(pager);
+      assertThat(pager.snapshot().deserializations()).isGreaterThan(beforeEnabled);
+      assertThat(productionPackageHandle(PAYLOAD)).isSameInstanceAs(first.handle());
+      assertThat(payloadNode().getVersion()).isEqualTo(first.version());
+      assertThat(spawns.get()).isEqualTo(1);
+      assertOutput("//roots/zz:latest", "package-payload\n");
+      makeProductionPackageCold(pager, observeProductionPackage(PAYLOAD));
+
+      // Native filesystem differencing and package/action invalidation own this transition.
+      // No graph deletion or synthetic invalidation is used to manufacture a new generation.
+      write("payload/source.txt", "changed-source");
+      write(
+          "payload/BUILD", lifecyclePackageContents("cat $(SRCS) > $@; echo changed-build >> $@"));
+      buildTarget(EARLY);
+      var second = observeProductionPackage(PAYLOAD);
+      assertThat(second.handle()).isNotSameInstanceAs(first.handle());
+      assertThat(second.handle().generation()).isGreaterThan(first.handle().generation());
+      assertThat(second.version()).isNotEqualTo(first.version());
+      assertOutput(EARLY, "changed-source\nchanged-build\n");
+      assertThat(spawns.get()).isEqualTo(2);
+      // Retiring the now-replaced old handle makes any stale-generation read an explicit error.
+      first.handle().close();
+      makeProductionPackageCold(pager, second);
+      long beforeNewConsumer = pager.snapshot().deserializations();
+      buildTarget("//roots/zzz:newest");
+      assertThat(pager.snapshot().deserializations()).isGreaterThan(beforeNewConsumer);
+      assertThat(productionPackageHandle(PAYLOAD)).isSameInstanceAs(second.handle());
+      assertThat(payloadNode().getVersion()).isEqualTo(second.version());
+      assertThat(first.handle().residencyForDiagnostics())
+          .isEqualTo(SkyValueReference.Residency.UNAVAILABLE);
+      assertThat(spawns.get()).isEqualTo(2);
+      assertOutput("//roots/zzz:newest", "changed-source\nchanged-build\n");
+      assertThat(pager.snapshot().labelTransferFailures()).isEqualTo(0);
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+    } finally {
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void productionPackageResetRetiresGraphBeforeStoreOwnershipAndNextCommandReopens()
+      throws Exception {
+    enableLifecycleOptions();
+    addOptions("--experimental_skywalker_page_package_values");
+    writeFixture(PAYLOAD, false);
+    var database =
+        java.nio.file.Path.of(
+            getOutputBase().getRelative("skywalker/package-values.sqlite").getPathString());
+    try {
+      buildTarget(EARLY);
+      var firstPager =
+          checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+      var first = observeProductionPackage(PAYLOAD);
+      makeProductionPackageCold(firstPager, first);
+      getSkyframeExecutor().resetEvaluator();
+      assertThat(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting()).isNull();
+      assertThat(first.handle().residencyForDiagnostics())
+          .isEqualTo(SkyValueReference.Residency.UNAVAILABLE);
+      try (var reopened = SqliteCompletionStore.open(database, 16L << 20, 1024)) {
+        assertThat(reopened).isNotNull(); // The old coordinator relinquished its actual owner lock.
+      }
+      buildTarget(LATE);
+      var secondPager =
+          checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+      var second = productionPackageHandle(PAYLOAD);
+      assertThat(secondPager).isNotSameInstanceAs(firstPager);
+      assertThat(second).isNotSameInstanceAs(first.handle());
+      assertThat(second.generation()).isGreaterThan(first.handle().generation());
+      second.durableReady().get(30, TimeUnit.SECONDS);
+      assertOutput(LATE, "package-payload\n");
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+      assertThat(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting()).isNull();
+      try (var reopened = SqliteCompletionStore.open(database, 16L << 20, 1024)) {
+        assertThat(reopened).isNotNull();
+      }
+    } finally {
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  private static void makeProductionPackageCold(
+      SkyWalkerPackageValuePager pager, ProductionObservation observed) throws Exception {
+    observed.handle().durableReady().get(30, TimeUnit.SECONDS);
+    pager.setEncodedResidentTargetBytes(0);
+    GcFinalization.awaitDone(() -> !observed.handle().isResident());
+    pager.setEncodedResidentTargetBytes(Long.MAX_VALUE);
+    for (var original : observed.original()) {
+      GcFinalization.awaitClear(original);
+    }
+  }
+
+  private SkyWalkerPackageValuePager.Handle productionPackageHandle(PackageIdentifier id) {
+    return (SkyWalkerPackageValuePager.Handle)
+        ValueWithMetadata.justValue(productionNode(id).getValueMaybeWithMetadataNonBlocking());
+  }
+
+  @Test(timeout = 180000)
+  public void optionalPagerReporterFailuresPreserveSuccessfulNativeOutcomeAndReleaseOwners()
+      throws Exception {
+    runFailingPagerReporters(false);
+  }
+
+  @Test(timeout = 180000)
+  public void optionalPagerReporterFailuresPreserveFailedNativeOutcomeAndReleaseOwners()
+      throws Exception {
+    runFailingPagerReporters(true);
+  }
+
+  private void runFailingPagerReporters(boolean failAction) throws Exception {
+    enableLifecycleOptions();
+    addOptions(
+        "--experimental_skywalker_page_package_values",
+        "--experimental_skywalker_page_action_values");
+    writeFixture(PAYLOAD, false);
+    if (failAction) {
+      write("payload/BUILD", lifecyclePackageContents("exit 7"));
+    }
+    var actionReports = new AtomicInteger();
+    var packageReports = new AtomicInteger();
+    var injected = new IllegalStateException("injected optional reporter failure");
+    failingPayloadReporter =
+        event -> {
+          if (event.getMessage().startsWith("SkyWalker cumulative async action-payload snapshot")) {
+            actionReports.incrementAndGet();
+            throw injected;
+          }
+          if (event
+              .getMessage()
+              .startsWith("SkyWalker cumulative async package-payload snapshot")) {
+            packageReports.incrementAndGet();
+            throw injected;
+          }
+        };
+    try {
+      if (failAction) {
+        assertThrows(BuildFailedException.class, () -> buildTarget(EARLY));
+      } else {
+        buildTarget(EARLY);
+        assertOutput(EARLY, "package-payload\n");
+      }
+      assertThat(actionReports.get()).isEqualTo(1);
+      assertThat(packageReports.get()).isEqualTo(1);
+      assertThat(getSkyframeExecutor().getSkyWalkerRequest()).isNull();
+      assertThat(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting()).isNull();
+      assertThat(
+              checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting())
+                  .find(PAYLOAD))
+          .isNull();
+      var unexpected = new AtomicInteger();
+      var reporter = new Reporter(event -> unexpected.incrementAndGet());
+      getSkyframeExecutor().finishSkyWalkerActionValuePaging(reporter);
+      getSkyframeExecutor().finishSkyWalkerPackageValuePaging(reporter);
+      assertThat(unexpected.get()).isEqualTo(0);
+    } finally {
+      failingPayloadReporter = null;
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void productionPagerAutomaticallyReclaimsDependencyPackageBeforeNativeLateSibling()
+      throws Exception {
+    runProductionPackageProbe(false);
+  }
+
+  @Test(timeout = 180000)
+  public void productionPagerAutomaticallyReclaimsDiscoveredPackageAfterCursorRelease()
+      throws Exception {
+    runProductionPackageProbe(true);
+  }
+
+  private void runProductionPackageProbe(boolean discoveredPackage) throws Exception {
+    enableLifecycleOptions();
+    addOptions("--experimental_skywalker_page_package_values");
+    PackageIdentifier id =
+        discoveredPackage ? PackageIdentifier.createInMainRepo("roots/a") : PAYLOAD;
+    writeFixture(id, discoveredPackage);
+    var observation = new AtomicReference<ProductionObservation>();
+    var callbackFailure = new AtomicReference<Throwable>();
+    var earlyCompleted = new AtomicBoolean();
+    var spawns = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            if (event.getSpawn().getOutputFiles().stream()
+                .anyMatch(
+                    output ->
+                        output
+                            .getExecPathString()
+                            .endsWith("/" + id.getPackageFragment() + "/produced.txt"))) {
+              spawns.incrementAndGet();
+            }
+          }
+
+          @Subscribe
+          public void progress(ProgressEvent event) {
+            if (event.event().equals("target_completed") && event.subject().equals(EARLY)) {
+              earlyCompleted.set(true);
+            }
+            if (!event.event().equals("before_directory") || !event.subject().equals("roots/z")) {
+              return;
+            }
+            try {
+              assertThat(earlyCompleted.get()).isTrue();
+              assertThat(hasConfiguredSibling("//" + id.getPackageFragment() + ":late_files"))
+                  .isFalse();
+              var pager =
+                  checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+              var observed = observeProductionPackage(id);
+              assertThat(observation.compareAndSet(null, observed)).isTrue();
+              observed.handle().durableReady().get(30, TimeUnit.SECONDS);
+              long reads = pager.snapshot().deserializations();
+              pager.setEncodedResidentTargetBytes(0);
+              GcFinalization.awaitDone(() -> !observed.handle().isResident());
+              pager.setEncodedResidentTargetBytes(Long.MAX_VALUE);
+              for (WeakReference<?> original : observed.original()) {
+                GcFinalization.awaitClear(original);
+              }
+              observed
+                  .labels()
+                  .forEach(
+                      (name, label) ->
+                          assertThat(Label.createUnvalidated(id, name)).isSameInstanceAs(label));
+              assertThat(pager.snapshot().deserializations()).isEqualTo(reads);
+              assertThat(pager.snapshot().pressureEvictions()).isGreaterThan(0);
+              assertThat(productionNode(id)).isSameInstanceAs(observed.node());
+              assertThat(observed.node().getVersion()).isEqualTo(observed.version());
+              assertThat(ImmutableSet.copyOf(observed.node().getDirectDeps()))
+                  .isEqualTo(observed.deps());
+              assertThat(
+                      ValueWithMetadata.getEvents(
+                          observed.node().getValueMaybeWithMetadataNonBlocking()))
+                  .isSameInstanceAs(observed.events());
+            } catch (Exception | AssertionError failure) {
+              callbackFailure.compareAndSet(null, failure);
+            }
+          }
+        });
+    try {
+      if (discoveredPackage) {
+        buildTarget(EARLY, LATE);
+      } else {
+        buildTarget("//roots/...");
+      }
+      if (callbackFailure.get() != null) {
+        throw new AssertionError("Production package ownership gate failed", callbackFailure.get());
+      }
+      var observed = checkNotNull(observation.get());
+      var pager = checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+      assertThat(
+              ValueWithMetadata.justValue(
+                  productionNode(id).getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(observed.handle());
+      assertThat(observed.node().getVersion()).isEqualTo(observed.version());
+      assertThat(pager.snapshot().deserializations()).isGreaterThan(0);
+      assertThat(pager.snapshot().labelTransferFailures()).isEqualTo(0);
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+      assertThat(spawns.get()).isEqualTo(1);
+      assertThat(hasConfiguredSibling("//" + id.getPackageFragment() + ":late_files")).isTrue();
+      try (var lease = checkNotNull(observed.handle().acquireResident())) {
+        Package pkg = lease.value().getPackage();
+        assertThat(((OutputFile) pkg.getTarget("produced.txt")).getGeneratingRule())
+            .isSameInstanceAs(pkg.getTarget("produce"));
+        observed
+            .labels()
+            .forEach(
+                (name, label) ->
+                    assertThat(checkNotNull(pkg.getTargetOrNull(name)).getLabel())
+                        .isSameInstanceAs(label));
+      }
+      assertOutput(EARLY, "package-payload\n");
+      assertOutput(LATE, "package-payload\n");
+    } finally {
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void productionPackageResultPinsCoverFinalObserversAndThenAllowAutomaticEviction()
+      throws Exception {
+    enableLifecycleOptions();
+    addOptions("--experimental_skywalker_page_package_values");
+    PackageIdentifier id = PackageIdentifier.createInMainRepo("roots/a");
+    writeFixture(id, true);
+    var observation = new AtomicReference<ProductionObservation>();
+    var callbackFailure = new AtomicReference<Throwable>();
+    var visits = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void completed(ProgressEvent event) {
+            if (!event.event().equals("request_completed")) {
+              return;
+            }
+            try {
+              var observed = observeProductionPackage(id);
+              observation.set(observed);
+              observed.handle().durableReady().get(30, TimeUnit.SECONDS);
+              var pager =
+                  checkNotNull(getSkyframeExecutor().getSkyWalkerPackageValuePagerForTesting());
+              pager.setEncodedResidentTargetBytes(0);
+              GcFinalization.awaitDone(() -> !observed.handle().isResident());
+              for (var original : observed.original()) {
+                GcFinalization.awaitClear(original);
+              }
+            } catch (Exception | AssertionError failure) {
+              callbackFailure.compareAndSet(null, failure);
+            }
+          }
+        });
+    productionObserverCheck =
+        () -> {
+          var observed = checkNotNull(observation.get());
+          var owner = checkNotNull(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting());
+          assertThat(getSkyframeExecutor().getSkyWalkerRequest()).isNull();
+          assertThat(owner.isClosedForTesting()).isFalse();
+          assertThat(observed.handle().tryEvict()).isFalse();
+          try (var lease = checkNotNull(observed.handle().acquireResident())) {
+            assertThat(
+                    checkNotNull(
+                            owner.targetsForTesting().get(Label.parseCanonicalUnchecked(EARLY)))
+                        .getPackage())
+                .isSameInstanceAs(lease.value().getPackage());
+          }
+          visits.incrementAndGet();
+        };
+    try {
+      buildTarget(EARLY, LATE);
+      if (callbackFailure.get() != null) {
+        throw new AssertionError("Production package handoff gate failed", callbackFailure.get());
+      }
+      assertThat(visits.get()).isEqualTo(2);
+      assertThat(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting()).isNull();
+      var handle = checkNotNull(observation.get()).handle();
+      GcFinalization.awaitDone(() -> !handle.isResident());
+    } finally {
+      productionObserverCheck = null;
+      getSkyframeExecutor().closeSkyWalkerPackageValuePaging();
+    }
+  }
+
+  private InMemoryNodeEntry productionNode(PackageIdentifier id) {
+    return checkNotNull(getSkyframeExecutor().getEvaluator().getInMemoryGraph().getIfPresent(id));
+  }
+
+  private ProductionObservation observeProductionPackage(PackageIdentifier id) {
+    var node = productionNode(id);
+    var raw = node.getValueMaybeWithMetadataNonBlocking();
+    var handle = (SkyWalkerPackageValuePager.Handle) ValueWithMetadata.justValue(raw);
+    try (var lease = checkNotNull(handle.acquireResident())) {
+      var value = lease.value();
+      var pkg = value.getPackage();
+      var labels = ImmutableMap.<String, Label>builder();
+      pkg.getTargets().forEach(target -> labels.put(target.getName(), target.getLabel()));
+      return new ProductionObservation(
+          handle,
+          node,
+          node.getVersion(),
+          ImmutableSet.copyOf(node.getDirectDeps()),
+          ValueWithMetadata.getEvents(raw),
+          ImmutableList.of(
+              new WeakReference<>(value),
+              new WeakReference<>(pkg),
+              new WeakReference<>(pkg.getTargetOrNull("produce")),
+              new WeakReference<>(pkg.getTargetOrNull("source.txt")),
+              new WeakReference<>(pkg.getTargetOrNull("produced.txt"))),
+          labels.buildOrThrow());
+    }
+  }
+
+  private record ProductionObservation(
+      SkyWalkerPackageValuePager.Handle handle,
+      InMemoryNodeEntry node,
+      Version version,
+      ImmutableSet<SkyKey> deps,
+      Object events,
+      ImmutableList<WeakReference<?>> original,
+      ImmutableMap<String, Label> labels) {}
 
   @Test(timeout = 180000)
   public void dependencyPackageClosureIsCollectedAndLateSiblingUsesHydratedGeneration()
