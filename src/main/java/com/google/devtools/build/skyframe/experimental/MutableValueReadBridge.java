@@ -1,0 +1,242 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+package com.google.devtools.build.skyframe;
+
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.devtools.build.lib.skywalker.ByteBudget;
+import com.google.devtools.build.lib.skywalker.MutableGenerationRegistry;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.MutableGeneration;
+import java.util.Objects;
+import javax.annotation.Nullable;
+
+/**
+ * Independently owned Skyframe reads over a shared exact mutable-generation authority.
+ *
+ * <p>Descriptors do not acquire a value, pin or cell. Opening a read scope admits bounded
+ * structural ownership before its asynchronous dispatcher acquires a registry Scope. Issued decoded
+ * leases keep that Scope alive through their last use. Closing a read scope fences new leases but
+ * preserves existing ones; failed cleanup remains in the bounded restoration registry for explicit
+ * retry.
+ *
+ * <p>The independent read pin is a registry Scope, retired before its close future completes. The
+ * authority separately owns the shared cell's physical store pin, canonical payload and outstanding
+ * I/O debt. Callers must drain/close that authority after retiring this bridge, including reporting
+ * its sticky I/O failures. Closing this bridge does not close a shared authority or prove total
+ * heap reclamation. Descriptors belong to the graph's own admission domain.
+ *
+ * <p>This bridges reads of already persisted generations. It does not establish semantic validity,
+ * register producer publication, or enable any production graph/pager factory. The caller must bind
+ * each descriptor to the authoritative native graph's exact generation and lifetime.
+ */
+public final class MutableValueReadBridge<V extends SkyValue> {
+  private final MutableGenerationRegistry<V> generations;
+  private final ExternalValueRestorationRegistry reads;
+  private volatile boolean closing;
+
+  public MutableValueReadBridge(MutableGenerationRegistry<V> generations, ByteBudget readBudget) {
+    this.generations = Objects.requireNonNull(generations);
+    Objects.requireNonNull(readBudget);
+    reads =
+        new ExternalValueRestorationRegistry(
+            bytes -> {
+              ByteBudget.Lease charge = readBudget.tryAcquire(bytes);
+              if (charge == null) {
+                throw new DiskBackedProcessableGraph.CapacityException(
+                    "Mutable read ownership capacity exhausted");
+              }
+              return charge::close;
+            },
+            value -> {
+              ((OwnedRead) value).closePin();
+              return Futures.immediateVoidFuture();
+            });
+  }
+
+  /** Creates a caller-owned immutable descriptor without performing or scheduling store I/O. */
+  public SkyValueReference reference(MutableGeneration identity, long declaredResidentBytes) {
+    Objects.requireNonNull(identity);
+    if (declaredResidentBytes <= 0) {
+      throw new IllegalArgumentException("Mutable read resident bound must be positive");
+    }
+    if (closing) {
+      throw new IllegalStateException("Mutable read bridge is retiring");
+    }
+    return new Reference(identity, declaredResidentBytes);
+  }
+
+  /** Retries retained read cleanup only; generation I/O repair belongs to the shared authority. */
+  public void retry() {
+    reads.retry();
+  }
+
+  /** Read cleanup fence; the separate authority fence owns shared cell I/O and physical pins. */
+  public ListenableFuture<Void> whenIdle() {
+    return reads.whenIdle();
+  }
+
+  /** Closes all read scopes, waiting asynchronously for already issued leases and cleanup. */
+  public ListenableFuture<Void> closeAsync() {
+    closing = true;
+    reads.beginClose();
+    return reads.whenIdle();
+  }
+
+  public int activeReadsForTesting() {
+    return reads.ownerCountForTesting();
+  }
+
+  private final class Reference implements SkyValueReference {
+    private final MutableGeneration identity;
+    private final long declaredResidentBytes;
+
+    Reference(MutableGeneration identity, long declaredResidentBytes) {
+      this.identity = identity;
+      this.declaredResidentBytes = declaredResidentBytes;
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return true;
+    }
+
+    @Override
+    public Residency residencyForDiagnostics() {
+      if (closing) {
+        return Residency.UNAVAILABLE;
+      }
+      return switch (generations.residency(identity)) {
+        case RESIDENT -> Residency.RESIDENT;
+        case NONRESIDENT -> Residency.NONRESIDENT;
+        case UNAVAILABLE -> Residency.UNAVAILABLE;
+      };
+    }
+
+    @Override
+    public ReadScope openReadScope() {
+      var key = identity.candidate().key();
+      long bytes =
+          768L
+              + 2L
+                  * (key.semanticKey().length()
+                      + (long) key.snapshot().length()
+                      + key.codec().length());
+      var owner = reads.admit(bytes);
+      var result = new OwnedReadScope(owner);
+      try {
+        // ReadScope.requestResident observes acquisition failures; the scope owns retirement.
+        var unused =
+            owner.start(
+                () ->
+                    Futures.immediateFuture(
+                        new ReadHandle(generations.admit(identity, declaredResidentBytes))));
+      } catch (RuntimeException | Error failure) {
+        owner.schedulingFailed(failure);
+        var unused = owner.closeAsync();
+        throw failure;
+      }
+      return result;
+    }
+
+    @Override
+    public Lease acquireResident() {
+      throw new IllegalStateException("Mutable values require an independent read scope");
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      throw new IllegalStateException("Mutable values require an independent read scope");
+    }
+
+    @Override
+    public SkyValue readBlocking() {
+      // The legacy inspection API releases ownership before returning its raw value. A guarded
+      // mutable wrapper and any providers reachable through it need an owned lease instead.
+      throw new IllegalStateException("Mutable values require acquireBlocking and an owned lease");
+    }
+
+    @Override
+    public void graphPublished(SkyKey key, Version version) {
+      Objects.requireNonNull(key);
+      Objects.requireNonNull(version);
+      // The caller's authoritative graph binds the descriptor. Acknowledgement is not a new
+      // completion certificate and must not allocate, acquire, or refresh a generation.
+    }
+  }
+
+  private static final class OwnedReadScope implements SkyValueReference.ReadScope {
+    private final ExternalValueRestorationRegistry.Owner owner;
+
+    OwnedReadScope(ExternalValueRestorationRegistry.Owner owner) {
+      this.owner = owner;
+      owner.attach(this);
+    }
+
+    @Override
+    public SkyValueReference.Lease acquireResident() {
+      return owner.acquireResident();
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      return owner.requestResident();
+    }
+
+    @Override
+    public ListenableFuture<Void> closeAsync() {
+      return owner.closeAsync();
+    }
+  }
+
+  private interface OwnedRead extends SkyValueReference {
+    void closePin();
+  }
+
+  /** One admitted authority scope; its outer owner controls every issued lease's lifetime. */
+  private final class ReadHandle implements OwnedRead {
+    private final MutableGenerationRegistry<V>.Scope scope;
+
+    ReadHandle(MutableGenerationRegistry<V>.Scope scope) {
+      this.scope = scope;
+    }
+
+    @Override
+    public void closePin() {
+      scope.close();
+    }
+
+    @Override
+    @Nullable
+    public Lease acquireResident() {
+      if (scope.valueIfReady() == null) {
+        return null;
+      }
+      return new Lease() {
+        private boolean closed;
+
+        @Override
+        public SkyValue value() {
+          if (closed) {
+            throw new IllegalStateException("Mutable value lease is closed");
+          }
+          return scope.value();
+        }
+
+        @Override
+        public void close() {
+          closed = true;
+        }
+      };
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      return scope.whenReady();
+    }
+
+    @Override
+    public void graphPublished(SkyKey key, Version version) {
+      throw new UnsupportedOperationException("A borrowed read handle cannot be graph-published");
+    }
+  }
+}

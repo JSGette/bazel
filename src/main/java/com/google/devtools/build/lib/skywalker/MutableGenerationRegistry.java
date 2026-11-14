@@ -167,6 +167,31 @@ public final class MutableGenerationRegistry<V> {
     return admit(identity, declaredResidentBytes, null);
   }
 
+  public enum Residency {
+    RESIDENT,
+    NONRESIDENT,
+    UNAVAILABLE
+  }
+
+  /** Pure observation: never admits a cell/token, exposes a value, or schedules work. */
+  public synchronized Residency residency(MutableGeneration identity) {
+    if (closing) {
+      return Residency.UNAVAILABLE;
+    }
+    Cell cell = cells.get(Objects.requireNonNull(identity));
+    if (cell == null) {
+      return Residency.NONRESIDENT;
+    }
+    synchronized (cell) {
+      if (cell.failure != null || cell.retiring || cell.removed || cell.owners == 0) {
+        return Residency.UNAVAILABLE;
+      }
+      return cell.readable && cell.bound && cell.value != null
+          ? Residency.RESIDENT
+          : Residency.NONRESIDENT;
+    }
+  }
+
   /**
    * Transfers a private, already materialized wrapper into a new exact-generation cell.
    *
@@ -254,6 +279,18 @@ public final class MutableGenerationRegistry<V> {
       synchronized (cell) {
         requireOpen();
         return cell.readableValue();
+      }
+    }
+
+    /** Borrowed nonblocking read; null means pending readiness, never a failed generation. */
+    @Nullable
+    public V valueIfReady() {
+      synchronized (cell) {
+        requireOpen();
+        if (cell.failure != null) {
+          throw new IllegalStateException("mutable generation needs repair", cell.failure);
+        }
+        return cell.readable ? cell.readableValue() : null;
       }
     }
 

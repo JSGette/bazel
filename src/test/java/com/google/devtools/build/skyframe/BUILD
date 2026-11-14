@@ -62,6 +62,7 @@ java_library(
             "DiskBackedProcessableGraphTest.java",
             "DiskGraphAdjacencyTest.java",
             "ExternalValueRestorationRegistryTest.java",
+            "MutableValueReadBridgeTest.java",
             "OwnedGraphEvaluatorTest.java",
         ],
     ),
@@ -222,6 +223,23 @@ java_test(
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//src/main/java/com/google/devtools/build/skyframe:version",
         "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "MutableValueReadBridgeTest",
+    size = "medium",
+    srcs = ["MutableValueReadBridgeTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:mutable_generation_registry",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:mutable_value_read_bridge",
         "//third_party/java/guava:concurrent",
         "//third_party/java/junit",
         "//third_party/java/truth",

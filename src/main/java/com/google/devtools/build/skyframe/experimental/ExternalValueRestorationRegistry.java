@@ -224,7 +224,10 @@ final class ExternalValueRestorationRegistry {
         if (owner.retiring
             && (closing
                 || owner.cleanupStarted
-                || (owner.acquisitionSettled && owner.uses == 0 && owner.allLeasesClosing()))) {
+                // Pending restore/readiness callbacks are owned backend work, even after the
+                // caller abandons its future. Only live consumers or an in-flight lease handoff
+                // can exclude retirement from an ordinary I/O fence.
+                || (owner.leaseAcquisitions == 0 && owner.allLeasesClosing()))) {
           pending.add(owner.cleanupAttempt);
         }
       }
@@ -404,6 +407,7 @@ final class ExternalValueRestorationRegistry {
     private boolean cleanupStarted;
     private boolean payloadReleased;
     private int uses;
+    private int leaseAcquisitions;
     private final LinkedHashSet<Lease> leases = new LinkedHashSet<>();
 
     private Owner(Runnable refund) {
@@ -623,13 +627,17 @@ final class ExternalValueRestorationRegistry {
               "Cannot restore graph payload", acquisitionFailure);
         }
         uses++;
+        leaseAcquisitions++;
         return Objects.requireNonNull(value);
       }
     }
 
-    private void endUse() {
+    private void endUse(boolean leaseAcquisition) {
       synchronized (ExternalValueRestorationRegistry.this) {
         uses--;
+        if (leaseAcquisition) {
+          leaseAcquisitions--;
+        }
         ExternalValueRestorationRegistry.this.notifyAll();
       }
     }
@@ -657,7 +665,7 @@ final class ExternalValueRestorationRegistry {
         if (useRefund != null) {
           useRefund.run();
         }
-        endUse();
+        endUse(true);
       }
     }
 
@@ -676,7 +684,7 @@ final class ExternalValueRestorationRegistry {
       try {
         useRefund = budget.reserve(USE_BYTES);
       } catch (RuntimeException | Error e) {
-        endUse();
+        endUse(false);
         throw e;
       }
       try {
@@ -693,13 +701,13 @@ final class ExternalValueRestorationRegistry {
                 MoreExecutors.directExecutor());
       } catch (RuntimeException | Error e) {
         useRefund.run();
-        endUse();
+        endUse(false);
         throw e;
       }
       pending.addListener(
           () -> {
             useRefund.run();
-            endUse();
+            endUse(false);
           },
           MoreExecutors.directExecutor());
       return Futures.nonCancellationPropagating(pending);

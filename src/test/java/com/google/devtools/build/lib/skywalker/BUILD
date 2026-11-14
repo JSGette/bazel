@@ -288,6 +288,8 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_generation_adapter",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_value_codec",
         "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:mutable_value_read_bridge",
         "//src/test/java/com/google/devtools/build/lib/analysis/util",
         "//third_party/java/guava:collect",
         "//third_party/java/guava:concurrent",

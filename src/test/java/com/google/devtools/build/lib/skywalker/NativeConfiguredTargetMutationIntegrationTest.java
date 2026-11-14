@@ -22,6 +22,8 @@ import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphSequence;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.MutableGeneration;
+import com.google.devtools.build.skyframe.MutableValueReadBridge;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -105,15 +107,37 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
     int peak;
 
     @Override
-    public void execute(Runnable task) {
+    public synchronized void execute(Runnable task) {
       tasks.add(task);
       peak = Math.max(peak, tasks.size());
+      notifyAll();
     }
 
     void all() {
-      while (!tasks.isEmpty()) {
-        tasks.remove().run();
+      while (true) {
+        Runnable task;
+        synchronized (this) {
+          task = tasks.poll();
+        }
+        if (task == null) {
+          return;
+        }
+        task.run();
       }
+    }
+
+    void next() throws InterruptedException {
+      Runnable task;
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      synchronized (this) {
+        while (tasks.isEmpty()) {
+          long remaining = deadline - System.nanoTime();
+          assertThat(remaining).isGreaterThan(0L);
+          TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        }
+        task = tasks.remove();
+      }
+      task.run();
     }
   }
 
@@ -227,6 +251,137 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
       assertThat(resident.snapshot().usedBytes()).isEqualTo(0);
       assertThat(reads.snapshot().usedBytes()).isEqualTo(0);
       store.close();
+    }
+  }
+
+  @Test
+  public void nativeProviderLifetimeTransfersFromProducerToIndependentResultLeases()
+      throws Exception {
+    var original = materialize();
+    var target = original.value().getConfiguredTarget();
+    var provider = target.getProvider(FileProvider.class);
+    var files = provider.getFilesToBuild();
+    var ownership = new ByteBudget(1 << 20);
+    try (var fixture = new Fixture(original.prepared().bytes());
+        var producer =
+            fixture.registry.admitMaterialized(
+                fixture.identity, RESIDENT_BYTES, original.value())) {
+      fixture.executor.all();
+      await(producer.whenReady());
+      var bridge = new MutableValueReadBridge<>(fixture.registry, ownership);
+      var reference = bridge.reference(fixture.identity, RESIDENT_BYTES);
+      try (var first = reference.acquireBlocking();
+          var second = reference.acquireBlocking()) {
+        producer.close();
+        assertThat(first.value()).isSameInstanceAs(original.value());
+        assertThat(second.value()).isSameInstanceAs(original.value());
+        var value = (RuleConfiguredTargetValue) second.value();
+        assertThat(value.getConfiguredTarget()).isSameInstanceAs(target);
+        assertThat(value.getConfiguredTarget().getProvider(FileProvider.class))
+            .isSameInstanceAs(provider);
+        assertThat(provider.getFilesToBuild()).isSameInstanceAs(files);
+        assertThat(fixture.registry.snapshot().owners()).isEqualTo(2);
+        assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+        var closingReads = bridge.closeAsync();
+        var closingAuthority = fixture.registry.closeAsync();
+        assertThat(closingReads.isDone()).isFalse();
+        assertThat(closingAuthority.isDone()).isFalse();
+        value.clear(true);
+        fixture.executor.all();
+        assertThat(value.getConfiguredTarget()).isNull();
+        assertThat(files.toList()).hasSize(1);
+        assertThat(fixture.store.pinCountForTesting()).isEqualTo(1);
+        assertThat(fixture.resident.snapshot().usedBytes()).isAtLeast(RESIDENT_BYTES);
+        first.close();
+        assertThat(closingReads.isDone()).isFalse();
+        assertThat(second.value()).isSameInstanceAs(value);
+        second.close();
+        await(closingReads);
+        fixture.executor.all();
+        await(closingAuthority);
+        assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
+        assertThat(fixture.resident.snapshot().usedBytes()).isEqualTo(0);
+        assertThat(ownership.snapshot().usedBytes()).isEqualTo(0);
+        assertThrows(IllegalStateException.class, original.value()::getConfiguredTarget);
+      } finally {
+        await(bridge.closeAsync());
+      }
+    }
+  }
+
+  @Test
+  public void coldNativeReadScopesRestoreOnceAndPreserveDurableClearAfterRetirement()
+      throws Exception {
+    var prepared = prepare();
+    GcFinalization.awaitClear(prepared.wrapper());
+    GcFinalization.awaitClear(prepared.target());
+    var ownership = new ByteBudget(1 << 20);
+    try (var fixture = new Fixture(prepared.bytes())) {
+      var bridge = new MutableValueReadBridge<>(fixture.registry, ownership);
+      var reference = bridge.reference(fixture.identity, RESIDENT_BYTES);
+      try {
+        assertThat(reference.residencyForDiagnostics())
+            .isEqualTo(SkyValueReference.Residency.NONRESIDENT);
+        var first = reference.openReadScope();
+        var second = reference.openReadScope();
+        try {
+          var ready = first.requestResident();
+          assertThat(first.acquireResident()).isNull();
+          fixture.executor.next();
+          await(ready);
+          await(second.requestResident());
+          try (var a = first.acquireResident();
+              var b = second.acquireResident()) {
+            var value = (RuleConfiguredTargetValue) a.value();
+            assertThat(b.value()).isSameInstanceAs(value);
+            assertThat(
+                    value
+                        .getConfiguredTarget()
+                        .getProvider(FileProvider.class)
+                        .getFilesToBuild()
+                        .toList())
+                .hasSize(1);
+            value.clear(false);
+            fixture.executor.all();
+            await(fixture.registry.whenIdle());
+            assertThat(((RuleConfiguredTargetValue) b.value()).getTransitivePackages()).isNull();
+            assertThat(fixture.registry.snapshot().decodes()).isEqualTo(1);
+          }
+        } finally {
+          await(first.closeAsync());
+          await(second.closeAsync());
+        }
+        fixture.executor.all();
+        await(fixture.registry.whenIdle());
+        assertThat(fixture.registry.snapshot().cells()).isEqualTo(0);
+        assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
+        var late = reference.openReadScope();
+        try {
+          var ready = late.requestResident();
+          fixture.executor.next();
+          await(ready);
+          try (var lease = late.acquireResident()) {
+            var value = (RuleConfiguredTargetValue) lease.value();
+            assertThat(value.getTransitivePackages()).isNull();
+            assertThat(
+                    value
+                        .getConfiguredTarget()
+                        .getProvider(FileProvider.class)
+                        .getFilesToBuild()
+                        .toList())
+                .hasSize(1);
+            assertThat(fixture.registry.snapshot().decodes()).isEqualTo(2);
+          }
+        } finally {
+          await(late.closeAsync());
+        }
+      } finally {
+        await(bridge.closeAsync());
+      }
+      fixture.executor.all();
+      await(fixture.registry.whenIdle());
+      assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
+      assertThat(ownership.snapshot().usedBytes()).isEqualTo(0);
     }
   }
 

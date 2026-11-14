@@ -136,14 +136,18 @@ public final class ExternalValueRestorationRegistryTest {
     var readiness = owner.requestResident();
     readiness.cancel(false);
     owner.close();
-    registry.beginClose();
+    // An ordinary fence must include abandoned backend work before and after acquisition.
+    var retiring = registry.whenIdle();
+    assertThat(retiring.isDone()).isFalse();
     restored.set(reference);
     acquisition.get(10, TimeUnit.SECONDS);
     assertThat(reference.hydrationInvoked.await(10, TimeUnit.SECONDS)).isTrue();
     assertThat(hydration.isCancelled()).isFalse();
+    assertThat(retiring.isDone()).isFalse();
     assertThat(registry.whenIdle().isDone()).isFalse();
     assertThat(reference.releaseCalls.get()).isEqualTo(0);
     hydration.set(null);
+    retiring.get(10, TimeUnit.SECONDS);
     registry.whenIdle().get(10, TimeUnit.SECONDS);
     assertThat(reference.releaseCalls.get()).isEqualTo(1);
     java.lang.ref.Reference.reachabilityFence(identity);
