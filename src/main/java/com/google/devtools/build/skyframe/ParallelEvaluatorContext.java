@@ -28,6 +28,8 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reportable;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
@@ -59,6 +61,33 @@ class ParallelEvaluatorContext {
   private final Cache<SkyKey, SkyKeyComputeState> stateCache;
   private final boolean dfsScheduling;
   @Nullable private final ConcurrentHashMap<SkyKey, Integer> nodeDepths;
+
+  // These are the required decoded working sets of in-flight nodes, not optional compute states.
+  // Dropping them on a missing-dependency restart (or with stateCache under memory pressure) lets
+  // two cold dependencies repeatedly evict each other before either evaluation can finish.
+  // A key's map is accessed by its serialized compute activations, then by evaluation cleanup
+  // only after all evaluator workers have quiesced. Different keys have independent maps.
+  private final ConcurrentHashMap<SkyKey, ValueLeaseOwner> valueLeases = new ConcurrentHashMap<>();
+
+  /** Identity of one in-flight evaluation generation and its decoded dependency working set. */
+  static final class ValueLeaseOwner implements AutoCloseable {
+    private final Map<SkyValueReference, SkyValueReference.Lease> leases = new IdentityHashMap<>();
+
+    @Nullable
+    SkyValueReference.Lease get(SkyValueReference reference) {
+      return leases.get(reference);
+    }
+
+    void put(SkyValueReference reference, SkyValueReference.Lease lease) {
+      leases.put(reference, lease);
+    }
+
+    @Override
+    public void close() {
+      leases.values().forEach(SkyValueReference.Lease::close);
+      leases.clear();
+    }
+  }
 
   /**
    * The visitor managing the thread pool. Used to enqueue parents when an entry is finished, and,
@@ -237,6 +266,35 @@ class ParallelEvaluatorContext {
 
   Cache<SkyKey, SkyKeyComputeState> stateCache() {
     return stateCache;
+  }
+
+  ValueLeaseOwner valueLeases(SkyKey key) {
+    return valueLeases.computeIfAbsent(key, unused -> new ValueLeaseOwner());
+  }
+
+  @Nullable
+  ValueLeaseOwner existingValueLeases(SkyKey key) {
+    return valueLeases.get(key);
+  }
+
+  /** Detaches only this generation before DONE publication can permit a later generation. */
+  void detachValueLeases(SkyKey key, @Nullable ValueLeaseOwner owner) {
+    if (owner != null) {
+      valueLeases.remove(key, owner);
+    }
+  }
+
+  /** Releases one evaluation generation after commit/reset or error bubbling. */
+  void releaseValueLeases(SkyKey key, @Nullable ValueLeaseOwner owner) {
+    detachValueLeases(key, owner);
+    if (owner != null) {
+      owner.close();
+    }
+  }
+
+  /** Releases unfinished generations after evaluator workers and error bubbling have stopped. */
+  void releaseAllValueLeases() {
+    valueLeases.forEach(this::releaseValueLeases);
   }
 
   /** Receives the events from the NestedSet and delegates to the reporter. */

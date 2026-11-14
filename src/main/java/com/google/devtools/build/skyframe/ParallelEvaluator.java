@@ -184,6 +184,30 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
 
       // Rethrow the InterruptedException to avoid proceeding to construct the result.
       throw ie;
+    } catch (RuntimeException | Error initializationFailure) {
+      // An unchecked graph/progress callback can fail after earlier roots were queued. Do not
+      // let evaluation-wide cleanup close their working-set leases while they are still running.
+      evaluatorContext.getVisitor().preventNewEvaluations();
+      boolean previouslyInterrupted = Thread.currentThread().isInterrupted();
+      Thread.currentThread().interrupt();
+      try {
+        evaluatorContext.getVisitor().waitForCompletion();
+      } catch (InterruptedException expectedAbort) {
+        // The synthetic interrupt asks the normal quiescing path to interrupt and join workers.
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (cleanupFailure != initializationFailure
+            && !(cleanupFailure instanceof SchedulerException schedulerException
+                && schedulerException.getCause() instanceof InterruptedException)) {
+          initializationFailure.addSuppressed(cleanupFailure);
+        }
+      } finally {
+        if (previouslyInterrupted) {
+          Thread.currentThread().interrupt();
+        } else {
+          Thread.interrupted();
+        }
+      }
+      throw initializationFailure;
     }
 
     return waitForCompletionAndConstructResult(skyKeys);
@@ -755,6 +779,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         Profiler.instance().profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation")) {
       return doMutatingEvaluation(skyKeySet, doneBeforeEvaluation);
     } finally {
+      evaluatorContext.releaseAllValueLeases();
       unnecessaryTemporaryStateDropperReceiver.onEvaluationFinished();
     }
   }

@@ -375,7 +375,22 @@ public class InMemoryGraphImpl implements InMemoryGraph {
   private static Label getLabelFromInMemoryNodeEntry(
       InMemoryNodeEntry inMemoryNodeEntry, Label sample) {
     checkNotNull(inMemoryNodeEntry);
-    SkyValue value = inMemoryNodeEntry.toValue();
+    SkyValue value = inMemoryNodeEntry.toValueNonBlocking();
+    if (value instanceof SkyValueReference reference) {
+      // Label decoding itself enters this pool. Waiting for a cold package here can wait on the
+      // very hydration that is currently decoding this label. The weak interner is the fallback.
+      try (SkyValueReference.Lease lease = reference.acquireResident()) {
+        return lease == null ? null : getLabelFromPackageValue(lease.value(), sample);
+      } catch (SkyValueReference.UnavailableException unavailable) {
+        // Interning is not a semantic read. The dependency read still reports storage failures.
+        return null;
+      }
+    }
+    return getLabelFromPackageValue(value, sample);
+  }
+
+  @Nullable
+  private static Label getLabelFromPackageValue(@Nullable SkyValue value, Label sample) {
     if (value == null || value == IncrementalInMemoryNodeEntry.CLEARED_SKY_VALUE) {
       return null;
     }
@@ -400,10 +415,22 @@ public class InMemoryGraphImpl implements InMemoryGraph {
       return;
     }
     if (key instanceof PackageIdentifier || key instanceof PackagePieceIdentifier) {
-      SkyValue value = nodeEntry.toValue();
-      if (value instanceof PackageoidValue packageoidValue) {
-        weakInternPackageTargetsLabels(packageoidValue);
+      weakInternResidentPackageTargetsLabels(nodeEntry.toValueNonBlocking());
+    }
+  }
+
+  /** Transfers resident labels only; cleanup must never initiate payload restoration. */
+  static void weakInternResidentPackageTargetsLabels(@Nullable SkyValue value) {
+    if (value instanceof SkyValueReference reference) {
+      try (SkyValueReference.Lease lease = reference.acquireResident()) {
+        if (lease != null && lease.value() instanceof PackageoidValue packageoidValue) {
+          weakInternPackageTargetsLabels(packageoidValue);
+        }
+      } catch (SkyValueReference.UnavailableException unavailable) {
+        // A failed or retired payload must not prevent graph teardown.
       }
+    } else if (value instanceof PackageoidValue packageoidValue) {
+      weakInternPackageTargetsLabels(packageoidValue);
     }
   }
 }

@@ -25,7 +25,8 @@ import javax.annotation.Nullable;
  *
  * <p>The native dependency graph remains the authority for invalidation. A reference is not an
  * independently valid semantic cache hit. SkyFunctions must resolve references through their
- * environment so that I/O waits suspend evaluation and resident leases cover the computation.
+ * environment so that I/O waits suspend evaluation and resident leases cover the parent
+ * computation, including its missing-dependency restarts, until commit/reset or evaluation exit.
  */
 public interface SkyValueReference extends SkyValue {
   /** A pin on one decoded generation. Closing a lease must be idempotent. */

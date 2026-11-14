@@ -279,10 +279,12 @@ import com.google.devtools.build.skyframe.NodeEntry;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.devtools.build.skyframe.RecordingDifferencer;
 import com.google.devtools.build.skyframe.SkyFunction;
+import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyValueReference;
+import com.google.devtools.build.skyframe.ValueWithMetadata;
 import com.google.devtools.build.skyframe.Version;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import com.google.devtools.build.skyframe.WalkableGraph.WalkableGraphFactory;
@@ -323,6 +325,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -809,6 +812,19 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerRequest skyWalkerRequest;
+
+  @Nullable
+  private BiFunction<PackageIdentifier, PackageValue, SkyValue> packageValueDecoratorForTesting;
+
+  /**
+   * Installs a test-only publication decorator before evaluation; never a package eviction policy.
+   */
+  @VisibleForTesting
+  public void setPackageValueDecoratorForTesting(
+      @Nullable BiFunction<PackageIdentifier, PackageValue, SkyValue> decorator) {
+    packageValueDecoratorForTesting = decorator;
+  }
+
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
@@ -1044,8 +1060,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     map.put(SkyFunctions.TEST_SUITE_EXPANSION, new TestsForTargetPatternFunction());
     map.put(SkyFunctions.TARGET_PATTERN_PHASE, new TargetPatternPhaseFunction());
     map.put(SkyFunctions.RECURSIVE_PKG, new RecursivePkgFunction(directories));
-    map.put(
-        SkyFunctions.PACKAGE,
+    PackageFunction packageFunction =
         PackageFunction.newBuilder()
             .setPackageFactory(pkgFactory)
             .setPackageLocator(packageManager)
@@ -1059,7 +1074,32 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             .setGlobbingStrategy(getGlobbingStrategy())
             .setThreadStateReceiverFactoryForMetrics(skyKeyStateReceiver::makeThreadStateReceiver)
             .setCpuBoundSemaphore(cpuBoundSemaphore)
-            .build());
+            .build();
+    map.put(
+        SkyFunctions.PACKAGE,
+        new SkyFunction() {
+          @Override
+          public SkyValue compute(SkyKey key, Environment env)
+              throws SkyFunctionException, InterruptedException {
+            SkyValue value = packageFunction.compute(key, env);
+            var decorator = packageValueDecoratorForTesting;
+            return decorator != null && value instanceof PackageValue packageValue
+                ? checkNotNull(decorator.apply((PackageIdentifier) key, packageValue))
+                : value;
+          }
+
+          @Override
+          public String extractTag(SkyKey key) {
+            return packageFunction.extractTag(key);
+          }
+
+          @Override
+          public Version getMaxTransitiveSourceVersionToInjectForNonHermeticFunction(
+              SkyKey key, SkyValue value) throws IOException {
+            return packageFunction.getMaxTransitiveSourceVersionToInjectForNonHermeticFunction(
+                key, value);
+          }
+        });
     map.put(SkyFunctions.PACKAGE_DECLARATIONS, new PackageDeclarationsFunction());
     map.put(SkyFunctions.PACKAGE_ERROR, new PackageErrorFunction());
     map.put(SkyFunctions.PACKAGE_ERROR_MESSAGE, new PackageErrorMessageFunction());
@@ -1078,7 +1118,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             shouldStoreTransitivePackagesInLoadingAndAnalysis(),
             shouldUnblockCpuWorkWhenFetchingDeps,
             analysisProgress,
-            this::getExistingPackage,
+            this::getExistingPrerequisitePackage,
             this::getRemoteAnalysisCacheReaderDepsProvider));
     map.put(
         SkyFunctions.ASPECT,
@@ -1086,7 +1126,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             new BuildViewProvider(),
             ruleClassProvider,
             shouldStoreTransitivePackagesInLoadingAndAnalysis(),
-            this::getExistingPackage,
+            this::getExistingPrerequisitePackage,
             new BaseTargetPrerequisitesSupplierImpl(),
             this::getRemoteAnalysisCacheReaderDepsProvider,
             analysisProgress));
@@ -1096,7 +1136,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             () -> getSkyframeBuildView().getStarlarkTransitionCache(),
             ruleClassProvider,
             shouldStoreTransitivePackagesInLoadingAndAnalysis(),
-            this::getExistingPackage));
+            this::getExistingPrerequisitePackage));
     map.put(SkyFunctions.LOAD_ASPECTS, new LoadAspectsFunction());
     map.put(GenQueryPackageProviderFactory.GENQUERY_SCOPE, GenQueryPackageProviderFactory.FUNCTION);
     map.put(
@@ -4699,6 +4739,18 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     default ThreadStateReceiver makeThreadStateReceiver(SkyKey key) {
       return ThreadStateReceiver.NULL_INSTANCE;
     }
+  }
+
+  @Nullable
+  private Package getExistingPrerequisitePackage(PackageIdentifier id) throws InterruptedException {
+    NodeEntry entry = memoizingEvaluator.getExistingEntryAtCurrentlyEvaluatingVersion(id);
+    if (entry == null || !entry.isDone()) {
+      return null;
+    }
+    // A reference must be obtained through the producer's existing Environment lookup fallback,
+    // even when currently resident. Never hydrate here or return an unleased reference payload.
+    SkyValue value = ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+    return value instanceof PackageValue packageValue ? packageValue.getPackage() : null;
   }
 
   @Nullable

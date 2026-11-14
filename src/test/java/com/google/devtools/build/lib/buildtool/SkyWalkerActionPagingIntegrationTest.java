@@ -158,6 +158,42 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
   }
 
   @Test(timeout = 120000)
+  public void zeroPayloadTargetDiamondDoesNotAlternateHydrationIndefinitely() throws Exception {
+    addOptions("--experimental_skywalker_action_payload_target_bytes=0", "--jobs=1");
+    write(
+        "diamond/BUILD",
+        """
+        genrule(name='shared', outs=['shared.txt'], cmd="printf 'shared\\n' > $@")
+        genrule(name='left', srcs=[':shared'], outs=['left.txt'], cmd='cat $(SRCS) > $@')
+        genrule(name='right', srcs=[':shared'], outs=['right.txt'], cmd='cat $(SRCS) > $@')
+        genrule(name='top', srcs=[':left', ':right'], outs=['top.txt'], cmd='cat $(SRCS) > $@')
+        """);
+    AtomicInteger spawns = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            if (event.getSpawn().getOutputFiles().stream()
+                .anyMatch(output -> output.getExecPathString().contains("/diamond/"))) {
+              spawns.incrementAndGet();
+            }
+          }
+        });
+    buildTarget("//diamond:top");
+    var snapshot =
+        checkNotNull(getSkyframeExecutor().getSkyWalkerActionValuePagerForTesting()).snapshot();
+    assertThat(snapshot.evictions()).isGreaterThan(0);
+    // The packaged regression previously performed 132,337 restorations for nine action pages.
+    // This is a generous progress oracle, not a latency or total-memory performance gate.
+    assertThat(snapshot.deserializations()).isAtMost(64);
+    assertThat(spawns.get()).isEqualTo(4);
+    assertThat(
+            FileSystemUtils.readContentAsLatin1(
+                Iterables.getOnlyElement(getArtifacts("//diamond:top")).getPath()))
+        .isEqualTo("shared\nshared\n");
+  }
+
+  @Test(timeout = 120000)
   public void retiredColdResultFailsNormallyWithoutRepeatingProducer() throws Exception {
     RecordingBugReporter bugReporter = recordBugReportsAndReinitialize();
     runLateConsumerScenario(/* distinctSharedOwner= */ false, /* retireBeforeLate= */ true);

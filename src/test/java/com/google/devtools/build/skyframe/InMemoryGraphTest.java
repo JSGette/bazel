@@ -17,9 +17,12 @@ import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.skyframe.InMemoryGraphImpl.EdgelessInMemoryGraphImpl;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
+import com.google.testing.junit.testparameterinjector.TestParameter;
 import org.junit.Test;
 
 /** Tests for {@link InMemoryGraphImpl}. */
@@ -152,5 +155,53 @@ public class InMemoryGraphTest extends GraphTest {
 
     graph.remove(packageIdentifier);
     assertThat(graph.get(null, Reason.OTHER, packageIdentifier)).isNull();
+  }
+
+  @Test
+  public void coldPackageInterningAndCleanupNeverHydrate(
+      @TestParameter({"lookup", "remove", "removeIfDone", "cleanup", "clear"}) String operation,
+      @TestParameter boolean unavailable)
+      throws Exception {
+    Label label = Label.parseCanonicalUnchecked("//cold_package:target");
+    PackageIdentifier packageIdentifier = label.getPackageIdentifier();
+    graph.createIfAbsentBatch(null, Reason.OTHER, ImmutableList.of(packageIdentifier));
+    InMemoryNodeEntry entry = (InMemoryNodeEntry) graph.get(null, Reason.OTHER, packageIdentifier);
+    entry.addReverseDepAndCheckIfDone(null);
+    entry.markRebuilding();
+    SkyValueReference cold =
+        new SkyValueReference() {
+          @Override
+          public Lease acquireResident() {
+            if (unavailable) {
+              throw new UnavailableException("retired package", null);
+            }
+            return null;
+          }
+
+          @Override
+          public ListenableFuture<Void> requestResident() {
+            throw new AssertionError("Interning or cleanup must never hydrate a cold package");
+          }
+
+          @Override
+          public void graphPublished(SkyKey key, Version version) {}
+        };
+    entry.setValue(cold, getStartingVersion(), null);
+    switch (operation) {
+      case "lookup" ->
+          assertThat(Label.parseCanonicalUnchecked("//cold_package:target"))
+              .isSameInstanceAs(label);
+      case "remove" -> graph.remove(packageIdentifier);
+      case "removeIfDone" -> ((InMemoryGraphImpl) graph).removeIfDone(packageIdentifier);
+      case "cleanup" -> ((InMemoryGraphImpl) graph).cleanupInterningPools();
+      case "clear" -> {
+        if (entry instanceof IncrementalInMemoryNodeEntry incremental) {
+          incremental.clearSkyValue();
+          assertThat(entry.toValueNonBlocking())
+              .isSameInstanceAs(IncrementalInMemoryNodeEntry.CLEARED_SKY_VALUE);
+        }
+      }
+      default -> throw new AssertionError(operation);
+    }
   }
 }

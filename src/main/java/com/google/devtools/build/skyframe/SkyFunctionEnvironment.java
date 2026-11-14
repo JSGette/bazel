@@ -49,7 +49,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -84,7 +83,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   private static final SkyValue MANUALLY_REGISTERED_MARKER = new SkyValue() {};
 
   private boolean building = true;
-  @Nullable private Map<SkyValueReference, SkyValueReference.Lease> valueLeases;
+  @Nullable private ParallelEvaluatorContext.ValueLeaseOwner valueLeases;
   @Nullable private SkyValueReference.UnavailableException referenceFailure;
   private SkyKey depErrorKey = null;
 
@@ -240,6 +239,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     this.bubbleErrorInfo = bubbleErrorInfo;
     this.oldDeps = checkNotNull(oldDeps);
     this.evaluatorContext = checkNotNull(evaluatorContext);
+    this.valueLeases = evaluatorContext.existingValueLeases(skyKey);
     this.maxTransitiveSourceVersion = maxTransitiveSourceVersion;
     this.previouslyRequestedDepsValues = batchPrefetch(throwIfPreviouslyRequestedDepsUndone);
   }
@@ -881,9 +881,9 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   void doneBuilding() {
     building = false;
-    if (valueLeases != null) {
-      valueLeases.values().forEach(SkyValueReference.Lease::close);
-      valueLeases.clear();
+    if (inErrorBubbling()) {
+      // Error bubbling does not schedule another compute activation for this parent.
+      evaluatorContext.releaseValueLeases(skyKey, valueLeases);
     }
   }
 
@@ -897,7 +897,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   public SkyValue getValueFromReference(SkyValueReference reference) {
     checkActive();
     if (valueLeases == null) {
-      valueLeases = new IdentityHashMap<>();
+      valueLeases = evaluatorContext.valueLeases(skyKey);
     }
     SkyValueReference.Lease existing = valueLeases.get(reference);
     if (existing != null) {
@@ -1093,26 +1093,43 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     // being written now is the same as the data already present in the entry. We detect this case
     // by comparing versions before and after setting the value.
     Version previousVersion = primaryEntry.getVersion();
-    Set<SkyKey> reverseDeps =
-        primaryEntry.setValue(
-            valueWithMetadata, evaluatorContext.getGraphVersion(), maxTransitiveSourceVersion);
-    Version currentVersion = primaryEntry.getVersion();
-    boolean changed = !currentVersion.equals(previousVersion);
+    SkyValue progressValue = value;
+    if (value instanceof SkyValueReference reference) {
+      // The evaluator acquires this lease before publication, while the environment is active.
+      // Observers receive the native typed value; only the graph stores its paging reference.
+      progressValue =
+          checkNotNull(checkNotNull(valueLeases, skyKey).get(reference), skyKey).value();
+    }
+    // A newly DONE node can be rewound into another evaluation generation before this commit's
+    // callbacks return. Detach this generation first, but keep its pins through those callbacks.
+    evaluatorContext.detachValueLeases(skyKey, valueLeases);
+    try {
+      Set<SkyKey> reverseDeps =
+          primaryEntry.setValue(
+              valueWithMetadata, evaluatorContext.getGraphVersion(), maxTransitiveSourceVersion);
+      Version currentVersion = primaryEntry.getVersion();
+      boolean changed = !currentVersion.equals(previousVersion);
 
-    // Tell the receiver that this value was built. If currentVersion.equals(evaluationVersion), it
-    // was evaluated this run, and so was changed. Otherwise, it is less than evaluationVersion, by
-    // the Preconditions check above, and was not actually changed this run -- when it was written
-    // above, its version stayed below this update's version, so its value remains the same.
-    evaluatorContext
-        .getProgressReceiver()
-        .evaluated(
-            skyKey,
-            EvaluationState.get(value, changed),
-            /* newValue= */ changed ? value : null,
-            /* newError= */ changed ? errorInfo : null,
-            temporaryDirectDeps);
-
-    return reverseDeps;
+      // Tell the receiver that this value was built. If currentVersion.equals(evaluationVersion),
+      // it was evaluated this run, and so was changed. Otherwise, it is less than
+      // evaluationVersion,
+      // by the Preconditions check above, and was not actually changed this run -- when it was
+      // written above, its version stayed below this update's version, so its value remains the
+      // same.
+      evaluatorContext
+          .getProgressReceiver()
+          .evaluated(
+              skyKey,
+              EvaluationState.get(value, changed),
+              /* newValue= */ changed ? progressValue : null,
+              /* newError= */ changed ? errorInfo : null,
+              temporaryDirectDeps);
+      return reverseDeps;
+    } finally {
+      if (valueLeases != null) {
+        valueLeases.close();
+      }
+    }
   }
 
   @Nullable

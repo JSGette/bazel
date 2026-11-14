@@ -52,6 +52,13 @@ public interface InMemoryNodeEntry extends NodeEntry {
   @Nullable
   SkyValue toValue();
 
+  /**
+   * Like {@link #toValue}, including the last build's value while dirty, but returns a stored
+   * {@link SkyValueReference} without hydrating it. Metadata is unwrapped.
+   */
+  @Nullable
+  SkyValue toValueNonBlocking();
+
   @Override // Remove InterruptedException.
   @Nullable
   ErrorInfo getErrorInfo();

@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.testutil.TestThread;
@@ -29,6 +30,8 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -106,6 +109,515 @@ public final class SkyValueReferenceTest {
     assertThat(ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking()))
         .isSameInstanceAs(reference);
     assertThat(reference.publications()).isEqualTo(1);
+  }
+
+  @Test
+  public void coldDependencyWorkingSetSurvivesRestartsAndComputeStateDrops(
+      @TestParameter({"2", "3"}) int dependencyCount) throws Exception {
+    SkyKey parent = key("parent");
+    List<SkyKey> leaves = new ArrayList<>();
+    List<SkyKey> helpers = new ArrayList<>();
+    List<StoredReference> references = new ArrayList<>();
+    AtomicReference<ParallelEvaluator> activeEvaluator = new AtomicReference<>();
+    for (int i = 0; i < dependencyCount; i++) {
+      SkyKey leaf = key("leaf-" + i);
+      StoredReference reference = install(leaf);
+      reference.evictAfterLastRelease();
+      reference.evict();
+      leaves.add(leaf);
+      references.add(reference);
+      SkyKey helper = key("restore-" + i);
+      helpers.add(helper);
+      int dependency = i;
+      tester
+          .getOrCreate(helper)
+          .setBuilder(
+              (unused, env) -> {
+                // One evaluator worker: this runs only after the parent has suspended. Dropping
+                // optional compute state must not drop the parent's required decoded working set.
+                activeEvaluator.get().stateCache.invalidateAll();
+                for (int previous = 0; previous < dependency; previous++) {
+                  assertThat(references.get(previous).readers()).isEqualTo(1);
+                }
+                reference.restore();
+                return new StringValue("restored");
+              });
+    }
+    AtomicInteger parentCalls = new AtomicInteger();
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(parentCalls.incrementAndGet()).isAtMost(dependencyCount + 1);
+              env.getState(() -> new Environment.SkyKeyComputeState() {});
+              for (int i = 0; i < dependencyCount; i++) {
+                if (read(env, leaves.get(i)) == null) {
+                  env.getValue(helpers.get(i));
+                  return null;
+                }
+                assertThat(references.get(i).readers()).isEqualTo(1);
+              }
+              return new StringValue("parent");
+            });
+    activeEvaluator.set(evaluator(false));
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(parent, activeEvaluator.get());
+
+    assertThat(result.hasError()).isFalse();
+    assertThat(parentCalls.get()).isEqualTo(dependencyCount + 1);
+    for (StoredReference reference : references) {
+      assertThat(reference.requests()).isEqualTo(1);
+      assertThat(reference.readers()).isEqualTo(0);
+      assertThat(reference.publications()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void sharedColdDiamondMakesBoundedProgressUnderImmediateEviction() throws Exception {
+    SkyKey first = key("first");
+    SkyKey second = key("second");
+    SkyKey left = key("left");
+    SkyKey right = key("right");
+    SkyKey root = key("root");
+    StoredReference firstReference = install(first);
+    StoredReference secondReference = install(second);
+    firstReference.evictAfterLastRelease();
+    secondReference.evictAfterLastRelease();
+    firstReference.evict();
+    secondReference.evict();
+    AtomicInteger calls = new AtomicInteger();
+    for (SkyKey branch : ImmutableList.of(left, right)) {
+      SkyKey firstHelper = key(branch + "-restore-first");
+      SkyKey secondHelper = key(branch + "-restore-second");
+      tester
+          .getOrCreate(firstHelper)
+          .setBuilder(
+              (unused, env) -> {
+                firstReference.restore();
+                return new StringValue("first restored");
+              });
+      tester
+          .getOrCreate(secondHelper)
+          .setBuilder(
+              (unused, env) -> {
+                assertThat(firstReference.readers()).isAtLeast(1);
+                secondReference.restore();
+                return new StringValue("second restored");
+              });
+      tester
+          .getOrCreate(branch)
+          .setBuilder(
+              (unused, env) -> {
+                assertThat(calls.incrementAndGet()).isAtMost(6);
+                if (read(env, first) == null) {
+                  env.getValue(firstHelper);
+                  return null;
+                }
+                if (read(env, second) == null) {
+                  env.getValue(secondHelper);
+                  return null;
+                }
+                return new StringValue("branch");
+              });
+    }
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              SkyframeLookupResult dependencies =
+                  env.getValuesAndExceptions(ImmutableList.of(left, right));
+              return dependencies.get(left) == null || dependencies.get(right) == null
+                  ? null
+                  : new StringValue("diamond");
+            });
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(root, false);
+
+    assertThat(result.get(root)).isEqualTo(new StringValue("diamond"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(firstReference.requests()).isAtMost(2);
+    assertThat(secondReference.requests()).isAtMost(2);
+    assertThat(firstReference.readers()).isEqualTo(0);
+    assertThat(secondReference.readers()).isEqualTo(0);
+    assertThat(firstReference.publications()).isEqualTo(1);
+    assertThat(secondReference.publications()).isEqualTo(1);
+  }
+
+  @Test
+  public void suspendedWorkingSetReleasedWhenAnotherHydrationFails() throws Exception {
+    assertSuspendedWorkingSetReleased(/* interrupt= */ false);
+  }
+
+  @Test
+  public void suspendedWorkingSetReleasedWhenAnotherDependencyInterrupts() throws Exception {
+    assertSuspendedWorkingSetReleased(/* interrupt= */ true);
+  }
+
+  @Test
+  public void resetReleasesPreviousGenerationBeforeRestarting() throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey parent = key("parent");
+    SkyKey helper = key("helper");
+    StoredReference reference = install(leaf);
+    reference.evictAfterLastRelease();
+    tester
+        .getOrCreate(helper)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(reference.readers()).isEqualTo(0);
+              reference.restore();
+              return new StringValue("restored");
+            });
+    AtomicInteger calls = new AtomicInteger();
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              int call = calls.incrementAndGet();
+              assertThat(call).isAtMost(3);
+              if (call == 1) {
+                assertThat(read(env, leaf)).isNotNull();
+                assertThat(reference.readers()).isEqualTo(1);
+                return SkyFunction.Reset.selfOnly(parent);
+              }
+              if (call == 2) {
+                assertThat(reference.readers()).isEqualTo(0);
+              }
+              if (read(env, leaf) == null) {
+                env.getValue(helper);
+                return null;
+              }
+              return new StringValue("after reset");
+            });
+    AtomicInteger resets = new AtomicInteger();
+    ParallelEvaluator evaluator =
+        evaluator(
+            false,
+            (key, others, inconsistency) -> {
+              assertThat(key).isEqualTo(parent);
+              assertThat(inconsistency.name()).isEqualTo("RESET_REQUESTED");
+              resets.incrementAndGet();
+            });
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(parent, evaluator);
+
+    assertThat(result.get(parent)).isEqualTo(new StringValue("after reset"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(resets.get()).isEqualTo(1);
+    assertThat(calls.get()).isEqualTo(3);
+    assertThat(reference.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void commitCallbackReplacementKeepsItsOwnLeaseGeneration() throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey parent = key("parent");
+    SkyKey root = key("root");
+    StoredReference reference = install(leaf);
+    reference.evictAfterLastRelease();
+    AtomicReference<ParallelEvaluator> activeEvaluator = new AtomicReference<>();
+    AtomicReference<ParallelEvaluatorContext.ValueLeaseOwner> original = new AtomicReference<>();
+    AtomicReference<ParallelEvaluatorContext.ValueLeaseOwner> replacement = new AtomicReference<>();
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(read(env, leaf)).isNotNull();
+              original.set(activeEvaluator.get().evaluatorContext.existingValueLeases(parent));
+              return new StringValue("parent");
+            });
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              if (env.getValue(parent) == null) {
+                return null;
+              }
+              ParallelEvaluatorContext context = activeEvaluator.get().evaluatorContext;
+              assertThat(context.existingValueLeases(parent)).isSameInstanceAs(replacement.get());
+              assertThat(reference.readers()).isEqualTo(1);
+              // Delayed cleanup of the old generation must not detach the replacement owner.
+              context.releaseValueLeases(parent, original.get());
+              assertThat(context.existingValueLeases(parent)).isSameInstanceAs(replacement.get());
+              assertThat(reference.readers()).isEqualTo(1);
+              return new StringValue("root");
+            });
+    EvaluationProgressReceiver receiver =
+        new EvaluationProgressReceiver() {
+          @Override
+          public void evaluated(
+              SkyKey key,
+              EvaluationState state,
+              @Nullable SkyValue value,
+              @Nullable ErrorInfo error,
+              @Nullable GroupedDeps deps) {
+            if (!key.equals(parent)) {
+              return;
+            }
+            ParallelEvaluatorContext context = activeEvaluator.get().evaluatorContext;
+            assertThat(context.existingValueLeases(parent)).isNull();
+            assertThat(reference.readers()).isEqualTo(1);
+            // Model a later generation opening its owner during the native commit callback. This
+            // exercises the ownership boundary deterministically, not an actual concurrent rewind.
+            ParallelEvaluatorContext.ValueLeaseOwner reopened = context.valueLeases(parent);
+            assertThat(reopened).isNotSameInstanceAs(original.get());
+            reopened.put(reference, reference.acquireResident());
+            replacement.set(reopened);
+            assertThat(reference.readers()).isEqualTo(2);
+          }
+        };
+    activeEvaluator.set(evaluator(false, GraphInconsistencyReceiver.THROWING, receiver));
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(root, activeEvaluator.get());
+
+    assertThat(result.get(root)).isEqualTo(new StringValue("root"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(reference.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void cachedComputeValueCommitsWithoutRereadAndReleasesBeforeDependentRuns()
+      throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey parent = key("parent");
+    SkyKey helper = key("helper");
+    SkyKey root = key("root");
+    StoredReference reference = install(leaf);
+    reference.evictAfterLastRelease();
+    AtomicReference<ParallelEvaluator> activeEvaluator = new AtomicReference<>();
+    AtomicInteger calls = new AtomicInteger();
+    tester
+        .getOrCreate(helper)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(reference.readers()).isEqualTo(1);
+              return new StringValue("helper");
+            });
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              int call = calls.incrementAndGet();
+              CachedValueState state = env.getState(CachedValueState::new);
+              if (call == 1) {
+                state.value = read(env, leaf);
+                assertThat(state.value).isNotNull();
+                assertThat(env.getValue(helper)).isNull();
+                return null;
+              }
+              assertThat(call).isEqualTo(2);
+              assertThat(state.value).isEqualTo(new StringValue("stored leaf"));
+              assertThat(reference.readers()).isEqualTo(1);
+              // This activation uses the value retained in compute state and does not read any
+              // reference through its fresh environment before committing.
+              assertThat(env.getValue(helper)).isNotNull();
+              return new StringValue("parent");
+            });
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              if (env.getValue(parent) == null) {
+                return null;
+              }
+              assertThat(reference.readers()).isEqualTo(0);
+              assertThat(activeEvaluator.get().evaluatorContext.existingValueLeases(parent))
+                  .isNull();
+              return new StringValue("root");
+            });
+    activeEvaluator.set(evaluator(false));
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(root, activeEvaluator.get());
+
+    assertThat(result.get(root)).isEqualTo(new StringValue("root"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(reference.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void publicationObserverReceivesTypedValueUnderLease(@TestParameter boolean cold)
+      throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey helper = key("helper");
+    SkyKey root = key("root");
+    StringValue payload = new StringValue("typed payload");
+    StoredReference reference = new StoredReference(payload);
+    if (cold) {
+      reference.makeColdBeforePublication();
+    }
+    AtomicInteger computations = new AtomicInteger();
+    tester
+        .getOrCreate(leaf)
+        .setBuilder(
+            (unused, env) -> {
+              computations.incrementAndGet();
+              return reference;
+            });
+    tester
+        .getOrCreate(helper)
+        .setBuilder(
+            (unused, env) -> {
+              if (cold) {
+                ListenableFuture<Void> requested = reference.whenRequested();
+                if (!requested.isDone()) {
+                  // A single-worker executor may schedule this sibling before the cold leaf.
+                  // Yield until that leaf requests hydration instead of depending on FIFO order.
+                  env.dependOnFuture(requested);
+                  return null;
+                }
+                assertThat(reference.publications()).isEqualTo(0);
+                assertThat(reference.requests()).isEqualTo(1);
+                reference.restore();
+              }
+              return new StringValue("helper");
+            });
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              env.getValuesAndExceptions(ImmutableList.of(leaf, helper));
+              if (read(env, leaf) == null || env.getValue(helper) == null) {
+                return null;
+              }
+              return new StringValue("root");
+            });
+    AtomicInteger callbacks = new AtomicInteger();
+    EvaluationProgressReceiver receiver =
+        new EvaluationProgressReceiver() {
+          @Override
+          public void evaluated(
+              SkyKey key,
+              EvaluationState state,
+              @Nullable SkyValue value,
+              @Nullable ErrorInfo error,
+              @Nullable GroupedDeps deps) {
+            if (key.equals(leaf)) {
+              assertThat(value).isSameInstanceAs(payload);
+              assertThat(reference.publications()).isEqualTo(1);
+              assertThat(reference.readers()).isEqualTo(1);
+              callbacks.incrementAndGet();
+            }
+          }
+        };
+
+    EvaluationResult<SkyValue> result =
+        evalWithDeadline(root, evaluator(false, GraphInconsistencyReceiver.THROWING, receiver));
+
+    assertThat(result.get(root)).isEqualTo(new StringValue("root"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(computations.get()).isEqualTo(cold ? 2 : 1);
+    assertThat(callbacks.get()).isEqualTo(1);
+    assertThat(reference.readers()).isEqualTo(0);
+    assertThat(
+            ValueWithMetadata.justValue(
+                graph
+                    .get(null, QueryableGraph.Reason.OTHER, leaf)
+                    .getValueMaybeWithMetadataNonBlocking()))
+        .isSameInstanceAs(reference);
+  }
+
+  @Test
+  public void uncheckedInitialEnqueueFailureJoinsWorkerBeforeReleasingItsLease() throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey firstRoot = key("first-root");
+    SkyKey secondRoot = key("second-root");
+    StoredReference reference = install(leaf);
+    CountDownLatch acquired = new CountDownLatch(1);
+    CountDownLatch allowExit = new CountDownLatch(1);
+    CountDownLatch workerExited = new CountDownLatch(1);
+    RuntimeException failure = new IllegalStateException("initial enqueue callback failed");
+    tester
+        .getOrCreate(firstRoot)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(read(env, leaf)).isNotNull();
+              acquired.countDown();
+              try {
+                allowExit.await();
+                return new StringValue("unexpected completion");
+              } finally {
+                try {
+                  assertThat(reference.readers()).isEqualTo(1);
+                } finally {
+                  workerExited.countDown();
+                }
+              }
+            });
+    tester.set(secondRoot, new StringValue("never started"));
+    EvaluationProgressReceiver receiver =
+        new EvaluationProgressReceiver() {
+          @Override
+          public void enqueueing(SkyKey key) {
+            if (key.equals(secondRoot)) {
+              assertThat(Uninterruptibles.awaitUninterruptibly(acquired, 30, TimeUnit.SECONDS))
+                  .isTrue();
+              throw failure;
+            }
+          }
+        };
+    ParallelEvaluator evaluator = evaluator(false, GraphInconsistencyReceiver.THROWING, receiver);
+
+    try {
+      assertThat(
+              assertThrows(
+                  RuntimeException.class,
+                  () -> evaluator.eval(ImmutableList.of(firstRoot, secondRoot))))
+          .isSameInstanceAs(failure);
+      assertThat(workerExited.getCount()).isEqualTo(0);
+      assertThat(reference.readers()).isEqualTo(0);
+    } finally {
+      allowExit.countDown();
+      try {
+        evaluator.evaluatorContext.getVisitor().waitForCompletion();
+      } catch (InterruptedException | SchedulerException expectedAbort) {
+        // Preserve the regression's cleanup even when exercised against an unfixed evaluator.
+      }
+      Thread.interrupted();
+    }
+  }
+
+  private void assertSuspendedWorkingSetReleased(boolean interrupt) throws Exception {
+    SkyKey first = key("first");
+    SkyKey second = key("second");
+    SkyKey parent = key("parent");
+    SkyKey helper = key("helper");
+    StoredReference firstReference = install(first);
+    StoredReference secondReference = install(second);
+    firstReference.evictAfterLastRelease();
+    secondReference.evict();
+    tester
+        .getOrCreate(helper)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(firstReference.readers()).isEqualTo(1);
+              if (interrupt) {
+                throw new InterruptedException("interrupt a suspended working set");
+              }
+              secondReference.fail(new IOException("fail a suspended working set"));
+              return new StringValue("helper");
+            });
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(read(env, first)).isNotNull();
+              if (read(env, second) == null) {
+                env.getValue(helper);
+                return null;
+              }
+              return new StringValue("unexpected success");
+            });
+
+    if (interrupt) {
+      assertThrows(
+          InterruptedException.class, () -> evaluator(false).eval(ImmutableList.of(parent)));
+    } else {
+      assertThat(evalWithDeadline(parent, true).getCatastrophe())
+          .isInstanceOf(SkyValueReference.ReadFailureException.class);
+    }
+    assertThat(firstReference.readers()).isEqualTo(0);
+    assertThat(secondReference.readers()).isEqualTo(0);
   }
 
   @Test
@@ -417,6 +929,18 @@ public final class SkyValueReferenceTest {
   }
 
   private ParallelEvaluator evaluator(boolean keepGoing) {
+    return evaluator(keepGoing, GraphInconsistencyReceiver.THROWING);
+  }
+
+  private ParallelEvaluator evaluator(
+      boolean keepGoing, GraphInconsistencyReceiver inconsistencyReceiver) {
+    return evaluator(keepGoing, inconsistencyReceiver, EvaluationProgressReceiver.NULL);
+  }
+
+  private ParallelEvaluator evaluator(
+      boolean keepGoing,
+      GraphInconsistencyReceiver inconsistencyReceiver,
+      EvaluationProgressReceiver progressReceiver) {
     return new ParallelEvaluator(
         graph,
         IntVersion.of(version++),
@@ -426,8 +950,8 @@ public final class SkyValueReferenceTest {
         new EmittedEventState(),
         EventFilter.FULL_STORAGE,
         ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
-        new DirtyAndInflightTrackingProgressReceiver(EvaluationProgressReceiver.NULL),
-        GraphInconsistencyReceiver.THROWING,
+        new DirtyAndInflightTrackingProgressReceiver(progressReceiver),
+        inconsistencyReceiver,
         AbstractQueueVisitor.create(
             "reference-test", 1, ParallelEvaluatorErrorClassifier.instance()),
         new SimpleCycleDetector(true),
@@ -437,9 +961,13 @@ public final class SkyValueReferenceTest {
 
   private EvaluationResult<SkyValue> evalWithDeadline(SkyKey key, boolean keepGoing)
       throws Exception {
+    return evalWithDeadline(key, evaluator(keepGoing));
+  }
+
+  private EvaluationResult<SkyValue> evalWithDeadline(SkyKey key, ParallelEvaluator evaluator)
+      throws Exception {
     AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
-    TestThread thread =
-        new TestThread(() -> result.set(evaluator(keepGoing).eval(ImmutableList.of(key))));
+    TestThread thread = new TestThread(() -> result.set(evaluator.eval(ImmutableList.of(key))));
     thread.start();
     try {
       thread.joinAndAssertState(30_000);
@@ -458,13 +986,19 @@ public final class SkyValueReferenceTest {
     }
   }
 
+  private static final class CachedValueState implements Environment.SkyKeyComputeState {
+    @Nullable SkyValue value;
+  }
+
   private static final class StoredReference implements SkyValueReference {
     private final SkyValue payload;
     private boolean resident = true;
+    private boolean evictAfterLastRelease;
     private int readers;
     private int requests;
     private int publications;
     private SettableFuture<Void> ready = SettableFuture.create();
+    private final SettableFuture<Void> requestObserved = SettableFuture.create();
     private final CountDownLatch requested = new CountDownLatch(1);
 
     StoredReference(SkyValue payload) {
@@ -475,6 +1009,17 @@ public final class SkyValueReferenceTest {
     synchronized void evict() {
       assertThat(readers).isEqualTo(0);
       assertThat(publications).isEqualTo(1);
+      resident = false;
+      ready = SettableFuture.create();
+    }
+
+    synchronized void evictAfterLastRelease() {
+      evictAfterLastRelease = true;
+    }
+
+    synchronized void makeColdBeforePublication() {
+      assertThat(publications).isEqualTo(0);
+      assertThat(readers).isEqualTo(0);
       resident = false;
       ready = SettableFuture.create();
     }
@@ -508,6 +1053,10 @@ public final class SkyValueReferenceTest {
       assertThat(requested.await(30, TimeUnit.SECONDS)).isTrue();
     }
 
+    ListenableFuture<Void> whenRequested() {
+      return Futures.nonCancellationPropagating(requestObserved);
+    }
+
     synchronized boolean hydrationCancelled() {
       return ready.isCancelled();
     }
@@ -532,6 +1081,9 @@ public final class SkyValueReferenceTest {
             if (!closed) {
               readers--;
               closed = true;
+              if (readers == 0 && evictAfterLastRelease) {
+                evict();
+              }
             }
           }
         }
@@ -542,6 +1094,7 @@ public final class SkyValueReferenceTest {
     public synchronized ListenableFuture<Void> requestResident() {
       requests++;
       requested.countDown();
+      requestObserved.set(null);
       return Futures.nonCancellationPropagating(ready);
     }
 

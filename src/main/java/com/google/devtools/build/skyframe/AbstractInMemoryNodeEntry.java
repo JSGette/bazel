@@ -146,6 +146,12 @@ abstract class AbstractInMemoryNodeEntry<D extends DirtyBuildingState>
   @Override
   @Nullable
   public final SkyValue toValue() {
+    return ValueWithMetadata.resolveReferences(toValueNonBlocking());
+  }
+
+  @Override
+  @Nullable
+  public final SkyValue toValueNonBlocking() {
     SkyValue lastBuildValue = value;
     if (lastBuildValue == null) {
       synchronized (this) {
@@ -163,9 +169,7 @@ abstract class AbstractInMemoryNodeEntry<D extends DirtyBuildingState>
       }
     }
 
-    return lastBuildValue != null
-        ? ValueWithMetadata.justValue(ValueWithMetadata.resolveReferences(lastBuildValue))
-        : null;
+    return lastBuildValue != null ? ValueWithMetadata.justValue(lastBuildValue) : null;
   }
 
   @Override

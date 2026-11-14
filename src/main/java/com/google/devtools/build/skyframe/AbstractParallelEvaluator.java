@@ -547,6 +547,12 @@ abstract class AbstractParallelEvaluator {
           try {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMPUTE);
             value = skyFunction.compute(skyKey, env);
+            if (value instanceof SkyValueReference reference
+                && env.getValueFromReference(reference) == null) {
+              // Publication enables eviction. Pin the typed result before publishing the graph
+              // reference, and suspend through the normal external-dependency path if cold.
+              value = null;
+            }
             env.throwIfReferenceUnavailable();
           } finally {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMPUTE);
@@ -1025,6 +1031,7 @@ abstract class AbstractParallelEvaluator {
   }
 
   private void resetEntry(SkyKey key, NodeEntry entry) {
+    evaluatorContext.releaseValueLeases(key, evaluatorContext.existingValueLeases(key));
     evaluatorContext
         .getGraphInconsistencyReceiver()
         .noteInconsistencyAndMaybeThrow(key, /* otherKeys= */ null, Inconsistency.RESET_REQUESTED);
