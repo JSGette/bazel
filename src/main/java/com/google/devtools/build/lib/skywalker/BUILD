@@ -11,6 +11,37 @@ filegroup(
 )
 
 java_library(
+    name = "native_configuration_graph_codec",
+    srcs = ["NativeConfigurationGraphCodec.java"],
+    deps = [
+        ":native_action_environment_codec",
+        ":native_analysis_object_codecs",
+        ":native_android_configuration_codec",
+        ":native_apple_configuration_codec",
+        ":native_build_configuration_value_codec",
+        ":native_build_option_details_codec",
+        ":native_build_options_codec",
+        ":native_configuration_auxiliary_codecs",
+        ":native_configuration_fragments_codec",
+        ":native_cpp_configuration_codec",
+        ":native_java_configuration_codec",
+        ":native_platform_configuration_codec",
+        ":native_proto_configuration_codec",
+        ":native_shell_and_coverage_fragment_codecs",
+        ":native_starlark_configuration_codecs",
+        ":native_test_configuration_codec",
+        "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment_options",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+    ],
+)
+
+java_library(
     name = "native_starlark_configuration_codecs",
     srcs = ["NativeStarlarkConfigurationCodecs.java"],
     deps = [
