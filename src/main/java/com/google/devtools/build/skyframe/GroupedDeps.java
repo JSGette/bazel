@@ -40,6 +40,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.checkerframework.framework.qual.DefaultQualifierInHierarchy;
 import org.checkerframework.framework.qual.LiteralKind;
 import org.checkerframework.framework.qual.QualifierForLiterals;
@@ -679,6 +680,13 @@ public class GroupedDeps implements Iterable<List<SkyKey>> {
         }
       }
       return null;
+    }
+
+    /** Returns the admitted representative without scanning groups or copying semantic keys. */
+    @Nullable
+    SkyKey storedKey(SkyKey key) {
+      Member member = find(key);
+      return member == null ? null : member.key;
     }
 
     @Override

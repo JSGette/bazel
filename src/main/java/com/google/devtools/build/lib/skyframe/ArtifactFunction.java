@@ -90,7 +90,20 @@ public final class ArtifactFunction implements SkyFunction {
       this.detailedExitCode = DetailedExitCode.of(failureDetail);
     }
 
-    DetailedExitCode getDetailedExitCode() {
+    private MissingArtifactValue(FailureDetail failureDetail) {
+      Preconditions.checkArgument(
+          failureDetail.hasExecution()
+              && failureDetail.getExecution().getCode() == Code.SOURCE_INPUT_MISSING,
+          "Not a missing source artifact diagnostic");
+      this.detailedExitCode = DetailedExitCode.of(failureDetail);
+    }
+
+    /** Reconstructs the original diagnostic without consulting the artifact or filesystem. */
+    public static MissingArtifactValue fromFailureDetail(FailureDetail failureDetail) {
+      return new MissingArtifactValue(failureDetail);
+    }
+
+    public DetailedExitCode getDetailedExitCode() {
       return detailedExitCode;
     }
 

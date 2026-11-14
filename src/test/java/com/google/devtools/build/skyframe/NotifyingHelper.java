@@ -19,6 +19,7 @@ import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.errorprone.annotations.ForOverride;
@@ -74,6 +75,13 @@ public class NotifyingHelper {
     NotifyingProcessableGraph(ProcessableGraph delegate, NotifyingHelper notifyingHelper) {
       this.delegate = delegate;
       this.notifyingHelper = notifyingHelper;
+    }
+
+    @Nullable
+    @Override
+    public ListenableFuture<? extends ValuePublication> prepareValueForPublication(
+        SkyKey key, SkyValueReference reference) {
+      return delegate.prepareValueForPublication(key, reference);
     }
 
     @Nullable

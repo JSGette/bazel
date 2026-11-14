@@ -91,6 +91,21 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual({r["alpha"] for r in result["comparisons"]}, {0.025})
         self.assertTrue(all(r["high"] <= 1.05 for r in result["comparisons"]))
 
+    def test_observer_mode_and_native_log_scope_are_frozen(self):
+        self.registration["config"].update(observer_mode="cgroup-placement",
+            observer_stop="inherited-pipe", observer_interval_seconds=0.25,
+            observed_logs=["execution.json"])
+        q.validate_registration(self.registration)
+        for row in self.rows:
+            row.update(registration_sha256=q.json_digest(self.registration),
+                       observer_mode="cgroup-placement")
+        self.assertEqual(q.assess(self.registration, self.rows)["status"], "PASS")
+        self.rows[0]["observer_mode"] = "process-pss"
+        self.hold()
+        self.registration["config"]["observed_logs"] = []
+        with self.assertRaisesRegex(ValueError, "logging scope changed"):
+            q.validate_registration(self.registration)
+
     def test_clear_overhead_regression_fails(self):
         result = q.assess(self.registration, evidence(self.registration, ratio=1.1))
         self.assertEqual(result["status"], "FAIL")

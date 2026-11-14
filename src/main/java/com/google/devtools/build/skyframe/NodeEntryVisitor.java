@@ -223,6 +223,32 @@ class NodeEntryVisitor {
     quiescingExecutor.dependOnFuture(future);
   }
 
+  /** Wakes a suspended commit only while its original lease generation remains authoritative. */
+  void registerValuePublication(ListenableFuture<?> ready, Runnable signalCurrentGeneration)
+      throws InterruptedException {
+    ListenableFuture<?> wake =
+        Futures.whenAllComplete(ready)
+            .run(
+                () -> {
+                  try {
+                    signalCurrentGeneration.run();
+                  } catch (RuntimeException | Error failure) {
+                    // Future listeners capture exceptions. The executor's readiness tracking
+                    // does not inspect them, so explicitly deliver this failure to its workers.
+                    preventNewEvaluations();
+                    if (failure instanceof RuntimeException crash) {
+                      noteCrash(crash);
+                    }
+                    quiescingExecutor.execute(
+                        () -> {
+                          throw failure;
+                        });
+                  }
+                },
+                MoreExecutors.directExecutor());
+    quiescingExecutor.dependOnFuture(wake);
+  }
+
   /**
    * Returns whether any new evaluations should be prevented.
    *

@@ -30,6 +30,7 @@ import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.graph.ImmutableGraph;
 import com.google.common.graph.Traverser;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
@@ -48,6 +49,7 @@ import com.google.devtools.build.skyframe.NodeEntry.DependencyState;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.devtools.build.skyframe.NodeEntry.LifecycleState;
 import com.google.devtools.build.skyframe.NodeEntry.NodeValueAndRdepsToSignal;
+import com.google.devtools.build.skyframe.ParallelEvaluatorContext.PendingValuePublication;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import com.google.devtools.build.skyframe.SkyFunction.Reset;
@@ -59,6 +61,8 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
@@ -123,7 +127,8 @@ abstract class AbstractParallelEvaluator {
       GraphInconsistencyReceiver graphInconsistencyReceiver,
       QuiescingExecutor executor,
       CycleDetector cycleDetector,
-      Predicate<SkyKey> keepGoing) {
+      Predicate<SkyKey> keepGoing,
+      ParallelEvaluatorContext.ValueLeaseRetirement valueLeaseRetirement) {
     this.graph = graph;
     this.cycleDetector = cycleDetector;
     this.evaluatorContext =
@@ -141,7 +146,8 @@ abstract class AbstractParallelEvaluator {
             executor,
             () -> new NodeEntryVisitor(executor, progressReceiver, Evaluate::new, stateCache),
             stateCache,
-            keepGoing);
+            keepGoing,
+            valueLeaseRetirement);
   }
 
   /**
@@ -504,6 +510,14 @@ abstract class AbstractParallelEvaluator {
           evaluatorContext.getProgressReceiver().removeFromInflight(skyKey);
           return;
         }
+        var publicationOwner = evaluatorContext.existingValueLeases(skyKey);
+        PendingValuePublication publication =
+            publicationOwner == null ? null : publicationOwner.publication();
+        if (publication != null) {
+          env = publication.environment;
+          resumeValuePublication(publication, nodeEntry);
+          return;
+        }
         try {
           evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.CHECK_DIRTY);
           if (maybeHandleDirtyNode(nodeEntry) == DirtyOutcome.ALREADY_PROCESSED) {
@@ -717,6 +731,7 @@ abstract class AbstractParallelEvaluator {
               nodeEntry);
 
           stateCache.invalidate(skyKey);
+          publication = null;
           try {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
             if (maybeHandleRegisteringNewlyDiscoveredDepsForDoneEntry(
@@ -725,14 +740,33 @@ abstract class AbstractParallelEvaluator {
               // This node will be signalled again, and so we should return.
               return;
             }
-            env.setValue(value);
-            Set<SkyKey> reverseDeps =
-                env.commitAndGetParents(nodeEntry, /* expectDoneDeps= */ true);
-            evaluatorContext.signalParentsAndEnqueueIfReady(
-                skyKey, reverseDeps, nodeEntry.getVersion());
-            evaluatorContext.clearNodeDepth(skyKey);
+            if (value instanceof SkyValueReference reference) {
+              var ready = graph.prepareValueForPublication(skyKey, reference);
+              if (ready != null) {
+                publication = env.prepareValuePublication(nodeEntry, reference, ready);
+              }
+            }
+            if (publication == null) {
+              env.setValue(value);
+              commitValue(env, nodeEntry);
+            }
           } finally {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
+          }
+          if (publication != null) {
+            if (publication.ready.isDone()) {
+              resumeValuePublication(publication, nodeEntry);
+            } else {
+              // Preserve the completed environment instead of repeating SkyFunction.compute.
+              // End this COMMIT activity before a ready callback can start the continuation.
+              nodeEntry.addExternalDep();
+              var owner = checkNotNull(evaluatorContext.existingValueLeases(skyKey));
+              evaluatorContext
+                  .getVisitor()
+                  .registerValuePublication(
+                      publication.ready,
+                      () -> evaluatorContext.signalValuePublication(skyKey, nodeEntry, owner));
+            }
           }
           return;
         }
@@ -934,6 +968,108 @@ abstract class AbstractParallelEvaluator {
       }
     }
 
+    private void commitValue(SkyFunctionEnvironment env, NodeEntry entry)
+        throws InterruptedException {
+      Set<SkyKey> reverseDeps = env.commitAndGetParents(entry, /* expectDoneDeps= */ true);
+      evaluatorContext.signalParentsAndEnqueueIfReady(skyKey, reverseDeps, entry.getVersion());
+      evaluatorContext.clearNodeDepth(skyKey);
+    }
+
+    private void resumeValuePublication(PendingValuePublication publication, NodeEntry entry)
+        throws InterruptedException {
+      if (!publication.ready.isDone()) {
+        // Partial reevaluation may receive another already-queued signal while preparation waits.
+        return;
+      }
+      ProcessableGraph.ValuePublication prepared;
+      try {
+        prepared = Futures.getDone(publication.ready);
+        if (prepared == null) {
+          throw new IOException("Graph preparation returned no publication");
+        }
+      } catch (ExecutionException | CancellationException | IOException e) {
+        abortValuePublication(publication, e instanceof ExecutionException ? e.getCause() : e);
+        return;
+      }
+
+      try {
+        publication.environment.setPreparedValue(publication.original, prepared.value());
+      } catch (IOException | SkyValueReference.UnavailableException e) {
+        abortValuePublication(publication, e);
+        return;
+      }
+      var guard =
+          new SkyFunctionEnvironment.CommitGuard() {
+            private boolean acquired;
+
+            @Override
+            public boolean acquire() throws InterruptedException {
+              // A child can be rewound and finish again at the same graph version during this wait.
+              // The mutation gate validates the epoch atomically with publication admission.
+              if (!publication.environment.lockPublicationAfterRewinding()) {
+                return false;
+              }
+              acquired = true;
+              Collection<SkyKey> dependencies =
+                  entry.getTemporaryDirectDeps().getAllElementsAsIterable();
+              NodeBatch children = graph.getBatch(skyKey, Reason.DEP_REQUESTED, dependencies);
+              for (SkyKey dependency : dependencies) {
+                NodeEntry child = children.get(dependency);
+                if (child == null || !child.isDone()) {
+                  close();
+                  return false;
+                }
+              }
+              return true;
+            }
+
+            @Override
+            public void close() {
+              if (acquired) {
+                acquired = false;
+                evaluatorContext.unlockPublication();
+              }
+            }
+          };
+      try {
+        evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
+        Set<SkyKey> reverseDeps =
+            publication.environment.commitAndGetParents(entry, /* expectDoneDeps= */ true, guard);
+        if (reverseDeps == null) {
+          handleUndonePreviouslyRequestedDep(entry);
+          return;
+        }
+        evaluatorContext.signalParentsAndEnqueueIfReady(skyKey, reverseDeps, entry.getVersion());
+        evaluatorContext.clearNodeDepth(skyKey);
+      } finally {
+        guard.close();
+        evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
+      }
+    }
+
+    private void abortValuePublication(PendingValuePublication publication, Throwable cause)
+        throws InterruptedException {
+      if (!evaluatorContext.getVisitor().preventNewEvaluations()) {
+        return;
+      }
+      ErrorInfo error =
+          ErrorInfo.fromException(
+              new ReifiedSkyFunctionException(new ValuePublicationException(cause)),
+              /* isTransitivelyTransient= */ true);
+      NestedSet<Reportable> events =
+          publication.environment.reportEventsAndGetEventsToStore(
+              publication.entry, /* expectDoneDeps= */ false);
+      if (evaluatorContext.hasInvocationController()) {
+        SkyKey root = evaluatorContext.abortInvocationController(error);
+        throw SchedulerException.ofError(error, root, ImmutableSet.of());
+      }
+      // Backing-store failure cannot safely be committed as an ordinary graph value. Bubble a
+      // specifically tagged unfinished leaf only after evaluator workers have quiesced.
+      evaluatorContext.abortValuePublication(skyKey, ValueWithMetadata.error(error, events));
+      throw SchedulerException.ofError(
+          error, skyKey, ImmutableSet.copyOf(publication.entry.getInProgressReverseDeps()));
+    }
+
     private void handleUndonePreviouslyRequestedDep(NodeEntry nodeEntry) {
       // If a previously requested dep is no longer done, restart this node from scratch.
       stateCache.invalidate(skyKey);
@@ -972,6 +1108,17 @@ abstract class AbstractParallelEvaluator {
     }
 
     private static final int MAX_REVERSEDEP_DUMP_LENGTH = 1000;
+  }
+
+  private static final class ValuePublicationException extends SkyFunctionException {
+    ValuePublicationException(Throwable cause) {
+      super(new IOException("Graph value publication failed", cause), Transience.TRANSIENT);
+    }
+
+    @Override
+    public boolean isCatastrophic() {
+      return true;
+    }
   }
 
   protected void replay(NestedSet<Reportable> transitiveEvents) {
@@ -1014,6 +1161,16 @@ abstract class AbstractParallelEvaluator {
   // When FN next evaluates, it requests R1, and because R1 is done, R2 is not scheduled for
   // evaluation, contrary to FN's expectations.
   private void dirtyRewindGraphAndResetEntry(SkyKey key, NodeEntry entry, Reset restart)
+      throws InterruptedException {
+    evaluatorContext.beginPublicationRewind();
+    try {
+      dirtyRewindGraphAndResetEntryInternal(key, entry, restart);
+    } finally {
+      evaluatorContext.endPublicationRewind();
+    }
+  }
+
+  private void dirtyRewindGraphAndResetEntryInternal(SkyKey key, NodeEntry entry, Reset restart)
       throws InterruptedException {
     ImmutableGraph<SkyKey> rewindGraph = restart.rewindGraph();
     checkState(

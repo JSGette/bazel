@@ -87,6 +87,11 @@ public abstract class PackageLookupValue implements SkyValue {
     return new InvalidNamePackageLookupValue(errorMsg);
   }
 
+  /** Reconstructs a failed repository lookup without performing repository resolution. */
+  public static PackageLookupValue repositoryNotFound(RepositoryName repository, String reason) {
+    return new NoRepositoryPackageLookupValue(repository, reason);
+  }
+
   /**
    * For a successful package lookup, returns the root (package path entry) that the package resides
    * in.
@@ -342,6 +347,14 @@ public abstract class PackageLookupValue implements SkyValue {
     NoRepositoryPackageLookupValue(RepositoryName repositoryName, String reason) {
       this.repositoryName = repositoryName;
       this.reason = reason;
+    }
+
+    public RepositoryName getRepositoryName() {
+      return repositoryName;
+    }
+
+    public String getReason() {
+      return reason;
     }
 
     @Override

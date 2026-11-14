@@ -199,6 +199,92 @@ class UngatedRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "identity changed"):
                 cohort.discover_actions(self.root)
 
+    def sample_fixture(self):
+        cohort = self.root / "sample-cohort"
+        paths = [cohort, cohort / "control", cohort / "observer", cohort / "launcher",
+                 cohort / "blaze_7_spawns.slice",
+                 cohort / "blaze_7_spawns.slice/sandbox_1.scope",
+                 cohort / "blaze_7_spawns.slice/skywalker_m0_counter_retention"]
+        for path in paths:
+            path.mkdir(parents=True, exist_ok=True)
+            for name, value in {"cpu.stat": "usage_usec 123\n", "memory.current": "100",
+                                "memory.peak": "200", "cgroup.events": "populated 0\n",
+                                "cgroup.procs": ""}.items():
+                (path / name).write_text(value)
+        (cohort / "control/cgroup.procs").write_text("42\n")
+        return cohort
+
+    def sample(self, cohort, record):
+        with mock.patch.object(runner.native, "relative_cgroup", return_value="/owned"), \
+                mock.patch.object(runner, "placement_record", return_value=record):
+            return runner.cgroup_sample(cohort, cohort.stat().st_ino)
+
+    def test_coarse_sampler_checks_only_owned_cgroups_and_handles_launch_migration(self):
+        cohort = self.sample_fixture()
+        record = {"pid": 42, "parent_pid": 7, "start_ticks": 123,
+                  "placement": "0::/owned/blaze_7_spawns.slice/sandbox_1.scope\n"}
+        with mock.patch.object(runner.benchmark, "process_sample") as global_census:
+            sample = self.sample(cohort, record)
+        global_census.assert_not_called()
+        self.assertEqual(len(sample["cgroups"]), 7)
+        self.assertFalse(sample["pss_collected"])
+        self.assertTrue(sample["processes"][0]["straddled_placement_change"])
+        self.assertEqual(sample["processes"][0]["role"], "actions")
+
+    def test_coarse_sampler_rejects_escape_and_unknown_cgroup(self):
+        cohort = self.sample_fixture()
+        with self.assertRaisesRegex(ValueError, "escaped cohort"):
+            self.sample(cohort, {"placement": "0::/foreign/control\n"})
+        (cohort / "unclassified").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected cgroup"):
+            self.sample(cohort, {"placement": "0::/owned/control\n"})
+
+    def test_short_lived_process_exit_is_explicit_not_fake_cpu_accounting(self):
+        cohort = self.sample_fixture()
+        with mock.patch.object(runner.native, "relative_cgroup", return_value="/owned"), \
+                mock.patch.object(runner, "placement_record", side_effect=ProcessLookupError):
+            sample = runner.cgroup_sample(cohort, cohort.stat().st_ino)
+        self.assertEqual(sample["exited_before_read"], 1)
+        self.assertEqual(sample["processes"], [])
+        self.assertEqual(sample["cgroups"][0]["cpu"], {"usage_usec": 123})
+
+    def test_placement_record_needs_no_cmdline_pss_or_global_proc_scan(self):
+        proc = self.root / "proc/42"
+        proc.mkdir(parents=True)
+        fields = ["0"] * 20
+        fields[1], fields[19] = "7", "123"
+        stat = "42 (fixture worker) " + " ".join(fields)
+        (proc / "stat").write_text(stat)
+        (proc / "cgroup").write_text("0::/owned/control\n")
+        self.assertEqual(runner.placement_record(42, proc.parent)["start_ticks"], 123)
+        changed = stat.rsplit(" ", 1)[0] + " 456"
+        with mock.patch.object(Path, "read_text", side_effect=[stat, "0::/owned/control\n", changed]):
+            with self.assertRaisesRegex(ValueError, "PID identity changed"):
+                runner.placement_record(42, proc.parent)
+
+    def test_coarse_observer_excludes_pss_and_pipe_avoids_interval_tail(self):
+        with mock.patch.object(runner, "cgroup_sample", return_value={"pss_collected": False}), \
+                mock.patch.object(runner.benchmark, "process_sample") as pss, \
+                mock.patch.object(runner, "wait_for_observer_stop", return_value=True):
+            runner.observer(self.root, self.root, 0.25, "cgroup-placement", 99)
+        pss.assert_not_called()
+        self.assertEqual(len((self.root / "observer-samples.jsonl").read_text().splitlines()), 1)
+        with mock.patch.object(runner.select, "select", return_value=([99], [], [])), \
+                mock.patch.object(runner.os, "read", return_value=b"1") as read, \
+                mock.patch.object(runner.time, "sleep") as sleep:
+            self.assertTrue(runner.wait_for_observer_stop(99, 0.25))
+        read.assert_called_once_with(99, 1)
+        sleep.assert_not_called()
+
+    def test_coarse_mode_keeps_execution_oracle_and_omits_only_unused_bep(self):
+        argv = ["bazel", "build", "--execution_log_json_file=e", "--build_event_json_file=b", "--", "//:a"]
+        self.assertEqual(runner.instrumentation_argv(argv, "observed", "cgroup-placement"),
+                         ["bazel", "build", "--execution_log_json_file=e", "--", "//:a"])
+        self.assertEqual(runner.instrumentation_argv(argv, "observed", "process-pss"), argv)
+        self.assertEqual(runner.instrumentation_argv(argv, "boundary_only", "cgroup-placement"),
+                         ["bazel", "build", "--", "//:a"])
+        self.assertEqual(runner.observed_logs("cgroup-placement"), ["execution.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

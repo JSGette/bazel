@@ -7,15 +7,21 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
+import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.BuildFileName;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
+import com.google.devtools.build.lib.skyframe.ContainingPackageLookupFunction;
+import com.google.devtools.build.lib.skyframe.ContainingPackageLookupValue;
 import com.google.devtools.build.lib.skyframe.DirectoryListingFunction;
 import com.google.devtools.build.lib.skyframe.DirectoryListingStateFunction;
 import com.google.devtools.build.lib.skyframe.DirectoryListingStateValue;
@@ -23,6 +29,10 @@ import com.google.devtools.build.lib.skyframe.DirectoryListingValue;
 import com.google.devtools.build.lib.skyframe.ExternalFilesHelper;
 import com.google.devtools.build.lib.skyframe.FileFunction;
 import com.google.devtools.build.lib.skyframe.FileStateFunction;
+import com.google.devtools.build.lib.skyframe.IgnoredSubdirectoriesValue;
+import com.google.devtools.build.lib.skyframe.PackageLookupFunction;
+import com.google.devtools.build.lib.skyframe.PackageLookupValue;
+import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Dirent;
@@ -71,6 +81,267 @@ public final class NativeGraphMetadataCodecTest {
   private final UUID epoch = UUID.randomUUID();
   private final NativeGraphMetadataCodec codec = new NativeGraphMetadataCodec(fs, epoch, 65536);
   private final Root root = Root.fromPath(fs.getPath("/workspace"));
+
+  @Test
+  public void packageLookupRecordsPreserveRootsPriorityAbsenceAndDiagnostics() throws Exception {
+    var repositories =
+        List.of(
+            RepositoryName.MAIN,
+            RepositoryName.create("dep+1"),
+            RepositoryName.create("unseen")
+                .toNonVisible(RepositoryName.MAIN, "; did you mean 'seen'?"),
+            RepositoryName.create("unseen").toNonVisible(RepositoryName.create("consumer+"), ""));
+    for (RepositoryName repo : repositories) {
+      var pkg = PackageIdentifier.create(repo, PathFragment.create("a/ß-文件"));
+      for (SkyKey key :
+          List.of(
+              PackageLookupValue.key(pkg),
+              ContainingPackageLookupValue.key(pkg),
+              IgnoredSubdirectoriesValue.key(repo))) {
+        assertThat(codec.decodeKey(codec.encodeKey(key, 4096))).isEqualTo(key);
+      }
+      var failure = PackageLookupValue.repositoryNotFound(repo, "lookup failed: original reason");
+      var restored =
+          (PackageLookupValue.NoRepositoryPackageLookupValue)
+              codec.decodeValue(codec.encodeValue(failure, 4096));
+      assertThat(restored.getRepositoryName()).isEqualTo(repo);
+      assertThat(restored.getReason()).isEqualTo("lookup failed: original reason");
+      assertThat(restored.getErrorMsg()).isEqualTo(failure.getErrorMsg());
+    }
+    for (BuildFileName name : BuildFileName.values()) {
+      for (Root packageRoot : List.of(root, Root.absoluteRoot(fs))) {
+        var value = PackageLookupValue.success(packageRoot, name);
+        var restored = (PackageLookupValue) codec.decodeValue(codec.encodeValue(value, 4096));
+        assertThat(restored).isEqualTo(value);
+        assertThat(restored.getClass()).isSameInstanceAs(value.getClass());
+      }
+    }
+    for (SkyValue value :
+        List.of(
+            PackageLookupValue.NO_BUILD_FILE_VALUE,
+            PackageLookupValue.DELETED_PACKAGE_VALUE,
+            PackageLookupValue.DELETED_BY_BAZELIGNORE_VALUE,
+            PackageLookupValue.DELETED_BY_REPO_BAZEL_VALUE,
+            ContainingPackageLookupValue.NONE)) {
+      assertThat(codec.decodeValue(codec.encodeValue(value, 4096))).isSameInstanceAs(value);
+    }
+    var invalid = PackageLookupValue.invalidPackageName("Invalid package: preserved verbatim");
+    assertThat(codec.decodeValue(codec.encodeValue(invalid, 4096))).isEqualTo(invalid);
+    var containing =
+        ContainingPackageLookupValue.withContainingPackage(
+            PackageIdentifier.createInMainRepo("parent"), root);
+    assertThat(codec.decodeValue(codec.encodeValue(containing, 4096))).isEqualTo(containing);
+    var absent = ContainingPackageLookupValue.noContainingPackage("repository unavailable");
+    assertThat(
+            ((ContainingPackageLookupValue) codec.decodeValue(codec.encodeValue(absent, 4096)))
+                .getReasonForNoContainingPackage())
+        .isEqualTo(absent.getReasonForNoContainingPackage());
+    byte[] encoded = codec.encodeValue(containing, 4096);
+    for (int length = 0; length < encoded.length; length++) {
+      byte[] truncated = Arrays.copyOf(encoded, length);
+      assertThrows(IOException.class, () -> codec.decodeValue(truncated));
+    }
+    assertThrows(IOException.class, () -> codec.encodeValue(containing, 24));
+    var foreign =
+        Root.fromPath(new InMemoryFileSystem(DigestHashFunction.SHA256).getPath("/foreign"));
+    assertThrows(
+        IOException.class,
+        () -> codec.encodeValue(PackageLookupValue.success(foreign, BuildFileName.BUILD), 4096));
+  }
+
+  @Test
+  public void lookupInputsPreserveOutputViewAndAllIgnoreFields() throws Exception {
+    assertThat(
+            codec.decodeKey(codec.encodeKey(PrecomputedValue.PATH_PACKAGE_LOCATOR.getKey(), 256)))
+        .isEqualTo(PrecomputedValue.PATH_PACKAGE_LOCATOR.getKey());
+    var names = ImmutableList.of(BuildFileName.BUILD_DOT_BAZEL, BuildFileName.BUILD);
+    for (boolean hasOutput : List.of(false, true)) {
+      var locator =
+          new PathPackageLocator(
+              hasOutput ? fs.getPath("/output") : null,
+              List.of(root, Root.fromPath(fs.getPath("/fallback"))),
+              names);
+      var decoded =
+          (PathPackageLocator)
+              ((PrecomputedValue)
+                      codec.decodeValue(codec.encodeValue(new PrecomputedValue(locator), 4096)))
+                  .get();
+      assertThat(decoded.getPathEntries())
+          .containsExactlyElementsIn(locator.getPathEntries())
+          .inOrder();
+      assertThat(decoded.getOutputBase()).isEqualTo(locator.getOutputBase());
+      assertThat(decoded.getBuildFilesByPriority()).containsExactlyElementsIn(names).inOrder();
+    }
+    var ignored =
+        IgnoredSubdirectories.of(
+            ImmutableSet.of(PathFragment.create("ignored"), PathFragment.create("ignored/child")),
+            ImmutableList.of("**/vendor", "repo/*/skip"),
+            ImmutableSet.of(PathFragment.create("excluded")));
+    var value = IgnoredSubdirectoriesValue.of(ignored);
+    var restored = (IgnoredSubdirectoriesValue) codec.decodeValue(codec.encodeValue(value, 4096));
+    assertThat(restored).isEqualTo(value);
+    assertThat(restored.asIgnoredSubdirectories().prefixes())
+        .containsExactlyElementsIn(ignored.prefixes())
+        .inOrder();
+    assertThat(restored.asIgnoredSubdirectories().patterns())
+        .containsExactlyElementsIn(ignored.patterns())
+        .inOrder();
+    assertThat(restored.asIgnoredSubdirectories().traversalExclusions())
+        .containsExactlyElementsIn(ignored.traversalExclusions())
+        .inOrder();
+    assertThat(codec.decodeValue(codec.encodeValue(IgnoredSubdirectoriesValue.EMPTY, 256)))
+        .isSameInstanceAs(IgnoredSubdirectoriesValue.EMPTY);
+    byte[] empty = codec.encodeValue(IgnoredSubdirectoriesValue.EMPTY, 256);
+    byte[] exclusionsOnly = Arrays.copyOf(empty, empty.length + 3);
+    exclusionsOnly[empty.length - 1] = 1;
+    exclusionsOnly[empty.length + 1] = 1;
+    exclusionsOnly[empty.length + 2] = 'x';
+    assertThrows(IOException.class, () -> codec.decodeValue(exclusionsOnly));
+    assertThrows(
+        IOException.class, () -> codec.encodeValue(new PrecomputedValue("unsupported"), 4096));
+    assertThrows(
+        IOException.class, () -> codec.encodeKey(PrecomputedValue.BUILD_ID.getKey(), 4096));
+  }
+
+  @Test
+  public void nativePackageLookupDiscoversNewBoundaryFromColdNegativeRows() throws Exception {
+    root.asPath().getRelative("pkg/deep").createDirectoryAndParents();
+    root.asPath().getRelative("ignored").createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(root.asPath().getRelative("pkg/BUILD"), "# parent");
+    var output = fs.getPath("/output");
+    var names = ImmutableList.of(BuildFileName.BUILD_DOT_BAZEL, BuildFileName.BUILD);
+    var locator = new PathPackageLocator(output, ImmutableList.of(root), names);
+    var locatorRef = new AtomicReference<>(locator);
+    var directories =
+        new BlazeDirectories(
+            new ServerDirectories(fs.getPath("/install"), output, output), root.asPath(), "bazel");
+    var external =
+        ExternalFilesHelper.createForTesting(
+            locatorRef,
+            ExternalFilesHelper.ExternalFileAction.DEPEND_ON_EXTERNAL_PKG_FOR_EXTERNAL_REPO_PATHS,
+            directories);
+    var packageFunction =
+        new PackageLookupFunction(new AtomicReference<>(ImmutableSet.of()), names);
+    var containingFunction = new ContainingPackageLookupFunction();
+    var calls = new AtomicInteger();
+    var original = new AtomicReference<WeakReference<SkyValue>>();
+    var pkg = PackageIdentifier.createInMainRepo("pkg");
+    var deep = PackageIdentifier.createInMainRepo("pkg/deep");
+    SkyKey target = ContainingPackageLookupValue.key(deep);
+    var functions =
+        ImmutableMap.<com.google.devtools.build.skyframe.SkyFunctionName, SkyFunction>builder()
+            .put(
+                RootedPath.toRootedPath(root, PathFragment.EMPTY_FRAGMENT).functionName(),
+                new FileStateFunction(() -> null, SyscallCache.NO_CACHE, external))
+            .put(SkyFunctions.FILE, new FileFunction(locatorRef, directories))
+            .put(
+                SkyFunctions.IGNORED_SUBDIRECTORIES,
+                (key, env) ->
+                    IgnoredSubdirectoriesValue.of(
+                        ImmutableSet.of(PathFragment.create("ignored")), ImmutableList.of()))
+            .put(
+                SkyFunctions.PACKAGE_LOOKUP,
+                (key, env) -> {
+                  calls.incrementAndGet();
+                  return packageFunction.compute(key, env);
+                })
+            .put(
+                SkyFunctions.CONTAINING_PACKAGE_LOOKUP,
+                (key, env) -> {
+                  SkyValue value = containingFunction.compute(key, env);
+                  if (key.equals(target) && value != null && original.get() == null) {
+                    original.set(new WeakReference<>(value));
+                  }
+                  return value;
+                })
+            .buildOrThrow();
+    var changes = new SequencedRecordingDifferencer();
+    PrecomputedValue.PATH_PACKAGE_LOCATOR.set(changes, locator);
+    var evaluator =
+        new InMemoryMemoizingEvaluator(
+            functions,
+            changes,
+            EvaluationProgressReceiver.NULL,
+            GraphInconsistencyReceiver.THROWING,
+            EventFilter.FULL_STORAGE,
+            new EmittedEventState(),
+            true,
+            false);
+    var path = temporary.getRoot().toPath().resolve("packages.sqlite");
+    try (var disk =
+        new DiskBackedProcessableGraph(
+            path, codec, new DiskBackedProcessableGraph.Limits(8L << 20, 65536, 4096))) {
+      evaluator.injectGraphTransformerForTesting(
+          new MemoizingEvaluator.GraphTransformerForTesting() {
+            @Override
+            public InMemoryGraph transform(InMemoryGraph unused) {
+              return disk;
+            }
+
+            @Override
+            public ProcessableGraph transform(ProcessableGraph unused) {
+              return disk;
+            }
+          });
+      var context =
+          EvaluationContext.newBuilder()
+              .setParallelism(2)
+              .setEventHandler(new StoredEventHandler())
+              .build();
+      assertContaining(evaluator, context, target, pkg);
+      assertThat(
+              evaluator
+                  .<PackageLookupValue>evaluate(List.of(PackageLookupValue.key(deep)), context)
+                  .get(PackageLookupValue.key(deep)))
+          .isSameInstanceAs(PackageLookupValue.NO_BUILD_FILE_VALUE);
+      GcFinalization.awaitClear(original.get());
+      int firstCalls = calls.get();
+      assertContaining(evaluator, context, target, pkg);
+      assertThat(calls.get()).isEqualTo(firstCalls);
+      var ignoredKey = PackageLookupValue.key(PackageIdentifier.createInMainRepo("ignored"));
+      assertThat(
+              evaluator.<PackageLookupValue>evaluate(List.of(ignoredKey), context).get(ignoredKey))
+          .isSameInstanceAs(PackageLookupValue.DELETED_BY_BAZELIGNORE_VALUE);
+      RootedPath newBuild =
+          RootedPath.toRootedPath(root, PathFragment.create("pkg/deep/BUILD.bazel"));
+      FileSystemUtils.writeContentAsLatin1(newBuild.asPath(), "# new boundary");
+      changes.invalidate(List.of(newBuild));
+      assertContaining(evaluator, context, target, deep);
+      var lookup = PackageLookupValue.key(deep);
+      assertThat(
+              evaluator
+                  .<PackageLookupValue>evaluate(List.of(lookup), context)
+                  .get(lookup)
+                  .getBuildFileName())
+          .isEqualTo(BuildFileName.BUILD_DOT_BAZEL);
+      newBuild.asPath().delete();
+      changes.invalidate(List.of(newBuild));
+      assertContaining(evaluator, context, target, pkg);
+      assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    }
+    try (var reopened =
+        new DiskBackedProcessableGraph(
+            path,
+            new NativeGraphMetadataCodec(fs, epoch, 65536),
+            new DiskBackedProcessableGraph.Limits(8L << 20, 65536, 4096))) {
+      var entry =
+          reopened.get(
+              null, com.google.devtools.build.skyframe.QueryableGraph.Reason.OTHER, target);
+      assertThat(((ContainingPackageLookupValue) entry.getValue()).getContainingPackageName())
+          .isEqualTo(pkg);
+    }
+  }
+
+  private static void assertContaining(
+      InMemoryMemoizingEvaluator evaluator,
+      EvaluationContext context,
+      SkyKey key,
+      PackageIdentifier expected)
+      throws Exception {
+    var result = evaluator.<ContainingPackageLookupValue>evaluate(List.of(key), context);
+    assertThat(result.hasError()).isFalse();
+    assertThat(result.get(key).getContainingPackageName()).isEqualTo(expected);
+  }
 
   @Test
   public void exactKeysPreserveFunctionRootAndPath() throws Exception {

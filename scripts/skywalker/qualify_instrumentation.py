@@ -102,6 +102,15 @@ def validate_registration(value):
     require(config.get("launcher_scope") == "inside-charged-cohort", "Launcher CPU cannot be excluded")
     require(config.get("lifecycle_costs") == ["capture", "attachment", "validation", "publication", "shutdown"],
             "Lifecycle cost scope is incomplete")
+    if "observer_mode" in config:
+        mode = config["observer_mode"]
+        require(mode in ("cgroup-placement", "process-pss"), "Unknown observer mode")
+        interval = config.get("observer_interval_seconds")
+        require(type(interval) in (int, float) and 0.05 <= interval <= 1.0,
+                "Observer cadence outside registered bounds")
+        require(config.get("observer_stop") == "inherited-pipe", "Observer stop path changed")
+        expected_logs = ["execution.json"] + (["bep.jsonl"] if mode == "process-pss" else [])
+        require(config.get("observed_logs") == expected_logs, "Native execution logging scope changed")
 
 
 def validate_counters(row, config):
@@ -151,6 +160,9 @@ def validate_row(row, registered):
     require(row.get("observed_runners") == ["linux-sandbox"], "Executor fallback is unqualified")
     require(row.get("cache_state_id") == registered["config"]["cache_state_id"], "Cache-state registration changed")
     require(row.get("host_contention") is False, "Host contention prevents qualification")
+    if "observer_mode" in registered["config"]:
+        require(row.get("observer_mode") == registered["config"]["observer_mode"],
+                "Run observer mode differs from registration")
     endpoints = row.get("endpoints_monotonic_ns", {})
     require(set(endpoints) == set(ENDPOINTS), "Lifecycle endpoint missing")
     require(all(type(endpoints[name]) is int for name in ENDPOINTS), "Noninteger endpoint")

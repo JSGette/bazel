@@ -188,7 +188,13 @@ public final class SkyWalkerPackageValuePagerTest extends PackageLoadingTestCase
     executor.runAll();
     pager =
         new SkyWalkerPackageValuePager(
-            store, fileSystem, ruleClassProvider, executor, "small-native-page", 1024, 131072);
+            store,
+            fileSystem,
+            ruleClassProvider,
+            executor,
+            "small-native-page",
+            1024,
+            3L * 1024 + 131072);
     scratch.overwriteFile(
         "pkg/BUILD", "genrule(name='generate', outs=['out'], cmd='" + "x".repeat(4000) + "')");
     var handle = checkNotNull(pager.register(KEY, value()));

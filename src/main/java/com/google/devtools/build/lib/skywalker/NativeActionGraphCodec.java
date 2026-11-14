@@ -26,6 +26,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -34,12 +35,13 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Canonical configured-action identities plus a delegate's ordinary native graph records. Native
- * options are encoded in full, never reconstructed from a process-local checksum cache. Unsupported
- * owner families and option representations fail explicitly; action values use the external bridge.
+ * Canonical configuration, configured-target and action identities plus ordinary graph records.
+ * Lookup identity follows native configuration checksum equality; full representatives also carry
+ * options for reconstruction without a process-local checksum cache. Unsupported owner families and
+ * option representations fail explicitly; action values use the external bridge.
  */
 public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.Codec {
-  private static final int MAGIC = 0x5357414b;
+  private static final int MAGIC = 0x53574133;
   private final DiskBackedProcessableGraph.Codec ordinary;
   private final ObjectCodecs optionsCodec;
   private final int maximumBytes;
@@ -66,7 +68,7 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
                 .put(RootCodecDependencies.class, new RootCodecDependencies())
                 .build());
     formatId =
-        "native-configured-action-keys-v1:"
+        "native-configured-action-keys-v3:"
             + HexFormat.of().formatHex(registry.getChecksum())
             + ":"
             + ordinary.formatId();
@@ -79,12 +81,35 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
 
   @Override
   public byte[] encodeKey(SkyKey key, int limit) throws IOException {
+    return encodeKey(key, limit, false);
+  }
+
+  @Override
+  public byte[] encodeKeyIdentity(SkyKey key, int limit) throws IOException {
+    return encodeKey(key, limit, true);
+  }
+
+  private byte[] encodeKey(SkyKey key, int limit, boolean identity) throws IOException {
     var buffer = new BoundedOutput(Math.min(limit, maximumBytes));
     var out = new DataOutputStream(buffer);
     out.writeInt(MAGIC);
+    if (key instanceof ConfiguredTargetKey target) {
+      out.writeByte(2);
+      writeTarget(out, buffer, target, identity);
+      return buffer.finish();
+    }
+    if (key instanceof BuildConfigurationKey configuration) {
+      out.writeByte(3);
+      writeOptions(out, buffer, configuration.getOptions(), identity);
+      return buffer.finish();
+    }
     if (!(key instanceof ActionLookupData action)) {
       out.writeByte(0);
-      byte[] encoded = ordinary.encodeKey(key, Math.min(limit, maximumBytes) - 9);
+      int remaining = Math.min(limit, maximumBytes) - 9;
+      byte[] encoded =
+          identity
+              ? ordinary.encodeKeyIdentity(key, remaining)
+              : ordinary.encodeKey(key, remaining);
       out.writeInt(encoded.length);
       out.write(encoded);
       return buffer.finish();
@@ -96,6 +121,13 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
     out.writeByte(1);
     out.writeInt(action.getActionIndex());
     out.writeBoolean(action.valueIsShareable());
+    writeTarget(out, buffer, target, identity);
+    return buffer.finish();
+  }
+
+  private void writeTarget(
+      DataOutputStream out, BoundedOutput buffer, ConfiguredTargetKey target, boolean identity)
+      throws IOException {
     writeText(out, target.getLabel().getCanonicalForm());
     out.writeBoolean(target.getExecutionPlatformLabel() != null);
     if (target.getExecutionPlatformLabel() != null) {
@@ -104,18 +136,26 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
     out.writeBoolean(target.shouldApplyRuleTransition());
     out.writeBoolean(target.getConfigurationKey() != null);
     if (target.getConfigurationKey() != null) {
-      BuildOptions options = target.getConfigurationKey().getOptions();
-      // Avoid BuildOptions.Codec, which writes only a checksum and requires a live options map.
-      try {
-        optionsCodec.serializeMemoizedToStream(
-            ImmutableList.of(options.getNativeOptions().asList(), options.getStarlarkOptions()),
-            buffer,
-            4096);
-      } catch (SerializationException | RuntimeException e) {
-        throw new IOException("Unsupported native action configuration", e);
-      }
+      writeOptions(out, buffer, target.getConfigurationKey().getOptions(), identity);
     }
-    return buffer.finish();
+  }
+
+  private void writeOptions(
+      DataOutputStream out, BoundedOutput buffer, BuildOptions options, boolean identity)
+      throws IOException {
+    writeText(out, options.checksum());
+    if (identity) {
+      return;
+    }
+    // Avoid BuildOptions.Codec, which writes only a checksum and requires a live options map.
+    try {
+      optionsCodec.serializeMemoizedToStream(
+          ImmutableList.of(options.getNativeOptions().asList(), options.getStarlarkOptions()),
+          buffer,
+          4096);
+    } catch (SerializationException | RuntimeException e) {
+      throw new IOException("Unsupported native action configuration", e);
+    }
   }
 
   @Override
@@ -141,50 +181,78 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
         throw new IOException("Negative native action index");
       }
       boolean shareable = readBoolean(in);
-      var target = ConfiguredTargetKey.builder().setLabel(readLabel(in));
-      if (readBoolean(in)) {
-        target.setExecutionPlatformLabel(readLabel(in));
-      }
-      target.setShouldApplyRuleTransition(readBoolean(in));
-      if (readBoolean(in)) {
-        try {
-          Object decoded = optionsCodec.deserializeMemoized(in.readAllBytes());
-          if (!(decoded instanceof List<?> parts)
-              || parts.size() != 2
-              || !(parts.get(0) instanceof List<?> fragments)
-              || !(parts.get(1) instanceof Map<?, ?> starlark)) {
-            throw new IOException("Invalid native action configuration record");
-          }
-          BuildOptions.Builder builder = BuildOptions.builder();
-          for (Object fragment : fragments) {
-            if (!(fragment instanceof FragmentOptions nativeOptions)) {
-              throw new IOException("Invalid native option fragment");
-            }
-            builder.addFragmentOptions(nativeOptions);
-          }
-          for (var entry : starlark.entrySet()) {
-            if (!(entry.getKey() instanceof Label label)) {
-              throw new IOException("Invalid native Starlark option label");
-            }
-            builder.addStarlarkOption(label, entry.getValue());
-          }
-          target.setConfigurationKey(BuildConfigurationKey.create(builder.build()));
-        } catch (SerializationException | RuntimeException e) {
-          throw new IOException("Could not reconstruct native action configuration", e);
-        }
-      }
-      var owner = target.build();
+      var owner = readTarget(in);
       result =
           shareable
               ? ActionLookupData.create(owner, index)
               : ActionLookupData.createUnshareable(owner, index);
+    } else if (tag == 2) {
+      result = readTarget(in);
+    } else if (tag == 3) {
+      result = BuildConfigurationKey.create(readOptions(in));
     } else {
       throw new IOException("Unknown native action key tag");
     }
-    if (in.available() != 0 || !Arrays.equals(bytes, encodeKey(result, bytes.length))) {
-      throw new IOException("Noncanonical native action graph key");
+    // Memoized options preserve their object topology, not one canonical byte representation.
+    // Equal configurations can also intern to an existing representative with different sharing.
+    // Strict field parsing, complete payload consumption and the checksum above establish identity.
+    if (in.available() != 0) {
+      throw new IOException("Trailing native action graph key data");
     }
     return result;
+  }
+
+  private ConfiguredTargetKey readTarget(DataInputStream in) throws IOException {
+    var target = ConfiguredTargetKey.builder().setLabel(readLabel(in));
+    if (readBoolean(in)) {
+      target.setExecutionPlatformLabel(readLabel(in));
+    }
+    boolean applyTransition = readBoolean(in);
+    target.setShouldApplyRuleTransition(applyTransition);
+    boolean hasConfiguration = readBoolean(in);
+    if (!applyTransition && !hasConfiguration) {
+      throw new IOException("Final configured target requires a configuration");
+    }
+    if (hasConfiguration) {
+      target.setConfigurationKey(BuildConfigurationKey.create(readOptions(in)));
+    }
+    return target.build();
+  }
+
+  private BuildOptions readOptions(DataInputStream in) throws IOException {
+    String expectedChecksum = readText(in);
+    if (!expectedChecksum.matches("[0-9a-f]{64}")) {
+      throw new IOException("Invalid native action configuration checksum");
+    }
+    try {
+      Object decoded = optionsCodec.deserializeMemoized(in.readAllBytes());
+      if (!(decoded instanceof List<?> parts)
+          || parts.size() != 2
+          || !(parts.get(0) instanceof List<?> fragments)
+          || !(parts.get(1) instanceof Map<?, ?> starlark)) {
+        throw new IOException("Invalid native action configuration record");
+      }
+      BuildOptions.Builder builder = BuildOptions.builder();
+      for (Object fragment : fragments) {
+        if (!(fragment instanceof FragmentOptions nativeOptions)) {
+          throw new IOException("Invalid native option fragment");
+        }
+        builder.addFragmentOptions(nativeOptions);
+      }
+      for (var entry : starlark.entrySet()) {
+        if (!(entry.getKey() instanceof Label label)) {
+          throw new IOException("Invalid native Starlark option label");
+        }
+        builder.addStarlarkOption(label, entry.getValue());
+      }
+      BuildOptions options = builder.build();
+      if (!options.checksum().equals(expectedChecksum)) {
+        throw new IOException("Native action configuration checksum mismatch");
+      }
+      return options;
+    } catch (SerializationException | RuntimeException e) {
+      throw new IOException("Could not reconstruct native action configuration", e);
+    }
   }
 
   private static boolean readBoolean(DataInputStream in) throws IOException {
@@ -196,24 +264,25 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
   }
 
   private static void writeText(DataOutputStream out, String value) throws IOException {
-    byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-    out.writeInt(bytes.length);
-    out.write(bytes);
+    ByteBuffer bytes =
+        StandardCharsets.UTF_8
+            .newEncoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .encode(CharBuffer.wrap(value));
+    out.writeInt(bytes.remaining());
+    if (bytes.hasArray()) {
+      out.write(bytes.array(), bytes.arrayOffset() + bytes.position(), bytes.remaining());
+    } else {
+      while (bytes.hasRemaining()) {
+        out.writeByte(bytes.get());
+      }
+    }
   }
 
   private static Label readLabel(DataInputStream in) throws IOException {
-    int length = in.readInt();
-    if (length < 0 || length > in.available()) {
-      throw new IOException("Invalid native action label length");
-    }
     try {
-      String text =
-          StandardCharsets.UTF_8
-              .newDecoder()
-              .onMalformedInput(CodingErrorAction.REPORT)
-              .onUnmappableCharacter(CodingErrorAction.REPORT)
-              .decode(ByteBuffer.wrap(in.readNBytes(length)))
-              .toString();
+      String text = readText(in);
       Label label = Label.parseCanonical(text);
       if (!label.getCanonicalForm().equals(text)) {
         throw new IOException("Noncanonical native action label");
@@ -222,6 +291,19 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
     } catch (LabelSyntaxException e) {
       throw new IOException("Invalid native action label", e);
     }
+  }
+
+  private static String readText(DataInputStream in) throws IOException {
+    int length = in.readInt();
+    if (length < 0 || length > in.available()) {
+      throw new IOException("Invalid native action text length");
+    }
+    return StandardCharsets.UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(in.readNBytes(length)))
+        .toString();
   }
 
   @Override

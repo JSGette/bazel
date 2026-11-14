@@ -100,6 +100,8 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   private boolean evaluationSequenceFinished = true;
 
   private final AtomicBoolean evaluating = new AtomicBoolean(false);
+  private final ParallelEvaluatorContext.ValueLeaseRetirement valueLeaseRetirement =
+      new ParallelEvaluatorContext.ValueLeaseRetirement();
 
   protected AbstractInMemoryMemoizingEvaluator(
       ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions,
@@ -125,8 +127,16 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
       Iterable<? extends SkyKey> roots, EvaluationContext evaluationContext)
       throws InterruptedException {
     // NOTE: Performance critical code. See bug "Null build performance parity".
-    Version graphVersion = getNextGraphVersion();
     setAndCheckEvaluateState(true, roots);
+    try {
+      // Failed close ownership outlives the per-invocation ParallelEvaluator. Do not invalidate,
+      // consume a diff, create another executor, or admit more owners until retirement succeeds.
+      valueLeaseRetirement.retryAll();
+    } catch (RuntimeException | Error failure) {
+      setAndCheckEvaluateState(false, roots);
+      throw failure;
+    }
+    Version graphVersion = getNextGraphVersion();
     if (keepEdges && evaluationSequenceFinished) {
       firstGraphVersionOfSequence = (IntVersion) graphVersion;
       evaluationSequenceFinished = false;
@@ -182,7 +192,8 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
                     ? new SimpleCycleDetector(evaluationContext.storeExactCycles())
                     : new ShortCircuitingCycleDetector(evaluationContext.getParallelism()),
                 evaluationContext.getUnnecessaryTemporaryStateDropperReceiver(),
-                getKeepGoingPredicate(evaluationContext));
+                getKeepGoingPredicate(evaluationContext),
+                valueLeaseRetirement);
         result = evaluator.eval(roots);
       }
       return EvaluationResult.<T>builder()

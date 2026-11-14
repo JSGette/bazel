@@ -16,7 +16,6 @@ package com.google.devtools.build.lib.skyframe;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
@@ -42,9 +41,11 @@ import com.google.devtools.build.lib.pkgcache.FilteringPolicies;
 import com.google.devtools.build.lib.pkgcache.LoadingPhaseCompleteEvent;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
-import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent.ThinTarget;
 import com.google.devtools.build.lib.server.FailureDetails.TargetPatterns;
 import com.google.devtools.build.lib.skyframe.BuildDriverKey.TestType;
+import com.google.devtools.build.lib.skyframe.SkyWalkerDiscoveryCatalog.ClaimedVisit;
+import com.google.devtools.build.lib.skyframe.SkyWalkerDiscoveryCatalog.EventRow;
+import com.google.devtools.build.lib.skyframe.SkyWalkerDiscoveryCatalog.Visit;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -61,9 +62,8 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -93,10 +93,17 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
   public record ProgressEvent(String event, String subject, long sequence, long nanoTime)
       implements Postable {}
 
-  private record Visit(PackageIdentifier id, boolean recursive, @Nullable RootedPath rootedPath) {}
+  private record EventCandidate(@Nullable EventRow row, boolean included) {}
 
-  private record EventCandidate(
-      ThinTarget target, boolean included, ImmutableList<String> positivePatterns) {}
+  private record DeferredTarget(
+      EventRow row, @Nullable BuildDriverKey key, @Nullable TestType testType) {}
+
+  private enum CatalogWrite {
+    SEED,
+    CHILDREN,
+    EVENTS,
+    PACKAGE
+  }
 
   /** Forwards command-scoped observations immediately, without waiting for action completion. */
   private record DiscoveryEvents(
@@ -123,23 +130,42 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
   @Nullable private Function<Target, TestType> testClassifier;
   private final UUID invocationId = UUID.randomUUID();
   private final String invocation = invocationId.toString();
-  private final ArrayDeque<Visit> frontier = new ArrayDeque<>();
-  private final Set<RootedPath> visitedDirectories = new HashSet<>();
-  private final Set<PackageIdentifier> visitedPackages = new HashSet<>();
   private final Set<PackageIdentifier> ignoredPatternRoots = new HashSet<>();
+  private final BitSet matchedRecursivePatterns = new BitSet();
+  private ImmutableList<Root> packageRoots = ImmutableList.of();
+  private ImmutableList<Root> orderedPackageRoots = ImmutableList.of();
+  private int seedPattern;
+  private int seedRoot;
+  private long seedSequence;
+  @Nullable private ListenableFuture<ClaimedVisit> nextVisit;
+  @Nullable private ListenableFuture<Void> catalogWrite;
+  @Nullable private CatalogWrite catalogWriteKind;
+  @Nullable private ListenableFuture<SkyWalkerDiscoveryCatalog.DiscoveryEvents> discoveryEvents;
+  private boolean currentPackageAlreadyLoaded;
+  @Nullable private Visit expandingDirectory;
+  @Nullable private SkyWalkerDirectoryFunction.Value directoryListing;
+  private int directoryChild;
+  @Nullable private PackageIdentifier currentPackageId;
+  private final ArrayList<EventRow> eventPage = new ArrayList<>();
+  private int eventPageBytes;
+  @Nullable private DeferredTarget deferredTarget;
+  private int catalogPageRows;
+  private int catalogPageBytes;
+  private int peakCatalogPageRows;
+  private int peakCatalogPageBytes;
   @Nullable private SkyWalkerRequestStore store;
   @Nullable private BuildDriverKey admitting;
   @Nullable private ListenableFuture<Boolean> admission;
+  private int admissionPageRows;
+  private int admissionPageBytes;
   private long requestedCount;
   private ImmutableList<SkyKey> workspaceStatusKeys = ImmutableList.of();
   // Separately handed to the command lifecycle; it must not capture the traversal root.
   private final ResultTargets resultTargets = new ResultTargets();
   private final Set<BuildDriverKey> pending = new LinkedHashSet<>();
-  // Compatibility observers need the complete target set. This retained metadata is not bounded by
-  // targetWindow and is part of the prototype's explicitly unbounded graph/metadata working set.
-  // Thin snapshots avoid retaining every package through event construction. The current package's
-  // iterator below still retains that package until all of its targets have been visited.
-  private List<EventCandidate> eventCandidates = new ArrayList<>();
+  // Discovery bookkeeping lives in the invocation catalog. Native observer/result interfaces
+  // still materialize eager immutable collections at handoff. One directory listing and one
+  // current package remain native, potentially large owners; this is not a whole-heap bound.
   private IgnoredSubdirectories ignoredSubdirectories = IgnoredSubdirectories.EMPTY;
   @Nullable private Iterator<Target> packageTargets;
   // Kept only while the cursor owns actual Targets across request restarts.
@@ -317,6 +343,29 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
 
   public int pendingCountForTesting() {
     return pending.size();
+  }
+
+  /** Encoded catalog pages only; native package/listing and final observer owners are separate. */
+  public record CatalogResidency(
+      int pendingPageRows,
+      int pendingPageBytes,
+      int bufferedEventRows,
+      int bufferedEventBytes,
+      int deferredEvents,
+      int peakPageRows,
+      int peakPageBytes,
+      int nativeDirectoryChildren) {}
+
+  public CatalogResidency catalogResidencyForTesting() {
+    return new CatalogResidency(
+        catalogPageRows + admissionPageRows,
+        catalogPageBytes + admissionPageBytes,
+        eventPage.size(),
+        eventPageBytes,
+        deferredTarget == null ? 0 : 1,
+        peakCatalogPageRows,
+        peakCatalogPageBytes,
+        directoryListing == null ? 0 : directoryListing.children().size());
   }
 
   public boolean receiptStoreClosedForTesting() {
@@ -512,6 +561,9 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       if (locator == null) {
         return null;
       }
+      orderedPackageRoots = ImmutableList.copyOf(locator.getPathEntries());
+      packageRoots =
+          orderedPackageRoots.stream().distinct().collect(ImmutableList.toImmutableList());
       IgnoredSubdirectoriesValue ignored = null;
       if (patterns.stream()
           .anyMatch(p -> p.pattern().getType() == TargetPattern.Type.TARGETS_BELOW_DIRECTORY)) {
@@ -523,9 +575,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       }
       for (SignedTargetPattern signed : patterns) {
         TargetPattern pattern = signed.pattern();
-        if (pattern.getType() == TargetPattern.Type.SINGLE_TARGET) {
-          frontier.addLast(new Visit(pattern.getDirectory(), false, null));
-        } else {
+        if (pattern.getType() != TargetPattern.Type.SINGLE_TARGET) {
           if (ignored
               .asIgnoredSubdirectories()
               .matchingEntryForTraversal(pattern.getDirectory().getPackageFragment())) {
@@ -538,13 +588,6 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
                             + "' was filtered out by an ignored directory"));
             continue;
           }
-          for (Root root : locator.getPathEntries()) {
-            frontier.addLast(
-                new Visit(
-                    pattern.getDirectory(),
-                    true,
-                    RootedPath.toRootedPath(root, pattern.getDirectory().getPackageFragment())));
-          }
         }
       }
       initialized = true;
@@ -552,6 +595,9 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     }
 
     if (admission != null && !finishAdmission(env)) {
+      return null;
+    }
+    if (catalogWrite != null && !finishCatalogWrite(env)) {
       return null;
     }
 
@@ -581,23 +627,66 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     }
 
     while (true) {
+      if (packageTargets != null && !packageTargets.hasNext() && deferredTarget == null) {
+        if (!finishCurrentPackage(env)) {
+          return null;
+        }
+      }
       if (pending.size() == targetWindow) {
         return null;
       }
+      if (discoveryFinished) {
+        if (!pending.isEmpty() || !workspaceStatusReady || env.valuesMissing()) {
+          return null;
+        }
+        if (!completionEventPosted) {
+          completionEventPosted = true;
+          progress(env, "request_completed", "targets=" + requestedCount);
+        }
+        return Complete.INSTANCE;
+      }
       if (packageTargets != null) {
         boolean admissionReady = admitPackageTargets(env);
-        if (!packageTargets.hasNext()) {
-          releasePackageTargets(env);
-        }
         if (!admissionReady) {
           return null;
+        }
+        if (!packageTargets.hasNext()) {
+          if (!finishCurrentPackage(env)) {
+            return null;
+          }
         }
         if (pending.size() == targetWindow) {
           continue;
         }
       }
+      if (currentVisit == null && expandingDirectory != null) {
+        if (!writeDirectoryPage(env)) {
+          return null;
+        }
+        continue;
+      }
       if (currentVisit == null) {
-        if (frontier.isEmpty()) {
+        if (nextVisit == null) {
+          nextVisit = receipts.nextVisit();
+        }
+        if (!operationReady(nextVisit, env)) {
+          return null;
+        }
+        ClaimedVisit claimed = completedOperation(nextVisit);
+        nextVisit = null;
+        if (claimed == null) {
+          Visit seed = nextSeed();
+          if (seed != null) {
+            beginCatalogWrite(
+                CatalogWrite.SEED,
+                receipts.enqueueVisits(ImmutableList.of(seed), null),
+                1,
+                visitBytes(seed));
+            if (!finishCatalogWrite(env)) {
+              return null;
+            }
+            continue;
+          }
           if (!discoveryFinished) {
             validateRecursivePackageMatches();
             RepositoryMappingValue mapping =
@@ -606,7 +695,15 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
             if (mapping == null) {
               return null;
             }
-            postDiscoveryEvents(env, mapping);
+            if (discoveryEvents == null) {
+              discoveryEvents = receipts.discoveryEvents(rawPatterns, mapping.repositoryMapping());
+            }
+            if (!operationReady(discoveryEvents, env)) {
+              return null;
+            }
+            var events = completedOperation(discoveryEvents);
+            discoveryEvents = null;
+            env.getListener().post(new DiscoveryEvents(events.parsing(), events.loading()));
             discoveryFinished = true;
             progress(env, "discovery_completed", "targets=" + requestedCount);
           }
@@ -619,40 +716,30 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
           }
           return Complete.INSTANCE;
         }
-        currentVisit = frontier.removeFirst();
-        if (currentVisit.recursive() && visitedDirectories.contains(currentVisit.rootedPath())) {
-          currentVisit = null;
-          continue;
-        }
-        progress(env, "before_directory", currentVisit.id().getPackageFragment().getPathString());
+        currentVisit = claimed.visit();
+        currentPackageAlreadyLoaded = claimed.packageLoaded();
+        progress(env, "before_directory", currentVisit.fragment());
       }
       Visit visit = currentVisit;
       if (visit.recursive()) {
-        if (!visitedDirectories.contains(visit.rootedPath())) {
+        if (expandingDirectory == null) {
           SkyWalkerDirectoryFunction.Value directory =
               (SkyWalkerDirectoryFunction.Value)
-                  env.getValue(new SkyWalkerDirectoryFunction.Key(visit.rootedPath()));
+                  env.getValue(new SkyWalkerDirectoryFunction.Key(rootedPath(visit)));
           if (directory == null) {
             return null;
           }
-          progress(env, "directory_listed", visit.id().getPackageFragment().getPathString());
-          List<RootedPath> children = new ArrayList<>(directory.children());
-          children.sort(
-              Comparator.comparing((RootedPath p) -> p.getRootRelativePath().getPathString())
-                  .reversed());
-          for (RootedPath child : children) {
-            frontier.addFirst(
-                new Visit(
-                    PackageIdentifier.createInMainRepo(child.getRootRelativePath()), true, child));
-          }
-          visitedDirectories.add(visit.rootedPath());
+          progress(env, "directory_listed", visit.fragment());
+          expandingDirectory = visit;
+          directoryListing = directory;
+          directoryChild = 0;
           if (!directory.packageExists()) {
             currentVisit = null;
             continue;
           }
         }
       }
-      if (visitedPackages.contains(visit.id())) {
+      if (currentPackageAlreadyLoaded) {
         currentVisit = null;
         continue;
       }
@@ -662,11 +749,160 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     }
   }
 
+  private static boolean operationReady(ListenableFuture<?> future, SkyFunction.Environment env) {
+    if (!future.isDone()) {
+      env.dependOnFuture(future);
+    }
+    return future.isDone();
+  }
+
+  private static PackageIdentifier packageId(Visit visit) {
+    return PackageIdentifier.createInMainRepo(PathFragment.create(visit.fragment()));
+  }
+
+  private RootedPath rootedPath(Visit visit) throws InvocationDependencyLedger.Failure {
+    if (visit.root() < 0 || visit.root() >= packageRoots.size()) {
+      throw new InvocationDependencyLedger.Failure(
+          "SkyWalker invocation catalog failed", new IOException("Unknown package-root identity"));
+    }
+    return RootedPath.toRootedPath(
+        packageRoots.get(visit.root()), PathFragment.create(visit.fragment()));
+  }
+
+  @Nullable
+  private Visit nextSeed() throws InvocationDependencyLedger.Failure {
+    while (seedPattern < patterns.size()) {
+      TargetPattern pattern = patterns.get(seedPattern).pattern();
+      int root = -1;
+      if (pattern.getType() == TargetPattern.Type.SINGLE_TARGET) {
+        seedPattern++;
+      } else {
+        if (ignoredPatternRoots.contains(pattern.getDirectory())
+            || seedRoot == orderedPackageRoots.size()) {
+          seedPattern++;
+          seedRoot = 0;
+          continue;
+        }
+        root = packageRoots.indexOf(orderedPackageRoots.get(seedRoot++));
+      }
+      try {
+        return SkyWalkerDiscoveryCatalog.seed(
+            seedSequence++, root, pattern.getDirectory().getPackageFragment());
+      } catch (IOException e) {
+        throw new InvocationDependencyLedger.Failure("SkyWalker invocation catalog failed", e);
+      }
+    }
+    return null;
+  }
+
+  private static int visitBytes(Visit visit) throws InvocationDependencyLedger.Failure {
+    try {
+      return visit.encodedBytes();
+    } catch (IOException e) {
+      throw new InvocationDependencyLedger.Failure("SkyWalker invocation catalog failed", e);
+    }
+  }
+
+  private void beginCatalogWrite(
+      CatalogWrite kind, ListenableFuture<Void> write, int rows, int bytes) {
+    if (catalogWrite != null) {
+      throw new IllegalStateException("Discovery already has an outstanding catalog write");
+    }
+    catalogWriteKind = kind;
+    catalogWrite = write;
+    catalogPageRows = rows;
+    catalogPageBytes = bytes;
+    peakCatalogPageRows = Math.max(peakCatalogPageRows, rows);
+    peakCatalogPageBytes = Math.max(peakCatalogPageBytes, bytes);
+  }
+
+  private boolean finishCatalogWrite(SkyFunction.Environment env)
+      throws InvocationDependencyLedger.Failure {
+    if (!operationReady(java.util.Objects.requireNonNull(catalogWrite), env)) {
+      return false;
+    }
+    completedOperation(catalogWrite);
+    CatalogWrite kind = catalogWriteKind;
+    catalogWrite = null;
+    catalogWriteKind = null;
+    catalogPageRows = 0;
+    catalogPageBytes = 0;
+    if (kind == CatalogWrite.PACKAGE) {
+      releasePackageTargets(env);
+    } else if (kind == CatalogWrite.CHILDREN
+        && directoryChild == directoryListing.children().size()) {
+      var exhausted = directoryListing;
+      directoryListing = null;
+      expandingDirectory = null;
+      env.releaseValue(exhausted);
+    }
+    return true;
+  }
+
+  private boolean finishCurrentPackage(SkyFunction.Environment env)
+      throws InvocationDependencyLedger.Failure {
+    int rows = eventPage.size();
+    int bytes = eventPageBytes;
+    beginCatalogWrite(
+        CatalogWrite.PACKAGE,
+        java.util.Objects.requireNonNull(store)
+            .finishPackage(currentPackageId.getPackageFragment().getPathString(), takeEventPage()),
+        rows,
+        bytes);
+    return finishCatalogWrite(env);
+  }
+
+  private boolean writeDirectoryPage(SkyFunction.Environment env)
+      throws InvocationDependencyLedger.Failure {
+    Visit parent = java.util.Objects.requireNonNull(expandingDirectory);
+    var children = java.util.Objects.requireNonNull(directoryListing).children();
+    var page = ImmutableList.<Visit>builder();
+    int bytes = 0;
+    int rows = 0;
+    while (directoryChild < children.size() && rows < SkyWalkerDiscoveryCatalog.MAX_PAGE_ROWS) {
+      RootedPath child = children.get(directoryChild);
+      if (!child.getRoot().equals(packageRoots.get(parent.root()))) {
+        throw new InvocationDependencyLedger.Failure(
+            "SkyWalker invocation catalog failed",
+            new IOException("Discovery child changed package root"));
+      }
+      Visit visit;
+      try {
+        visit = SkyWalkerDiscoveryCatalog.child(parent, child.getRootRelativePath());
+      } catch (IOException e) {
+        throw new InvocationDependencyLedger.Failure("SkyWalker invocation catalog failed", e);
+      }
+      int encoded = visitBytes(visit);
+      if (bytes + encoded > SkyWalkerDiscoveryCatalog.MAX_PAGE_BYTES) {
+        break;
+      }
+      page.add(visit);
+      rows++;
+      bytes += encoded;
+      directoryChild++;
+    }
+    beginCatalogWrite(
+        CatalogWrite.CHILDREN,
+        java.util.Objects.requireNonNull(store)
+            .enqueueVisits(page.build(), directoryChild == children.size() ? parent : null),
+        rows,
+        bytes);
+    return finishCatalogWrite(env);
+  }
+
+  private ImmutableList<EventRow> takeEventPage() {
+    ImmutableList<EventRow> page = ImmutableList.copyOf(eventPage);
+    eventPage.clear();
+    eventPageBytes = 0;
+    return page;
+  }
+
   private boolean loadPackageTargets(SkyFunction.Environment env, Visit visit)
       throws RequestException, InterruptedException {
+    PackageIdentifier packageId = packageId(visit);
     PackageValue packageValue;
     try {
-      packageValue = (PackageValue) env.getValueOrThrow(visit.id(), NoSuchPackageException.class);
+      packageValue = (PackageValue) env.getValueOrThrow(packageId, NoSuchPackageException.class);
     } catch (NoSuchPackageException e) {
       throw new RequestException(e);
     }
@@ -678,7 +914,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       // Use Bazel's package-error node so fail-fast propagation retains the same detailed cause.
       try {
         env.getValueOrThrow(
-            PackageErrorFunction.key(visit.id()), BuildFileContainsErrorsException.class);
+            PackageErrorFunction.key(packageId), BuildFileContainsErrorsException.class);
       } catch (BuildFileContainsErrorsException e) {
         throw new RequestException(e);
       }
@@ -687,7 +923,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     for (SignedTargetPattern signed : patterns) {
       if (signed.sign() == Sign.POSITIVE
           && signed.pattern().getType() == TargetPattern.Type.SINGLE_TARGET
-          && signed.pattern().getDirectory().equals(visit.id())) {
+          && signed.pattern().getDirectory().equals(packageId)) {
         try {
           pkg.getTarget(signed.pattern().getSingleTargetLabel().getName());
         } catch (NoSuchTargetException e) {
@@ -695,61 +931,121 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
         }
       }
     }
-    visitedPackages.add(visit.id());
+    for (int i = 0; i < patterns.size(); i++) {
+      TargetPattern pattern = patterns.get(i).pattern();
+      if (pattern.getType() == TargetPattern.Type.TARGETS_BELOW_DIRECTORY
+          && packageId.getPackageFragment().startsWith(pattern.getDirectory().getPackageFragment())
+          && !ignoredSubdirectories.matchingEntryForTraversal(packageId.getPackageFragment())) {
+        matchedRecursivePatterns.set(i);
+      }
+    }
+    currentPackageId = packageId;
     currentPackageValue = packageValue;
     packageTargets = pkg.getTargets().iterator();
-    progress(env, "package_loaded", visit.id().toString());
+    progress(env, "package_loaded", packageId.toString());
     currentVisit = null;
     return true;
   }
 
   private boolean admitPackageTargets(SkyFunction.Environment env)
       throws SkyFunctionException, InterruptedException {
-    while (packageTargets.hasNext() && pending.size() < targetWindow) {
-      Target target = packageTargets.next();
-      if (!recordEventCandidate(target)) {
+    while ((deferredTarget != null || packageTargets.hasNext()) && pending.size() < targetWindow) {
+      if (deferredTarget == null) {
+        Target target = packageTargets.next();
+        EventCandidate candidate = recordEventCandidate(target);
+        if (candidate.row() == null) {
+          continue;
+        }
+        BuildDriverKey key = null;
+        TestType type = null;
+        if (candidate.included()) {
+          if (target instanceof Rule rule && rule.getRuleClass().equals("test_suite")) {
+            throw failure(
+                "SkyWalker does not yet support test_suite expansion: " + target.getLabel());
+          }
+          if (runTests) {
+            if (!TargetUtils.isTestRule(target)) {
+              throw failure(
+                  "SkyWalker test currently requires direct test rules: " + target.getLabel());
+            }
+            Rule testRule = (Rule) target;
+            type = java.util.Objects.requireNonNull(testClassifier).apply(target);
+            if (type != TestType.PARALLEL
+                || TargetUtils.isExclusiveTestRule(testRule)
+                || TargetUtils.isExclusiveIfLocalTestRule(testRule)) {
+              throw failure(
+                  "SkyWalker test does not yet support exclusive test scheduling: "
+                      + target.getLabel());
+            }
+          }
+          key =
+              BuildDriverKey.ofConfiguredTarget(
+                  ConfiguredTargetKey.builder()
+                      .setLabel(target.getLabel())
+                      .setConfigurationKey(configurationKey)
+                      .build(),
+                  artifactContext,
+                  explicitlyRequested(target),
+                  skipIncompatibleExplicitTargets,
+                  extraActionTopLevelOnly,
+                  false);
+        }
+        deferredTarget = new DeferredTarget(candidate.row(), key, type);
+      }
+      DeferredTarget target = deferredTarget;
+      int bytes;
+      try {
+        bytes = target.row().encodedBytes();
+        if (bytes > SkyWalkerDiscoveryCatalog.MAX_PAGE_BYTES) {
+          throw new IOException("One discovery event exceeds the catalog page byte limit");
+        }
+      } catch (IOException e) {
+        throw new InvocationDependencyLedger.Failure("SkyWalker invocation catalog failed", e);
+      }
+      if (eventPage.size() == SkyWalkerDiscoveryCatalog.MAX_PAGE_ROWS
+          || eventPageBytes + bytes > SkyWalkerDiscoveryCatalog.MAX_PAGE_BYTES) {
+        if (!flushEventPage(env)) {
+          return false;
+        }
         continue;
       }
-      if (target instanceof Rule rule && rule.getRuleClass().equals("test_suite")) {
-        throw failure("SkyWalker does not yet support test_suite expansion: " + target.getLabel());
-      }
-      if (runTests) {
-        if (!TargetUtils.isTestRule(target)) {
-          throw failure(
-              "SkyWalker test currently requires direct test rules: " + target.getLabel());
+      eventPage.add(target.row());
+      eventPageBytes += bytes;
+      deferredTarget = null;
+      if (target.key() != null) {
+        if (target.testType() != null) {
+          // Native test classification must be visible before its driver can run.
+          testTypes.put(target.key().getActionLookupKey().getLabel(), target.testType());
         }
-        Rule testRule = (Rule) target;
-        TestType type = java.util.Objects.requireNonNull(testClassifier).apply(target);
-        if (type != TestType.PARALLEL
-            || TargetUtils.isExclusiveTestRule(testRule)
-            || TargetUtils.isExclusiveIfLocalTestRule(testRule)) {
-          throw failure(
-              "SkyWalker test does not yet support exclusive test scheduling: "
-                  + target.getLabel());
+        admitting = target.key();
+        admissionPageRows = eventPage.size();
+        admissionPageBytes = eventPageBytes;
+        peakCatalogPageRows = Math.max(peakCatalogPageRows, eventPage.size());
+        peakCatalogPageBytes = Math.max(peakCatalogPageBytes, eventPageBytes);
+        admission = java.util.Objects.requireNonNull(store).admit(target.key(), takeEventPage());
+        if (!finishAdmission(env)) {
+          return false;
         }
-        // Publish before requesting the driver: its native test resolver may run immediately.
-        testTypes.put(target.getLabel(), type);
-      }
-      ConfiguredTargetKey ctKey =
-          ConfiguredTargetKey.builder()
-              .setLabel(target.getLabel())
-              .setConfigurationKey(configurationKey)
-              .build();
-      BuildDriverKey key =
-          BuildDriverKey.ofConfiguredTarget(
-              ctKey,
-              artifactContext,
-              explicitlyRequested(target),
-              skipIncompatibleExplicitTargets,
-              extraActionTopLevelOnly,
-              false);
-      admitting = key;
-      admission = java.util.Objects.requireNonNull(store).admit(key);
-      if (!finishAdmission(env)) {
-        return false;
+      } else if (eventPage.size() == SkyWalkerDiscoveryCatalog.MAX_PAGE_ROWS
+          || eventPageBytes == SkyWalkerDiscoveryCatalog.MAX_PAGE_BYTES) {
+        if (!flushEventPage(env)) {
+          return false;
+        }
       }
     }
     return true;
+  }
+
+  private boolean flushEventPage(SkyFunction.Environment env)
+      throws InvocationDependencyLedger.Failure {
+    int rows = eventPage.size();
+    int bytes = eventPageBytes;
+    beginCatalogWrite(
+        CatalogWrite.EVENTS,
+        java.util.Objects.requireNonNull(store).appendEvents(takeEventPage()),
+        rows,
+        bytes);
+    return finishCatalogWrite(env);
   }
 
   private boolean finishAdmission(SkyFunction.Environment env)
@@ -767,6 +1063,8 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     BuildDriverKey key = java.util.Objects.requireNonNull(admitting);
     admission = null;
     admitting = null;
+    admissionPageRows = 0;
+    admissionPageBytes = 0;
     if (added) {
       requestedCount++;
       pending.add(key);
@@ -796,6 +1094,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     PackageValue exhausted = java.util.Objects.requireNonNull(currentPackageValue);
     packageTargets = null;
     currentPackageValue = null;
+    currentPackageId = null;
     // The admission helper's last Target is out of frame, and retained event data is detached.
     // This releases only this request's ownership; active native analyses retain their own pins.
     env.releaseValue(exhausted);
@@ -809,15 +1108,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
           || ignoredPatternRoots.contains(pattern.getDirectory())) {
         continue;
       }
-      boolean matched = false;
-      for (PackageIdentifier id : visitedPackages) {
-        if (id.getPackageFragment().startsWith(pattern.getDirectory().getPackageFragment())
-            && !ignoredSubdirectories.matchingEntryForTraversal(id.getPackageFragment())) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) {
+      if (!matchedRecursivePatterns.get(i)) {
         throw new RequestException(
             new TargetParsingException(
                 "no targets found beneath '" + pattern.getDirectory().getPackageFragment() + "'",
@@ -826,9 +1117,9 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     }
   }
 
-  private boolean recordEventCandidate(Target target) {
+  private EventCandidate recordEventCandidate(Target target) {
     boolean included = false;
-    ImmutableList.Builder<String> positivePatterns = ImmutableList.builder();
+    ImmutableList.Builder<Integer> positivePatterns = ImmutableList.builder();
     for (int i = 0; i < patterns.size(); i++) {
       SignedTargetPattern signed = patterns.get(i);
       TargetPattern pattern = signed.pattern();
@@ -837,16 +1128,21 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
           included = false;
         } else if (retainedByPositivePattern(pattern, target)) {
           included = true;
-          positivePatterns.add(rawPatterns.get(i));
+          positivePatterns.add(i);
         }
       }
     }
-    ImmutableList<String> retainedPatterns = positivePatterns.build();
-    if (!retainedPatterns.isEmpty()) {
-      eventCandidates.add(
-          new EventCandidate(ThinTarget.fromTarget(target), included, retainedPatterns));
-    }
-    return included;
+    ImmutableList<Integer> retainedPatterns = positivePatterns.build();
+    return new EventCandidate(
+        retainedPatterns.isEmpty()
+            ? null
+            : new EventRow(
+                target.getLabel().getCanonicalForm(),
+                target.getTargetKind(),
+                target instanceof Rule rule ? rule.getRuleClass() : null,
+                included,
+                retainedPatterns),
+        included);
   }
 
   private boolean matches(TargetPattern pattern, Target target) {
@@ -865,46 +1161,6 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     return buildManualTests
         || FilteringPolicies.FILTER_MANUAL.shouldRetain(
             target, pattern.getType() == TargetPattern.Type.SINGLE_TARGET);
-  }
-
-  private void postDiscoveryEvents(SkyFunction.Environment env, RepositoryMappingValue mapping) {
-    ImmutableList.Builder<ThinTarget> selected = ImmutableList.builder();
-    ImmutableList.Builder<ThinTarget> filtered = ImmutableList.builder();
-    ImmutableSetMultimap.Builder<String, Label> originalPatternsToLabels =
-        ImmutableSetMultimap.builder();
-    for (EventCandidate candidate : eventCandidates) {
-      if (!candidate.included()) {
-        filtered.add(candidate.target());
-        continue;
-      }
-      selected.add(candidate.target());
-      for (String positivePattern : candidate.positivePatterns()) {
-        originalPatternsToLabels.put(positivePattern, candidate.target().getLabel());
-      }
-    }
-    ImmutableList<ThinTarget> selectedTargets = selected.build();
-    // The standard events opt into replay, which would buffer them until this root completes.
-    // This root is unique to the command: forward the actual event types once, as soon as discovery
-    // finishes, even if admitted actions are still running. No loading barrier is introduced.
-    env.getListener()
-        .post(
-            new DiscoveryEvents(
-                TargetParsingCompleteEvent.fromThinTargets(
-                    selectedTargets,
-                    filtered.build(),
-                    ImmutableList.of(),
-                    rawPatterns,
-                    selectedTargets,
-                    ImmutableList.of(),
-                    originalPatternsToLabels.build(),
-                    ImmutableMap.of()),
-                new LoadingPhaseCompleteEvent(
-                    selectedTargets.stream()
-                        .map(ThinTarget::getLabel)
-                        .collect(ImmutableSet.toImmutableSet()),
-                    ImmutableSet.of(),
-                    mapping.repositoryMapping())));
-    eventCandidates = List.of();
   }
 
   private boolean explicitlyRequested(Target target) {

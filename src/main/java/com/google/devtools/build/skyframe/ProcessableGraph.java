@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.skyframe;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.supplier.InterruptibleSupplier;
 import com.google.devtools.build.lib.supplier.MemoizingInterruptibleSupplier;
@@ -33,6 +34,34 @@ import javax.annotation.Nullable;
  */
 @ThreadSafe
 public interface ProcessableGraph extends QueryableGraph {
+
+  /** Ownership of a prepared value until it is installed in this graph. */
+  interface ValuePublication extends AutoCloseable {
+    /** Exposes the same native object pinned through the original reference, without I/O. */
+    SkyValueReference value();
+
+    /**
+     * Abandons an uninstalled preparation. After installation this must preserve graph ownership.
+     * Closing is idempotent and must not wait for payload I/O.
+     */
+    @Override
+    void close();
+  }
+
+  /**
+   * Optionally prepares durable ownership before a reference is published. Null keeps the ordinary
+   * direct-publication path. The evaluator never reruns a successful SkyFunction merely to await
+   * this future. Implementations must bound admitted preparations and return promptly.
+   *
+   * <p>Cancelling the returned future must retire any eventual unpublished preparation, including
+   * one completed after cancellation. A delivered result remains owned by its caller until closed
+   * or installed. Neither cancellation nor close may retire an installed graph generation.
+   */
+  @Nullable
+  default ListenableFuture<? extends ValuePublication> prepareValueForPublication(
+      SkyKey key, SkyValueReference reference) {
+    return null;
+  }
 
   /** Remove the value with given name from the graph. */
   void remove(SkyKey key);

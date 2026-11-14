@@ -8,14 +8,15 @@
     "--python", "/usr/bin/python3.12",
     "--repository-seed", "ROOT_PREPARED_CANONICAL_FIXTURE_ONLY_CACHE_AT_MOST_100_MIB",
     "--delegated-parent", "/sys/fs/cgroup/skywalker-20261114",
-    "--run-root", "/home/jgett/skywalker-m0-v2",
+    "--run-root", "/home/jgett/skywalker-m0-v3",
     "--confirmation-blocks", "20",
     "--observer-interval-seconds", "0.25",
-    "--output", "m0-v2-registration.json"
+    "--observer-mode", "cgroup-placement",
+    "--output", "m0-v3-registration.json"
   ],
   "run_command": [
     "sudo", "/usr/bin/python3.12", "-B", "scripts/skywalker/run_instrumentation.py", "run",
-    "--registration", "m0-v2-registration.json"
+    "--registration", "m0-v3-registration.json"
   ],
   "required_setup": [
     "Root grants cpu+memory controllers in an exclusively task-owned cgroup v2 subtree; no global controller changes",
@@ -39,14 +40,19 @@
     "short_lived_helpers_per_action": 3,
     "helper_cpu_milliseconds": 100,
     "observer_interval_seconds": 0.25,
+    "observer_mode": "cgroup-placement",
+    "observer_stop": "inherited-pipe",
+    "observed_logs": ["execution.json"],
     "build_timeout_seconds": 120,
     "familywise_confidence": 0.95,
     "maximum_overhead_ratio": 1.05
   },
   "holds": [
     "v1 stopped in the pilot at an owned-server pre-exec identity window; v1 records remain unchanged and cannot be resumed",
-    "v2 separately preregisters the startup correction and 250 ms observation cadence; no v2 run has occurred",
-    "Observed arm includes keeper, process observer, BEP and execution logging; baseline uses ordinary cleanup with independent whole-ancestor counters",
+    "v2 completed all 52 invocations but overhead remains HOLD: wall upper bound 1.0563255 and CPU upper bound 1.0817664; its records remain unchanged",
+    "v3 is not registered or run; it replaces global process/PSS polling with owned-cgroup placement/counter diagnostics, removes unused BEP, and wakes the observer by inherited pipe without a sampling-period completion delay",
+    "Observed arm includes keeper, cgroup observer and native execution logging; baseline uses ordinary cleanup with independent whole-ancestor counters; all workload/action bytes and per-action work remain unchanged",
+    "PSS and BEP remain an optional separately registered process-pss diagnostic mode; a coarse-mode pass would not qualify that diagnostic path",
     "Baseline action CPU is not independently retained and is never fabricated from residual CPU; observed action attribution must reconcile independently",
     "Native demand/cache-resolution/dispatch timing and first-charge control-memory attribution remain unqualified",
     "Neither a protocol test pass nor a fixture instrumentation-overhead pass completes all M0 or M3 gates"

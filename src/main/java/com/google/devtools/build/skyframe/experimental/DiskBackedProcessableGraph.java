@@ -70,10 +70,11 @@ import javax.annotation.Nullable;
  * facade into the native {@link InMemoryMemoizingEvaluator}. It delegates the active node state
  * machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no strong resident delegate or
  * key index. A bounded weak registry preserves identity of escaped wrappers. SQLite transactions
- * replace an entire checksummed completed record, including ordered dependency groups and reverse
- * dependencies. A deleted incarnation can never modify its replacement. Schema, codec identity and
- * an exclusive clean-close marker are validated before reopening; no unclean shutdown recovery is
- * attempted.
+ * atomically publish a small checked header, separate value payload, immutable dependency groups,
+ * and revisioned reverse edges. Completed reverse-edge point mutations never fetch the payload or
+ * rewrite direct dependencies. A deleted incarnation can never modify its replacement. Schema,
+ * codec identity and an exclusive clean-close marker are validated before reopening; no unclean
+ * shutdown recovery is attempted.
  *
  * <p>The reservation ledger bounds encoded records, fixed active slots, and live wrapper slots. It
  * is NOT an exact Java heap bound: native active state, returned collections, codec expansion, and
@@ -88,6 +89,13 @@ import javax.annotation.Nullable;
  * entry boundary, not SkyFunction-created input collections, compute states, scheduler queues or
  * returned result aliases. The active index uses per-entry tree nodes rather than retaining a
  * peak-sized bucket table. No admission path blocks waiting for another active node to finish.
+ *
+ * <p>Escaped adjacency collections retain bounded weak snapshot tokens; their iterators read
+ * bounded pages without retaining JDBC cursors or transactions. A snapshot remains valid after node
+ * deletion while this graph is open. Closing the graph invalidates all such I/O-backed views. Row
+ * checksums, group continuity and terminal counts are checked on consumption; this is not
+ * authentication of arbitrary nonmembership or of unconsumed rows. Native dirty reconstruction and
+ * APIs requiring compressed dependency arrays still materialize their admitted adjacency eagerly.
  */
 public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoCloseable {
   /**
@@ -97,7 +105,17 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     /** Changes whenever encodings or supported identity/metadata semantics change. */
     String formatId();
 
+    /** Full representative, including diagnostic data ignored by {@link SkyKey#equals}. */
     byte[] encodeKey(SkyKey key, int limit) throws IOException;
+
+    /**
+     * Nonempty canonical lookup identity: equal keys must encode identically and unequal keys must
+     * encode differently. Full node representatives and dependency occurrences use {@link
+     * #encodeKey} instead. The default is sufficient when full encodings follow key equality.
+     */
+    default byte[] encodeKeyIdentity(SkyKey key, int limit) throws IOException {
+      return encodeKey(key, limit);
+    }
 
     SkyKey decodeKey(byte[] bytes) throws IOException;
 
@@ -190,6 +208,12 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
+  /**
+   * Payload bytes count encoded BLOB bytes transferred through JDBC, including attempted writes,
+   * not filesystem/device traffic. Adjacency read rows count individually consumed edge/group rows;
+   * write rows also include reclaimed history. Page peaks measure encoded edge pages, with fixed
+   * header/group/cursor state covered separately by the token reservation.
+   */
   public record Snapshot(
       long nodes,
       long doneNodes,
@@ -200,7 +224,14 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       long recordsWritten,
       long recordsRead,
       int peakActiveDelegates,
-      long capacityRejections) {}
+      long capacityRejections,
+      long payloadBytesRead,
+      long payloadBytesWritten,
+      long adjacencyRowsRead,
+      long adjacencyRowsWritten,
+      int peakAdjacencyPageRows,
+      int peakAdjacencyPageBytes,
+      int liveAdjacencyViews) {}
 
   /**
    * Fatal for this experimental backend; never silently recompute or discard a completed record.
@@ -227,12 +258,14 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private static final int DONE = 1;
   private static final int ACTIVE = 2;
   private static final int DIRTY = 3;
-  private static final int FORMAT = 2;
-  private static final int SCHEMA = 4;
+  private static final int FORMAT = 3;
+  private static final int SCHEMA = 6;
   private static final int HAS_VALUE = 1;
   private static final int HAS_ERROR = 2;
   private static final Object NATIVE_OPERATION = new Object();
   private static final long WRAPPER_BYTES = 512;
+  private static final long ADJACENCY_VIEW_BYTES = 256;
+  private static final int ADJACENCY_PAGE_ROWS = 32;
   private final Codec codec;
   @Nullable private final ExternalValues externalValues;
   private ListenableFuture<Void> externalTail = Futures.immediateVoidFuture();
@@ -273,6 +306,15 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private long recordsRead;
   private int peakActiveDelegates;
   private long capacityRejections;
+  private long payloadBytesRead;
+  private long payloadBytesWritten;
+  private long adjacencyRowsRead;
+  private long adjacencyRowsWritten;
+  private int peakAdjacencyPageRows;
+  private int peakAdjacencyPageBytes;
+  private long nextAdjacencyView;
+  private final ReferenceQueue<AdjacencyToken> adjacencyQueue = new ReferenceQueue<>();
+  private final Map<Long, AdjacencyReference> adjacencyViews = new TreeMap<>();
   private boolean closed;
   @Nullable private Throwable poisoned;
 
@@ -288,7 +330,65 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   private record Row(
-      long id, int state, @Nullable String dirtyType, int flags, @Nullable byte[] data) {}
+      long id,
+      int state,
+      @Nullable String dirtyType,
+      int flags,
+      @Nullable byte[] data,
+      Adjacency adjacency) {}
+
+  private record Adjacency(
+      long generation,
+      int groups,
+      int directCount,
+      long reverseRevision,
+      int reverseCount,
+      long directKeyBytes,
+      long reverseKeyBytes) {
+    static final Adjacency EMPTY = new Adjacency(0, 0, 0, 0, 0, 0, 0);
+
+    byte[] bytes() {
+      return ByteBuffer.allocate(4 * Long.BYTES + 3 * Integer.BYTES)
+          .putLong(generation)
+          .putInt(groups)
+          .putInt(directCount)
+          .putLong(reverseRevision)
+          .putInt(reverseCount)
+          .putLong(directKeyBytes)
+          .putLong(reverseKeyBytes)
+          .array();
+    }
+
+    static Adjacency parse(byte[] bytes) throws IOException {
+      if (bytes == null) {
+        return EMPTY;
+      }
+      if (bytes.length != 4 * Long.BYTES + 3 * Integer.BYTES) {
+        throw new IOException("Invalid graph adjacency header length");
+      }
+      ByteBuffer input = ByteBuffer.wrap(bytes);
+      Adjacency result =
+          new Adjacency(
+              input.getLong(),
+              input.getInt(),
+              input.getInt(),
+              input.getLong(),
+              input.getInt(),
+              input.getLong(),
+              input.getLong());
+      if (result.generation <= 0
+          || result.reverseRevision <= 0
+          || result.groups < 0
+          || result.directCount < result.groups
+          || result.reverseCount < 0
+          || result.directKeyBytes < 0
+          || result.reverseKeyBytes < 0
+          || (result.groups == 0 && result.directCount != 0)) {
+        throw new IOException("Invalid graph adjacency header");
+      }
+      return result;
+    }
+  }
 
   /** The only imported native state is a complete, consolidated DONE record. */
   private static final class NativeEntry extends IncrementalInMemoryNodeEntry {
@@ -395,9 +495,32 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       try (Statement statement = database.createStatement()) {
         statement.execute(
             "CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                + " key BLOB NOT NULL UNIQUE, state INTEGER NOT NULL, dirty_type TEXT, data BLOB,"
+                + " identity BLOB NOT NULL UNIQUE, key BLOB NOT NULL, state INTEGER NOT NULL,"
+                + " dirty_type TEXT, data BLOB,"
                 + " checksum BLOB, flags INTEGER NOT NULL DEFAULT 0,"
-                + " value_generation INTEGER NOT NULL DEFAULT 0)");
+                + " value_generation INTEGER NOT NULL DEFAULT 0, adjacency BLOB)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS node_values (node_id INTEGER PRIMARY KEY,"
+                + " generation INTEGER NOT NULL, data BLOB NOT NULL, checksum BLOB NOT NULL)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS dependency_groups (node_id INTEGER NOT NULL,"
+                + " generation INTEGER NOT NULL, ordinal INTEGER NOT NULL, size INTEGER NOT NULL,"
+                + " checksum BLOB NOT NULL, PRIMARY KEY(node_id,generation,ordinal))");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS direct_edges (node_id INTEGER NOT NULL, generation INTEGER"
+                + " NOT NULL, group_ordinal INTEGER NOT NULL, ordinal INTEGER NOT NULL, identity"
+                + " BLOB NOT NULL, key BLOB NOT NULL, checksum BLOB NOT NULL, PRIMARY"
+                + " KEY(node_id,generation,group_ordinal,ordinal))");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS reverse_edges (node_id INTEGER NOT NULL,"
+                + " born INTEGER NOT NULL, dead INTEGER, identity BLOB NOT NULL, key BLOB NOT NULL,"
+                + " checksum BLOB NOT NULL, PRIMARY KEY(node_id,born,identity))");
+        statement.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS live_reverse_edge ON reverse_edges(node_id,identity)"
+                + " WHERE dead IS NULL");
+        statement.execute(
+            "CREATE INDEX IF NOT EXISTS retired_reverse_edge ON reverse_edges(node_id,dead)"
+                + " WHERE dead IS NOT NULL");
         statement.execute(
             "CREATE TABLE IF NOT EXISTS external_values (node_id INTEGER NOT NULL,"
                 + " generation INTEGER NOT NULL, descriptor BLOB NOT NULL, checksum BLOB NOT NULL,"
@@ -485,6 +608,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     externalFailure = null;
     retryingExternal = true;
     for (PendingDiscard discarded : retry) {
+      // discardPreparation records required cleanup failures for the coordinator fence.
       var unusedDiscard = externalOperation(() -> discardPreparation(discarded));
     }
     retryingExternal = false;
@@ -577,6 +701,12 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     return record;
   }
 
+  @Override
+  public ListenableFuture<PreparedValue> prepareValueForPublication(
+      SkyKey key, SkyValueReference reference) {
+    return prepareExternalValue(key, reference);
+  }
+
   /**
    * Allocates an exact generation, then asynchronously acquires persistent payload ownership.
    * Return null from compute and depend on this future until ready; setValue never waits for it.
@@ -593,8 +723,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
     final ExternalValueOwner owner;
     try (PreparedStatement query =
-        database.prepareStatement("SELECT id,value_generation,state FROM nodes WHERE key=?")) {
-      query.setBytes(1, keyBytes(key));
+        database.prepareStatement("SELECT id,value_generation,state FROM nodes WHERE identity=?")) {
+      query.setBytes(1, keyIdentityBytes(key));
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
           throw new IOException("External value requires an existing graph node");
@@ -701,7 +831,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   /** Prepared reference ownership moves to its graph row only after the row commits. */
-  public final class PreparedValue extends StoredReference implements AutoCloseable {
+  public final class PreparedValue extends StoredReference
+      implements ProcessableGraph.ValuePublication {
     private final SkyValueReference original;
     private boolean installed;
     private boolean discarded;
@@ -710,6 +841,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         SkyKey key, ExternalValueOwner owner, byte[] descriptor, SkyValueReference original) {
       super(key, owner, descriptor, Futures.immediateFuture(original));
       this.original = original;
+    }
+
+    @Override
+    public SkyValueReference value() {
+      return this;
     }
 
     @Override
@@ -942,6 +1078,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       throw new GraphStorageException("Disk graph is closed or unusable", poisoned);
     }
     drainWrappers();
+    try {
+      drainAdjacencyViews();
+    } catch (SQLException e) {
+      throw failure(e);
+    }
   }
 
   private GraphStorageException failure(Exception cause) {
@@ -951,6 +1092,14 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   private byte[] keyBytes(SkyKey key) throws IOException {
     return checked(codec.encodeKey(key, limits.maxKeyBytes()), limits.maxKeyBytes());
+  }
+
+  private byte[] keyIdentityBytes(SkyKey key) throws IOException {
+    byte[] identity = codec.encodeKeyIdentity(key, limits.maxKeyBytes());
+    if (identity == null || identity.length == 0) {
+      throw new IOException("Encoded graph key identity must be nonempty");
+    }
+    return checked(identity, limits.maxKeyBytes());
   }
 
   private static byte[] checked(byte[] bytes, int limit) throws IOException {
@@ -965,17 +1114,46 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   public synchronized NodeEntry get(@Nullable SkyKey requestor, Reason reason, SkyKey key) {
     checkOpen();
     try {
-      byte[] encoded = keyBytes(key);
+      byte[] encoded = keyIdentityBytes(key);
       try (PreparedStatement statement =
-          database.prepareStatement("SELECT id FROM nodes WHERE key=?")) {
+          database.prepareStatement(
+              "SELECT id,length(key),key,length(identity),identity FROM nodes WHERE identity=?")) {
         statement.setBytes(1, encoded);
         try (ResultSet rows = statement.executeQuery()) {
-          return rows.next() ? wrapper(rows.getLong(1), key, encoded.length) : null;
+          if (!rows.next()) {
+            return null;
+          }
+          InMemoryNodeEntry entry = storedWrapper(rows);
+          if (!entry.getKey().equals(key)) {
+            throw new IOException("Encoded graph key identity aliases unequal keys");
+          }
+          return entry;
         }
       }
     } catch (SQLException | IOException e) {
       throw failure(e);
     }
+  }
+
+  /** Reconstructs the first-admitted representative, never the caller's equal key variant. */
+  private InMemoryNodeEntry storedWrapper(ResultSet rows) throws SQLException, IOException {
+    long id = rows.getLong(1);
+    if (rows.getLong(2) > limits.maxKeyBytes()
+        || rows.getLong(4) <= 0
+        || rows.getLong(4) > limits.maxKeyBytes()) {
+      throw new IOException("Stored graph key or identity exceeds configured limit");
+    }
+    WrapperReference existing = wrappers.get(id);
+    NodeEntry entry = existing == null ? null : existing.get();
+    if (entry != null) {
+      return (InMemoryNodeEntry) entry;
+    }
+    byte[] encoded = rows.getBytes(3);
+    SkyKey key = codec.decodeKey(encoded);
+    if (!java.util.Arrays.equals(rows.getBytes(5), keyIdentityBytes(key))) {
+      throw new IOException("Stored graph key identity does not match its representative");
+    }
+    return (InMemoryNodeEntry) wrapper(id, key, encoded.length);
   }
 
   private NodeEntry wrapper(long id, SkyKey key, int keyBytes) {
@@ -1024,7 +1202,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           throw new IllegalStateException("No value until graph node is done");
         }
         String observation =
-            method.equals("toValue") ? "toValueNonBlocking" : "getValueMaybeWithMetadataNonBlocking";
+            method.equals("toValue")
+                ? "toValueNonBlocking"
+                : "getValueMaybeWithMetadataNonBlocking";
         observed = (SkyValue) invoke(id, key, InMemoryNodeEntry.class.getMethod(observation), null);
       } catch (SQLException | IOException e) {
         throw failure(e);
@@ -1038,9 +1218,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private synchronized NodeEntry create(SkyKey key) {
     checkOpen();
     try (PreparedStatement statement =
-        database.prepareStatement("INSERT OR IGNORE INTO nodes(key,state) VALUES(?,?)")) {
-      statement.setBytes(1, keyBytes(key));
-      statement.setInt(2, NEW);
+        database.prepareStatement(
+            "INSERT OR IGNORE INTO nodes(identity,key,state) VALUES(?,?,?)")) {
+      statement.setBytes(1, keyIdentityBytes(key));
+      statement.setBytes(2, keyBytes(key));
+      statement.setInt(3, NEW);
       statement.executeUpdate();
       return get(null, Reason.OTHER, key);
     } catch (SQLException | IOException e) {
@@ -1123,8 +1305,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
     checkOpen();
     try (PreparedStatement statement =
-        database.prepareStatement("SELECT 1 FROM nodes WHERE key=? AND " + selection(doneOnly))) {
-      statement.setBytes(1, keyBytes(key));
+        database.prepareStatement(
+            "SELECT 1 FROM nodes WHERE identity=? AND " + selection(doneOnly))) {
+      statement.setBytes(1, keyIdentityBytes(key));
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next();
       }
@@ -1163,7 +1346,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           // finite weakly consistent traversal even if other threads append new incarnations.
           try (PreparedStatement statement =
               database.prepareStatement(
-                  "SELECT id,length(key),key FROM nodes WHERE id>? AND id<=? AND "
+                  "SELECT id,length(key),key,length(identity),identity FROM nodes"
+                      + " WHERE id>? AND id<=? AND "
                       + selection(doneOnly)
                       + " ORDER BY id LIMIT 1")) {
             statement.setLong(1, after);
@@ -1174,12 +1358,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
                 return false;
               }
               long nextId = rows.getLong(1);
-              if (rows.getLong(2) > limits.maxKeyBytes()) {
-                throw new IOException("Stored graph key exceeds configured limit");
-              }
-              byte[] encoded = rows.getBytes(3);
-              SkyKey key = codec.decodeKey(encoded);
-              ready = (InMemoryNodeEntry) wrapper(nextId, key, encoded.length);
+              ready = (InMemoryNodeEntry) storedWrapper(rows);
               // Capacity rejection must not consume this row. A caller may release an earlier
               // escaped wrapper and retry the same iterator without silently skipping a node.
               after = nextId;
@@ -1343,14 +1522,16 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   public synchronized void remove(SkyKey key) {
     checkOpen();
     try {
-      byte[] encoded = keyBytes(key);
+      byte[] encoded = keyIdentityBytes(key);
+      long removedId = 0;
       database.setAutoCommit(false);
       try (PreparedStatement select =
-          database.prepareStatement("SELECT id FROM nodes WHERE key=?")) {
+          database.prepareStatement("SELECT id FROM nodes WHERE identity=?")) {
         select.setBytes(1, encoded);
         try (ResultSet rows = select.executeQuery()) {
           if (rows.next()) {
             long id = rows.getLong(1);
+            removedId = id;
             if (active.remove(id) != null) {
               reservedBytes -= activeCharge();
             }
@@ -1359,16 +1540,25 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
               retire.setLong(1, id);
               retire.executeUpdate();
             }
+            try (PreparedStatement payload =
+                database.prepareStatement("DELETE FROM node_values WHERE node_id=?")) {
+              payload.setLong(1, id);
+              payload.executeUpdate();
+            }
           }
         }
       }
-      try (PreparedStatement delete = database.prepareStatement("DELETE FROM nodes WHERE key=?")) {
+      try (PreparedStatement delete =
+          database.prepareStatement("DELETE FROM nodes WHERE identity=?")) {
         delete.setBytes(1, encoded);
         delete.executeUpdate();
       }
       database.commit();
       database.setAutoCommit(true);
       drainExternalReleases();
+      if (removedId != 0) {
+        collectAdjacencyHistory(removedId);
+      }
       // Escaped old wrappers remain charged until collected and fail on their next operation.
     } catch (SQLException | IOException e) {
       try {
@@ -1384,14 +1574,19 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private Row row(long id) throws SQLException, IOException {
     try (PreparedStatement statement =
         database.prepareStatement(
-            "SELECT state,dirty_type,length(data),data,checksum,length(key),key,flags FROM nodes"
+            "SELECT state,dirty_type,length(data),data,checksum,length(key),key,flags,"
+                + "length(identity),identity,length(adjacency),adjacency FROM nodes"
                 + " WHERE id=?")) {
       statement.setLong(1, id);
       try (ResultSet rows = statement.executeQuery()) {
         if (!rows.next()) {
           throw new StaleEntryException(id);
         }
-        if (rows.getLong(3) > limits.maxRecordBytes() || rows.getLong(6) > limits.maxKeyBytes()) {
+        if (rows.getLong(3) > limits.maxRecordBytes()
+            || rows.getLong(6) > limits.maxKeyBytes()
+            || rows.getLong(9) <= 0
+            || rows.getLong(9) > limits.maxKeyBytes()
+            || rows.getLong(11) > 44) {
           throw new IOException("Stored graph record exceeds configured limit");
         }
         int state = rows.getInt(1);
@@ -1399,16 +1594,28 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         int flags = rows.getInt(8);
         byte[] data = rows.getBytes(4);
         byte[] checksum = rows.getBytes(5);
+        byte[] adjacencyBytes = rows.getBytes(12);
+        Adjacency adjacency = Adjacency.parse(adjacencyBytes);
         if (data == null) {
-          if (state == DONE || state == DIRTY || checksum != null) {
+          if (state == DONE || state == DIRTY || checksum != null || adjacencyBytes != null) {
             throw new IOException("Missing completed graph record");
           }
         } else if (checksum == null
+            || adjacencyBytes == null
             || !MessageDigest.isEqual(
-                checksum, digest(id, state, dirtyType, flags, rows.getBytes(7), data))) {
+                checksum,
+                digest(
+                    id,
+                    state,
+                    dirtyType,
+                    flags,
+                    rows.getBytes(10),
+                    rows.getBytes(7),
+                    adjacencyBytes,
+                    data))) {
           throw new IOException("Completed graph record checksum mismatch");
         }
-        return new Row(id, state, dirtyType, flags, data);
+        return new Row(id, state, dirtyType, flags, data, adjacency);
       }
     }
   }
@@ -1416,18 +1623,22 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private void store(
       long id, int state, @Nullable String dirtyType, int flags, @Nullable byte[] data)
       throws SQLException {
-    // One row contains all completed metadata, so each auto-commit update is one atomic
-    // transaction.
+    // State-only updates change the checked header atomically. Callers changing adjacency or a
+    // payload enclose all corresponding rows and this header in the same transaction.
     byte[] key = null;
+    byte[] identity = null;
+    byte[] adjacency = null;
     if (data != null) {
       try (PreparedStatement select =
-          database.prepareStatement("SELECT key FROM nodes WHERE id=?")) {
+          database.prepareStatement("SELECT identity,key,adjacency FROM nodes WHERE id=?")) {
         select.setLong(1, id);
         try (ResultSet rows = select.executeQuery()) {
           if (!rows.next()) {
             throw new StaleEntryException(id);
           }
-          key = rows.getBytes(1);
+          identity = rows.getBytes(1);
+          key = rows.getBytes(2);
+          adjacency = rows.getBytes(3);
         }
       }
     }
@@ -1437,7 +1648,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       statement.setInt(1, state);
       statement.setString(2, dirtyType);
       statement.setBytes(3, data);
-      statement.setBytes(4, data == null ? null : digest(id, state, dirtyType, flags, key, data));
+      statement.setBytes(
+          4,
+          data == null
+              ? null
+              : digest(id, state, dirtyType, flags, identity, key, adjacency, data));
       statement.setInt(5, flags);
       statement.setLong(6, id);
       if (statement.executeUpdate() != 1) {
@@ -1450,10 +1665,6 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       throws SQLException, IOException {
     SkyValue value = entry.getValueMaybeWithMetadataNonBlocking();
     StoredReference reference = value instanceof StoredReference stored ? stored : null;
-    if (externalValues == null) {
-      store(id, DONE, null, flags, data);
-      return;
-    }
     database.setAutoCommit(false);
     try {
       if (reference != null) {
@@ -1492,6 +1703,20 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           install.executeUpdate();
         }
       }
+      Adjacency next = writeCompletedAdjacency(id, entry, row(id).adjacency());
+      byte[] payload = encodeGraphValue(value);
+      try (PreparedStatement writeValue =
+          database.prepareStatement(
+              "INSERT INTO node_values VALUES(?,?,?,?) ON CONFLICT(node_id) DO UPDATE SET"
+                  + " generation=excluded.generation,data=excluded.data,checksum=excluded.checksum")) {
+        writeValue.setLong(1, id);
+        writeValue.setLong(2, next.generation());
+        writeValue.setBytes(3, payload);
+        writeValue.setBytes(4, payloadChecksum(id, next.generation(), payload));
+        writeValue.executeUpdate();
+        payloadBytesWritten += payload.length;
+      }
+      storeAdjacency(id, next);
       store(id, DONE, null, flags, data);
       externalCommitHook.accept(ExternalCommitPoint.BEFORE_COMMIT);
       database.commit();
@@ -1501,6 +1726,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       externalCommitHook.accept(ExternalCommitPoint.AFTER_COMMIT);
     } catch (SQLException | IOException | RuntimeException e) {
       database.rollback();
+      if (e instanceof IllegalStateException && !(e instanceof CapacityException)) {
+        poisoned = e;
+      }
       throw e;
     } finally {
       database.setAutoCommit(true);
@@ -1510,10 +1738,785 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       externalValues.published(entry.getKey(), prepared.owner, prepared.original);
     }
     drainExternalReleases();
+    collectAdjacencyHistory(id);
+  }
+
+  private static byte[] payloadChecksum(long id, long generation, byte[] payload) {
+    return digest(id, 10, null, 0, longs(generation), payload);
+  }
+
+  private static byte[] longs(long... values) {
+    ByteBuffer bytes = ByteBuffer.allocate(values.length * Long.BYTES);
+    for (long value : values) {
+      bytes.putLong(value);
+    }
+    return bytes.array();
+  }
+
+  private static byte[] groupChecksum(long id, long generation, int ordinal, int size) {
+    return digest(id, 11, null, 0, longs(generation, ordinal, size));
+  }
+
+  private static byte[] directChecksum(
+      long id, long generation, int group, int ordinal, byte[] identity, byte[] key) {
+    return digest(id, 12, null, 0, longs(generation, group, ordinal), identity, key);
+  }
+
+  private static byte[] reverseChecksum(
+      long id, long born, long dead, byte[] identity, byte[] key) {
+    return digest(id, 13, null, 0, longs(born, dead), identity, key);
+  }
+
+  private byte[] readPayload(Row row) throws SQLException, IOException {
+    try (PreparedStatement select =
+        database.prepareStatement(
+            "SELECT generation,length(data),length(checksum),data,checksum,typeof(generation) FROM"
+                + " node_values WHERE node_id=?")) {
+      select.setLong(1, row.id());
+      try (ResultSet result = select.executeQuery()) {
+        if (!result.next()
+            || !"integer".equals(result.getString(6))
+            || result.getLong(1) != row.adjacency().generation()
+            || result.getLong(2) <= 0
+            || result.getLong(2) > limits.maxRecordBytes()
+            || result.getLong(3) != 32) {
+          throw new IOException("Missing or invalid graph payload row");
+        }
+        byte[] payload = result.getBytes(4);
+        payloadBytesRead += payload.length;
+        if (!MessageDigest.isEqual(
+            result.getBytes(5), payloadChecksum(row.id(), row.adjacency().generation(), payload))) {
+          throw new IOException("Graph payload checksum mismatch");
+        }
+        return payload;
+      }
+    }
+  }
+
+  private void storeAdjacency(long id, Adjacency adjacency) throws SQLException {
+    try (PreparedStatement update =
+        database.prepareStatement("UPDATE nodes SET adjacency=? WHERE id=?")) {
+      update.setBytes(1, adjacency.bytes());
+      update.setLong(2, id);
+      if (update.executeUpdate() != 1) {
+        throw new StaleEntryException(id);
+      }
+    }
+  }
+
+  private static long nextRevision(long previous) throws IOException {
+    if (previous == Long.MAX_VALUE) {
+      throw new IOException("Graph adjacency generation exhausted");
+    }
+    return previous + 1;
+  }
+
+  /** Called only inside the completed-header/value/owner transaction. */
+  private Adjacency writeCompletedAdjacency(long id, NativeEntry entry, Adjacency previous)
+      throws SQLException, IOException {
+    long generation = nextRevision(previous.generation());
+    long revision = nextRevision(previous.reverseRevision());
+    int groups = 0;
+    int directCount = 0;
+    long directBytes = 0;
+    GroupedDeps deps = GroupedDeps.decompress(entry.getCompressedDirectDepsForDoneEntry());
+    try (PreparedStatement groupWrite =
+            database.prepareStatement("INSERT INTO dependency_groups VALUES(?,?,?,?,?)");
+        PreparedStatement edgeWrite =
+            database.prepareStatement("INSERT INTO direct_edges VALUES(?,?,?,?,?,?,?)")) {
+      for (List<SkyKey> group : deps) {
+        if (group.isEmpty()) {
+          throw new IOException("Completed dependency groups must be nonempty");
+        }
+        groupWrite.setLong(1, id);
+        groupWrite.setLong(2, generation);
+        groupWrite.setInt(3, groups);
+        groupWrite.setInt(4, group.size());
+        groupWrite.setBytes(5, groupChecksum(id, generation, groups, group.size()));
+        groupWrite.executeUpdate();
+        adjacencyRowsWritten++;
+        int ordinal = 0;
+        for (SkyKey key : group) {
+          byte[] identity = keyIdentityBytes(key);
+          byte[] full = keyBytes(key);
+          edgeWrite.setLong(1, id);
+          edgeWrite.setLong(2, generation);
+          edgeWrite.setInt(3, groups);
+          edgeWrite.setInt(4, ordinal);
+          edgeWrite.setBytes(5, identity);
+          edgeWrite.setBytes(6, full);
+          edgeWrite.setBytes(7, directChecksum(id, generation, groups, ordinal, identity, full));
+          edgeWrite.executeUpdate();
+          adjacencyRowsWritten++;
+          directCount++;
+          directBytes += full.length;
+          ordinal++;
+        }
+        groups++;
+      }
+    }
+    // DONE point operations never enter this path. Native dirty reconstruction already owns the
+    // complete adjacency; publication replaces it atomically while preserving escaped old views.
+    if (previous.reverseCount() != 0) {
+      try (AdjacencyCursor cursor = new AdjacencyCursor(newAdjacencyToken(id, previous, true))) {
+        while (cursor.hasNext()) {
+          Edge edge = cursor.nextEdge();
+          retireReverse(id, edge, revision);
+        }
+      }
+    }
+    int reverseCount = 0;
+    long reverseBytes = 0;
+    for (SkyKey parent : entry.getReverseDepsForDoneEntry()) {
+      byte[] identity = keyIdentityBytes(parent);
+      byte[] full = keyBytes(parent);
+      insertReverse(id, revision, identity, full);
+      reverseCount++;
+      reverseBytes += full.length;
+    }
+    return new Adjacency(
+        generation, groups, directCount, revision, reverseCount, directBytes, reverseBytes);
+  }
+
+  private record Edge(long position, int group, int ordinal, byte[] identity, byte[] key) {}
+
+  private void insertReverse(long id, long revision, byte[] identity, byte[] key)
+      throws SQLException {
+    try (PreparedStatement insert =
+        database.prepareStatement("INSERT INTO reverse_edges VALUES(?,?,NULL,?,?,?)")) {
+      insert.setLong(1, id);
+      insert.setLong(2, revision);
+      insert.setBytes(3, identity);
+      insert.setBytes(4, key);
+      insert.setBytes(5, reverseChecksum(id, revision, 0, identity, key));
+      insert.executeUpdate();
+      adjacencyRowsWritten++;
+    }
+  }
+
+  private void retireReverse(long id, Edge edge, long revision) throws SQLException, IOException {
+    try (PreparedStatement update =
+        database.prepareStatement(
+            "UPDATE reverse_edges SET dead=?,checksum=? WHERE node_id=? AND born=?"
+                + " AND identity=? AND dead IS NULL")) {
+      update.setLong(1, revision);
+      update.setBytes(
+          2, reverseChecksum(id, edge.position(), revision, edge.identity(), edge.key()));
+      update.setLong(3, id);
+      update.setLong(4, edge.position());
+      update.setBytes(5, edge.identity());
+      if (update.executeUpdate() != 1) {
+        throw new IOException("Missing live reverse dependency");
+      }
+      adjacencyRowsWritten++;
+    }
+  }
+
+  private void mutateDoneReverse(
+      Row row, Collection<SkyKey> parents, boolean add, boolean tolerateAbsent)
+      throws SQLException, IOException {
+    Adjacency before = row.adjacency();
+    long revision = nextRevision(before.reverseRevision());
+    int count = before.reverseCount();
+    long bytes = before.reverseKeyBytes();
+    database.setAutoCommit(false);
+    try {
+      for (SkyKey parent : parents) {
+        byte[] identity = keyIdentityBytes(parent);
+        Edge existing = null;
+        try (PreparedStatement query =
+            database.prepareStatement(
+                "SELECT"
+                    + " born,dead,length(identity),length(key),length(checksum),identity,key,checksum,typeof(born),typeof(dead)"
+                    + " FROM reverse_edges WHERE node_id=? AND identity=? AND dead IS NULL")) {
+          query.setLong(1, row.id());
+          query.setBytes(2, identity);
+          try (ResultSet result = query.executeQuery()) {
+            if (result.next()) {
+              existing = reverseEdge(row.id(), result);
+              adjacencyRowsRead++;
+              if (existing.position() > before.reverseRevision()) {
+                throw new IOException("Reverse edge newer than its completed header");
+              }
+            }
+          }
+        }
+        if (add) {
+          if (existing != null) {
+            throw new IllegalStateException("Duplicate reverse dependency: " + parent);
+          }
+          byte[] full = keyBytes(parent);
+          checkCapacity(
+              "reverse dependency slots", (long) count + 1, growthLimits.reverseDepSlots());
+          checkCapacity("reverse operations", 1, growthLimits.reverseOperationSlots());
+          checkCapacity(
+              "edge key bytes",
+              before.directKeyBytes() + bytes + full.length,
+              growthLimits.edgeKeyBytes());
+          insertReverse(row.id(), revision, identity, full);
+          count++;
+          bytes += full.length;
+        } else if (existing != null) {
+          checkCapacity("reverse operations", 1, growthLimits.reverseOperationSlots());
+          retireReverse(row.id(), existing, revision);
+          count--;
+          bytes -= existing.key().length;
+        } else if (!tolerateAbsent) {
+          throw new IllegalStateException("Missing reverse dependency: " + parent);
+        }
+      }
+      if (count < 0 || bytes < 0) {
+        throw new IOException("Invalid reverse adjacency accounting");
+      }
+      storeAdjacency(
+          row.id(),
+          new Adjacency(
+              before.generation(),
+              before.groups(),
+              before.directCount(),
+              revision,
+              count,
+              before.directKeyBytes(),
+              bytes));
+      store(row.id(), row.state(), row.dirtyType(), row.flags(), row.data());
+      database.commit();
+      recordsWritten++;
+    } catch (SQLException | IOException | RuntimeException e) {
+      database.rollback();
+      // Keep the native graph's fail-closed consistency contract. Capacity rejection is safe to
+      // retry after rollback; a missing/duplicate reverse dependency is a consistency violation.
+      if (e instanceof IllegalStateException && !(e instanceof CapacityException)) {
+        poisoned = e;
+      }
+      throw e;
+    } finally {
+      database.setAutoCommit(true);
+    }
+    collectAdjacencyHistory(row.id());
+  }
+
+  private Edge reverseEdge(long id, ResultSet row) throws SQLException, IOException {
+    long born = row.getLong(1);
+    long dead = row.getLong(2);
+    boolean live = row.wasNull();
+    if (!"integer".equals(row.getString(9))
+        || born <= 0
+        || !(live ? "null" : "integer").equals(row.getString(10))
+        || (!live && dead <= born)) {
+      throw new IOException("Invalid reverse dependency revision");
+    }
+    checkEdgeLengths(row.getLong(3), row.getLong(4), row.getLong(5));
+    byte[] identity = row.getBytes(6);
+    byte[] key = row.getBytes(7);
+    if (!MessageDigest.isEqual(
+        row.getBytes(8), reverseChecksum(id, born, live ? 0 : dead, identity, key))) {
+      throw new IOException("Reverse dependency checksum mismatch");
+    }
+    return new Edge(born, -1, -1, identity, key);
+  }
+
+  private void checkEdgeLengths(long identity, long key, long checksum) throws IOException {
+    if (identity <= 0
+        || identity > limits.maxKeyBytes()
+        || key < 0
+        || key > limits.maxKeyBytes()
+        || checksum != 32) {
+      throw new IOException("Invalid encoded dependency row length");
+    }
+  }
+
+  private static final class AdjacencyToken {
+    final long tokenId;
+    final long nodeId;
+    final Adjacency adjacency;
+    final boolean reverse;
+    final boolean invalidation;
+
+    AdjacencyToken(
+        long tokenId, long nodeId, Adjacency adjacency, boolean reverse, boolean invalidation) {
+      this.tokenId = tokenId;
+      this.nodeId = nodeId;
+      this.adjacency = adjacency;
+      this.reverse = reverse;
+      this.invalidation = invalidation;
+    }
+  }
+
+  private static final class AdjacencyReference extends WeakReference<AdjacencyToken> {
+    final long tokenId;
+    final long nodeId;
+    final Adjacency adjacency;
+    final boolean reverse;
+    final long charge;
+    long pageBytes;
+
+    AdjacencyReference(AdjacencyToken token, ReferenceQueue<AdjacencyToken> queue, long charge) {
+      super(token, queue);
+      tokenId = token.tokenId;
+      nodeId = token.nodeId;
+      adjacency = token.adjacency;
+      reverse = token.reverse;
+      this.charge = charge;
+    }
+  }
+
+  private AdjacencyToken newAdjacencyToken(long id, Adjacency adjacency, boolean reverse) {
+    return newAdjacencyToken(id, adjacency, reverse, false);
+  }
+
+  private AdjacencyToken newAdjacencyToken(
+      long id, Adjacency adjacency, boolean reverse, boolean invalidation) {
+    // Includes the last canonical cursor key after a page has been consumed and released.
+    long charge = ADJACENCY_VIEW_BYTES + limits.maxKeyBytes();
+    reserve(charge);
+    AdjacencyToken token =
+        new AdjacencyToken(++nextAdjacencyView, id, adjacency, reverse, invalidation);
+    adjacencyViews.put(token.tokenId, new AdjacencyReference(token, adjacencyQueue, charge));
+    return token;
+  }
+
+  private void releaseAdjacencyToken(AdjacencyToken token) throws SQLException {
+    AdjacencyReference reference = adjacencyViews.remove(token.tokenId);
+    if (reference != null) {
+      reservedBytes -= reference.charge + reference.pageBytes;
+      collectAdjacencyHistory(reference.nodeId);
+    }
+  }
+
+  private void drainAdjacencyViews() throws SQLException {
+    AdjacencyReference reference;
+    while ((reference = (AdjacencyReference) adjacencyQueue.poll()) != null) {
+      if (adjacencyViews.remove(reference.tokenId, reference)) {
+        reservedBytes -= reference.charge + reference.pageBytes;
+        collectAdjacencyHistory(reference.nodeId);
+      }
+    }
+  }
+
+  /** No JDBC cursor or transaction outlives a single page read. */
+  private Collection<SkyKey> adjacencyView(Row row, boolean reverse) {
+    return adjacencyView(row, reverse, false);
+  }
+
+  private Collection<SkyKey> adjacencyView(Row row, boolean reverse, boolean invalidation) {
+    AdjacencyToken token = newAdjacencyToken(row.id(), row.adjacency(), reverse, invalidation);
+    return Collections.unmodifiableCollection(
+        new AbstractCollection<>() {
+          @Override
+          public int size() {
+            synchronized (DiskBackedProcessableGraph.this) {
+              checkOpen();
+              return token.reverse ? token.adjacency.reverseCount() : token.adjacency.directCount();
+            }
+          }
+
+          @Override
+          public Iterator<SkyKey> iterator() {
+            synchronized (DiskBackedProcessableGraph.this) {
+              checkOpen();
+              try {
+                return new AdjacencyCursor(
+                    newAdjacencyToken(
+                        token.nodeId, token.adjacency, token.reverse, token.invalidation));
+              } catch (RuntimeException | Error e) {
+                if (token.invalidation) {
+                  poisoned = e;
+                }
+                throw e;
+              }
+            }
+          }
+        });
+  }
+
+  private int adjacencyPageBytes() {
+    return (int)
+        Math.max(2L * limits.maxKeyBytes() + 128, Math.min(65536, limits.maxRecordBytes()));
+  }
+
+  /** Rows are independently checksummed. Integrity is verified on consumption, including EOF. */
+  private final class AdjacencyCursor implements Iterator<SkyKey>, AutoCloseable {
+    private final AdjacencyToken token;
+    private List<Edge> page = List.of();
+    private int offset;
+    private boolean ended;
+    private long reverseAfter;
+    private byte[] reverseIdentityAfter = new byte[0];
+    private int group;
+    private int groupSize;
+    private int ordinal;
+    private int consumed;
+    private long consumedKeyBytes;
+
+    AdjacencyCursor(AdjacencyToken token) {
+      this.token = token;
+    }
+
+    private void releasePage() {
+      AdjacencyReference reference = adjacencyViews.get(token.tokenId);
+      if (reference != null) {
+        reservedBytes -= reference.pageBytes;
+        reference.pageBytes = 0;
+      }
+      page = List.of();
+      offset = 0;
+    }
+
+    private void admitRow(int bytes) {
+      reserve(bytes);
+      adjacencyViews.get(token.tokenId).pageBytes += bytes;
+    }
+
+    @Override
+    public boolean hasNext() {
+      synchronized (DiskBackedProcessableGraph.this) {
+        checkOpen();
+        if (offset < page.size()) {
+          return true;
+        }
+        if (ended) {
+          return false;
+        }
+        releasePage();
+        try {
+          if (token.reverse) {
+            readReversePage();
+          } else {
+            readDirectPage();
+          }
+          return offset < page.size();
+        } catch (SQLException | IOException e) {
+          releasePage();
+          throw failure(e);
+        } catch (RuntimeException | Error e) {
+          releasePage();
+          if (token.invalidation) {
+            // This cursor may already have exposed a dirty child but not all of its parents.
+            // A partially propagated invalidation must never acquire a clean shutdown marker.
+            poisoned = e;
+          }
+          throw e;
+        }
+      }
+    }
+
+    private void finish() throws IOException {
+      int expected = token.reverse ? token.adjacency.reverseCount() : token.adjacency.directCount();
+      long expectedBytes =
+          token.reverse ? token.adjacency.reverseKeyBytes() : token.adjacency.directKeyBytes();
+      if (consumed != expected || consumedKeyBytes != expectedBytes) {
+        throw new IOException("Dependency terminal count/byte mismatch");
+      }
+      ended = true;
+    }
+
+    private void readReversePage() throws SQLException, IOException {
+      ArrayList<Edge> next = new ArrayList<>();
+      int bytes = 0;
+      try (PreparedStatement select =
+          database.prepareStatement(
+              "SELECT"
+                  + " born,dead,length(identity),length(key),length(checksum),identity,key,checksum,typeof(born),typeof(dead)"
+                  + " FROM reverse_edges WHERE node_id=? AND born<=? AND (dead IS NULL OR dead>?)"
+                  + " AND (born,identity)>(?,?) ORDER BY born,identity LIMIT ?")) {
+        select.setLong(1, token.nodeId);
+        select.setLong(2, token.adjacency.reverseRevision());
+        select.setLong(3, token.adjacency.reverseRevision());
+        // First page has a zero sentinel; valid revisions are strictly positive. A malformed
+        // hidden revision is detected by the independently checksummed header's terminal count.
+        select.setLong(4, reverseAfter);
+        select.setBytes(5, reverseIdentityAfter);
+        select.setInt(6, ADJACENCY_PAGE_ROWS);
+        try (ResultSet rows = select.executeQuery()) {
+          while (rows.next()) {
+            checkEdgeLengths(rows.getLong(3), rows.getLong(4), rows.getLong(5));
+            int charge = Math.toIntExact(rows.getLong(3) + rows.getLong(4) + 96);
+            if (!next.isEmpty() && charge > adjacencyPageBytes() - bytes) {
+              break;
+            }
+            admitRow(charge);
+            Edge edge = reverseEdge(token.nodeId, rows);
+            adjacencyRowsRead++;
+            next.add(edge);
+            bytes += charge;
+          }
+        }
+      }
+      if (next.isEmpty()) {
+        finish();
+      } else {
+        page = next;
+        peakAdjacencyPageRows = Math.max(peakAdjacencyPageRows, next.size());
+        peakAdjacencyPageBytes = Math.max(peakAdjacencyPageBytes, bytes);
+      }
+    }
+
+    private void readDirectPage() throws SQLException, IOException {
+      if (groupSize == 0) {
+        if (group == token.adjacency.groups()) {
+          // Includes missing/extra groups and misplaced edges not selected by a valid group.
+          try (PreparedStatement select =
+              database.prepareStatement(
+                  "SELECT (SELECT count(*) FROM dependency_groups WHERE node_id=? AND"
+                      + " generation=?), (SELECT count(*) FROM direct_edges WHERE node_id=? AND"
+                      + " generation=?)")) {
+            select.setLong(1, token.nodeId);
+            select.setLong(2, token.adjacency.generation());
+            select.setLong(3, token.nodeId);
+            select.setLong(4, token.adjacency.generation());
+            try (ResultSet result = select.executeQuery()) {
+              if (!result.next()
+                  || result.getLong(1) != token.adjacency.groups()
+                  || result.getLong(2) != token.adjacency.directCount()) {
+                throw new IOException("Dependency group/edge terminal count mismatch");
+              }
+            }
+          }
+          finish();
+          return;
+        }
+        groupSize = readGroupSize(token.nodeId, token.adjacency, group);
+        ordinal = 0;
+      }
+      ArrayList<Edge> next = new ArrayList<>();
+      int bytes = 0;
+      try (PreparedStatement select =
+          database.prepareStatement(
+              "SELECT ordinal,length(identity),length(key),length(checksum),identity,key,checksum,"
+                  + "typeof(ordinal) FROM direct_edges WHERE node_id=? AND generation=?"
+                  + " AND group_ordinal=? AND ordinal>=? ORDER BY ordinal LIMIT ?")) {
+        select.setLong(1, token.nodeId);
+        select.setLong(2, token.adjacency.generation());
+        select.setInt(3, group);
+        select.setInt(4, ordinal);
+        select.setInt(5, ADJACENCY_PAGE_ROWS);
+        try (ResultSet rows = select.executeQuery()) {
+          while (rows.next()) {
+            long storedOrdinal = rows.getLong(1);
+            if (!"integer".equals(rows.getString(8))
+                || storedOrdinal != ordinal + next.size()
+                || storedOrdinal >= groupSize) {
+              throw new IOException("Dependency ordinal discontinuity");
+            }
+            checkEdgeLengths(rows.getLong(2), rows.getLong(3), rows.getLong(4));
+            int charge = Math.toIntExact(rows.getLong(2) + rows.getLong(3) + 96);
+            if (!next.isEmpty() && charge > adjacencyPageBytes() - bytes) {
+              break;
+            }
+            admitRow(charge);
+            byte[] identity = rows.getBytes(5);
+            byte[] key = rows.getBytes(6);
+            if (!MessageDigest.isEqual(
+                rows.getBytes(7),
+                directChecksum(
+                    token.nodeId,
+                    token.adjacency.generation(),
+                    group,
+                    (int) storedOrdinal,
+                    identity,
+                    key))) {
+              throw new IOException("Direct dependency checksum mismatch");
+            }
+            adjacencyRowsRead++;
+            next.add(new Edge(0, group, (int) storedOrdinal, identity, key));
+            bytes += charge;
+          }
+        }
+      }
+      if (next.isEmpty()) {
+        throw new IOException("Missing direct dependency row");
+      }
+      page = next;
+      peakAdjacencyPageRows = Math.max(peakAdjacencyPageRows, next.size());
+      peakAdjacencyPageBytes = Math.max(peakAdjacencyPageBytes, bytes);
+    }
+
+    Edge nextEdge() {
+      synchronized (DiskBackedProcessableGraph.this) {
+        if (!hasNext()) {
+          throw new NoSuchElementException();
+        }
+        Edge edge = page.get(offset++);
+        consumed++;
+        consumedKeyBytes += edge.key().length;
+        if (token.reverse) {
+          reverseAfter = edge.position();
+          reverseIdentityAfter = edge.identity();
+        } else if (++ordinal == groupSize) {
+          group++;
+          groupSize = 0;
+        }
+        return edge;
+      }
+    }
+
+    @Override
+    public SkyKey next() {
+      synchronized (DiskBackedProcessableGraph.this) {
+        Edge edge = nextEdge();
+        try {
+          return decodeEdgeKey(edge);
+        } catch (IOException e) {
+          throw failure(e);
+        } catch (RuntimeException | Error e) {
+          if (token.invalidation) {
+            poisoned = e;
+          }
+          throw e;
+        }
+      }
+    }
+
+    @Override
+    public void close() throws SQLException {
+      releasePage();
+      releaseAdjacencyToken(token);
+    }
+  }
+
+  private SkyKey decodeEdgeKey(Edge edge) throws IOException {
+    SkyKey key = codec.decodeKey(edge.key());
+    if (!java.util.Arrays.equals(keyIdentityBytes(key), edge.identity())) {
+      throw new IOException("Dependency canonical identity mismatch");
+    }
+    return key;
+  }
+
+  private int readGroupSize(long id, Adjacency adjacency, int group)
+      throws SQLException, IOException {
+    try (PreparedStatement select =
+        database.prepareStatement(
+            "SELECT size,length(checksum),checksum,typeof(size),typeof(ordinal)"
+                + " FROM dependency_groups WHERE node_id=? AND generation=? AND ordinal=?")) {
+      select.setLong(1, id);
+      select.setLong(2, adjacency.generation());
+      select.setInt(3, group);
+      try (ResultSet result = select.executeQuery()) {
+        if (!result.next()
+            || !"integer".equals(result.getString(4))
+            || !"integer".equals(result.getString(5))
+            || result.getLong(1) <= 0
+            || result.getLong(1) > adjacency.directCount()
+            || result.getLong(2) != 32) {
+          throw new IOException("Missing or invalid dependency group");
+        }
+        int size = result.getInt(1);
+        if (!MessageDigest.isEqual(
+            result.getBytes(3), groupChecksum(id, adjacency.generation(), group, size))) {
+          throw new IOException("Dependency group checksum mismatch");
+        }
+        adjacencyRowsRead++;
+        return size;
+      }
+    }
+  }
+
+  private GroupedDeps readDirectDeps(Row row) throws SQLException, IOException {
+    checkCapacity("dependency groups", row.adjacency().groups(), growthLimits.dependencyGroups());
+    checkCapacity(
+        "direct dependency slots", row.adjacency().directCount(), growthLimits.directDepSlots());
+    checkCapacity("edge key bytes", row.adjacency().directKeyBytes(), growthLimits.edgeKeyBytes());
+    GroupedDeps result = new GroupedDeps();
+    try (AdjacencyCursor cursor =
+        new AdjacencyCursor(newAdjacencyToken(row.id(), row.adjacency(), false))) {
+      ArrayList<SkyKey> group = new ArrayList<>();
+      int ordinal = 0;
+      while (cursor.hasNext()) {
+        Edge edge = cursor.nextEdge();
+        if (edge.group() != ordinal) {
+          result.appendGroup(group);
+          group = new ArrayList<>();
+          ordinal = edge.group();
+        }
+        group.add(decodeEdgeKey(edge));
+      }
+      if (!group.isEmpty()) {
+        result.appendGroup(group);
+      }
+    }
+    return result;
+  }
+
+  private List<SkyKey> readReverseDeps(Row row) throws SQLException, IOException {
+    checkCapacity(
+        "reverse dependency slots", row.adjacency().reverseCount(), growthLimits.reverseDepSlots());
+    checkCapacity("edge key bytes", row.adjacency().reverseKeyBytes(), growthLimits.edgeKeyBytes());
+    List<SkyKey> result = new ArrayList<>();
+    try (AdjacencyCursor cursor =
+        new AdjacencyCursor(newAdjacencyToken(row.id(), row.adjacency(), true))) {
+      while (cursor.hasNext()) {
+        result.add(cursor.next());
+      }
+    }
+    return result;
+  }
+
+  /** Reclaims only history older than all escaped snapshots. No payload is fetched. */
+  private void collectAdjacencyHistory(long id) throws SQLException {
+    long generation = Long.MAX_VALUE;
+    long revision = Long.MAX_VALUE;
+    boolean live = false;
+    try (PreparedStatement select =
+        database.prepareStatement("SELECT length(adjacency),adjacency FROM nodes WHERE id=?")) {
+      select.setLong(1, id);
+      try (ResultSet result = select.executeQuery()) {
+        if (result.next()) {
+          live = true;
+          // Fixed-size metadata was validated by the owning operation. Do not decode keys/values.
+          if (result.getLong(1) > 44) {
+            throw new SQLException("Invalid graph adjacency header length during reclamation");
+          }
+          byte[] bytes = result.getBytes(2);
+          if (bytes != null && bytes.length == 44) {
+            ByteBuffer input = ByteBuffer.wrap(bytes);
+            generation = input.getLong();
+            input.position(16);
+            revision = input.getLong();
+          }
+        }
+      }
+    }
+    boolean directPinned = false;
+    boolean reversePinned = false;
+    for (AdjacencyReference reference : adjacencyViews.values()) {
+      if (reference.nodeId == id) {
+        if (reference.reverse) {
+          reversePinned = true;
+          revision = Math.min(revision, reference.adjacency.reverseRevision());
+        } else {
+          directPinned = true;
+          generation = Math.min(generation, reference.adjacency.generation());
+        }
+      }
+    }
+    for (String table : List.of("direct_edges", "dependency_groups")) {
+      try (PreparedStatement delete =
+          database.prepareStatement(
+              "DELETE FROM "
+                  + table
+                  + " WHERE node_id=? AND "
+                  + (!directPinned && !live ? "1=1" : "generation<?"))) {
+        delete.setLong(1, id);
+        if (directPinned || live) {
+          delete.setLong(2, generation);
+        }
+        adjacencyRowsWritten += delete.executeUpdate();
+      }
+    }
+    try (PreparedStatement delete =
+        database.prepareStatement(
+            "DELETE FROM reverse_edges WHERE node_id=? AND "
+                + (!live && !reversePinned ? "1=1" : "dead IS NOT NULL AND dead<=?"))) {
+      delete.setLong(1, id);
+      if (live || reversePinned) {
+        delete.setLong(2, revision);
+      }
+      adjacencyRowsWritten += delete.executeUpdate();
+    }
   }
 
   private static byte[] digest(
-      long id, int state, @Nullable String dirtyType, int flags, byte[] key, byte[] data) {
+      long id, int state, @Nullable String dirtyType, int flags, byte[]... fields) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       digest.update(
@@ -1524,8 +2527,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
               .array());
       digestField(
           digest, dirtyType == null ? new byte[0] : dirtyType.getBytes(StandardCharsets.UTF_8));
-      digestField(digest, key);
-      digestField(digest, data);
+      for (byte[] field : fields) {
+        digestField(digest, field);
+      }
       return digest.digest();
     } catch (NoSuchAlgorithmException e) {
       throw new AssertionError("JDK must support SHA-256", e);
@@ -1549,7 +2553,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       Row row = row(id);
       NativeEntry entry = active.get(id);
       if (entry == null) {
-        Object metadataResult = metadataOperation(row, method.getName(), arguments);
+        Object metadataResult = metadataOperation(row, key, method.getName(), arguments);
         if (metadataResult != NATIVE_OPERATION) {
           return metadataResult;
         }
@@ -1561,7 +2565,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         // Reserve before decoding, even when this call will only inspect a DONE record.
         reserve(activeCharge());
         acquiredActive = true;
-        entry = row.data() == null ? new NativeEntry(key) : decode(id, key, row.data());
+        entry = row.data() == null ? new NativeEntry(key) : decode(key, row);
         if (row.state() == DIRTY) {
           entry.markDirty(NodeEntry.DirtyType.valueOf(row.dirtyType()));
         } else if (row.state() == ACTIVE) {
@@ -1586,9 +2590,16 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       long retiredKeyBytes = 0;
       int groupsBeforeRetirement = 0;
       if (method.getName().equals("retireInvocationDependencies")) {
-        groupsBeforeRetirement = entry.getTemporaryDirectDeps().numGroups();
+        GroupedDeps deps = entry.getTemporaryDirectDeps();
+        groupsBeforeRetirement = deps.numGroups();
         for (SkyKey child : (Set<SkyKey>) arguments[0]) {
-          retiredKeyBytes += keyBytes(child).length;
+          // Equal keys can have different diagnostic bytes. Refund the admitted representative,
+          // while leaving missing-child rejection to native retirement before any credit returns.
+          SkyKey admitted =
+              deps instanceof GroupedDeps.Invocation invocation
+                  ? invocation.storedKey(child)
+                  : null;
+          retiredKeyBytes += keyBytes(admitted == null ? child : admitted).length;
         }
       }
       try {
@@ -1783,12 +2794,37 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   /** Closed-form operations on persisted DONE/unscheduled DIRTY metadata never decode a payload. */
-  private Object metadataOperation(Row row, String method, Object[] arguments)
+  private Object metadataOperation(Row row, SkyKey nodeKey, String method, Object[] arguments)
       throws IOException, SQLException {
     if (row.state() == ACTIVE) {
       return NATIVE_OPERATION;
     }
     switch (method) {
+      case "addReverseDepAndCheckIfDone":
+        if (row.state() == DONE) {
+          if (arguments[0] != null) {
+            mutateDoneReverse(row, List.of((SkyKey) arguments[0]), true, false);
+          }
+          return NodeEntry.DependencyState.DONE;
+        }
+        break;
+      case "checkIfDoneForDirtyReverseDep":
+        if (row.state() == DONE) {
+          return NodeEntry.DependencyState.DONE;
+        }
+        break;
+      case "removeReverseDep":
+        if (row.state() == DONE) {
+          mutateDoneReverse(row, List.of((SkyKey) arguments[0]), false, false);
+          return null;
+        }
+        break;
+      case "removeReverseDepsFromDoneEntryDueToDeletion":
+        if (row.state() == DONE) {
+          mutateDoneReverse(row, (Collection<SkyKey>) arguments[0], false, true);
+          return null;
+        }
+        break;
       case "isDone":
         return row.state() == DONE;
       case "isDirty":
@@ -1813,15 +2849,18 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         try (DataInputStream input = recordInput(row.data())) {
           skipField(input); // last changed version
           Version lastEvaluated = codec.decodeVersion(readField(input));
-          skipField(input); // opaque completed payload, deliberately not decoded
           return new InMemoryNodeEntry.ChangePruningMetadata(
-              readEdges(input).deps().getAllElementsAsIterable(), lastEvaluated);
+              adjacencyView(row, false), lastEvaluated);
         }
       case "getValueMaybeWithMetadata", "getValueMaybeWithMetadataNonBlocking":
         if (row.state() != DONE) {
           return null;
         }
-        break;
+        return decodeGraphValue(row.id(), nodeKey, readPayload(row));
+      case "toValueNonBlocking":
+        return row.data() == null
+            ? null
+            : ValueWithMetadata.justValue(decodeGraphValue(row.id(), nodeKey, readPayload(row)));
       case "getErrorInfo":
         if (row.state() == DONE && (row.flags() & HAS_ERROR) == 0) {
           return null;
@@ -1829,36 +2868,36 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         break;
       case "getDirectDeps":
         if (row.state() == DONE) {
-          return edges(row.data()).deps().getAllElementsAsIterable();
+          return adjacencyView(row, false);
         }
         break;
       case "getCompressedDirectDepsForDoneEntry":
         if (row.state() == DONE) {
-          return edges(row.data()).deps().compress();
+          return readDirectDeps(row).compress();
         }
         break;
       case "hasAtLeastOneDep":
         if (row.state() == DONE) {
-          return !edges(row.data()).deps().isEmpty();
+          return row.adjacency().directCount() != 0;
         }
         break;
       case "noDepsLastBuild":
         if (row.state() == DIRTY) {
-          return edges(row.data()).deps().isEmpty();
+          return row.adjacency().directCount() == 0;
         }
         break;
       case "getReverseDepsForDoneEntry":
         if (row.state() == DONE) {
-          return edges(row.data()).reverse();
+          return adjacencyView(row, true);
         }
         break;
       case "getAllReverseDepsForNodeBeingDeleted":
-        return row.data() == null ? List.of() : edges(row.data()).reverse();
+        return row.data() == null ? List.of() : adjacencyView(row, true);
       case "getAllDirectDepsForIncompleteNode":
         if (row.state() != DONE) {
           return row.data() == null
               ? ImmutableSet.of()
-              : ImmutableSet.copyOf(edges(row.data()).deps().getAllElementsAsIterable());
+              : ImmutableSet.copyOf(readDirectDeps(row).getAllElementsAsIterable());
         }
         break;
       case "markDirty":
@@ -1867,14 +2906,17 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           if (requested == NodeEntry.DirtyType.REWIND && (row.flags() & HAS_ERROR) != 0) {
             return NATIVE_OPERATION; // Preserve native error-specific rewind reporting.
           }
-          Edges previous = edges(row.data());
-          if (requested == NodeEntry.DirtyType.DIRTY && previous.deps().isEmpty()) {
+          if (requested == NodeEntry.DirtyType.DIRTY && row.adjacency().directCount() == 0) {
             throw new IllegalStateException("A dependency-free node cannot be marked DIRTY");
           }
+          // Admit the escaping invalidation snapshot before changing persisted state. A capacity
+          // rejection must not leave a dirty child whose caller never received its parent set.
+          Collection<SkyKey> reverse =
+              requested == NodeEntry.DirtyType.REWIND ? null : adjacencyView(row, true, true);
           store(row.id(), DIRTY, requested.name(), row.flags(), row.data());
           return requested == NodeEntry.DirtyType.REWIND
               ? NodeEntry.MarkedDirtyResult.forRewinding()
-              : NodeEntry.MarkedDirtyResult.withReverseDeps(previous.reverse());
+              : NodeEntry.MarkedDirtyResult.withReverseDeps(reverse);
         }
         if (row.state() == DIRTY) {
           boolean changed = !NodeEntry.DirtyType.DIRTY.name().equals(row.dirtyType());
@@ -1913,8 +2955,6 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     };
   }
 
-  private record Edges(GroupedDeps deps, List<SkyKey> reverse) {}
-
   private DataInputStream recordInput(byte[] bytes) throws IOException {
     DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes));
     if (input.readInt() != FORMAT) {
@@ -1929,37 +2969,6 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       throw new IOException("Invalid graph record field length");
     }
     input.skipNBytes(length);
-  }
-
-  private Edges edges(byte[] bytes) throws IOException {
-    try (DataInputStream input = recordInput(bytes)) {
-      skipField(input); // last changed version
-      skipField(input); // last evaluated version
-      skipField(input); // opaque value and event/error metadata, deliberately not decoded
-      return readEdges(input);
-    }
-  }
-
-  private Edges readEdges(DataInputStream input) throws IOException {
-    GroupedDeps deps = new GroupedDeps();
-    int groups = readCount(input);
-    for (int group = 0; group < groups; group++) {
-      int size = readCount(input);
-      List<SkyKey> keys = new ArrayList<>(size);
-      for (int i = 0; i < size; i++) {
-        keys.add(codec.decodeKey(readField(input)));
-      }
-      deps.appendGroup(keys);
-    }
-    int count = readCount(input);
-    List<SkyKey> reverse = new ArrayList<>(count);
-    for (int i = 0; i < count; i++) {
-      reverse.add(codec.decodeKey(readField(input)));
-    }
-    if (input.available() != 0) {
-      throw new IOException("Trailing graph record data");
-    }
-    return new Edges(deps, reverse);
   }
 
   private static boolean isIdleRead(String method) {
@@ -2006,23 +3015,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       out.writeInt(FORMAT);
       writeField(out, codec.encodeVersion(entry.version.lastChanged(), limits.maxRecordBytes()));
       writeField(out, codec.encodeVersion(entry.version.lastEvaluated(), limits.maxRecordBytes()));
-      // Metadata must be encoded by the injected codec, never silently stripped to the plain value.
-      SkyValue value = entry.getValueMaybeWithMetadataNonBlocking();
-      writeField(out, encodeGraphValue(value));
-      GroupedDeps deps = GroupedDeps.decompress(entry.getCompressedDirectDepsForDoneEntry());
-      out.writeInt(deps.numGroups());
-      for (int group = 0; group < deps.numGroups(); group++) {
-        List<SkyKey> keys = deps.getDepGroup(group);
-        out.writeInt(keys.size());
-        for (SkyKey key : keys) {
-          writeField(out, keyBytes(key));
-        }
-      }
-      Collection<SkyKey> reverse = entry.getReverseDepsForDoneEntry();
-      out.writeInt(reverse.size());
-      for (SkyKey key : reverse) {
-        writeField(out, keyBytes(key));
-      }
+      // Payload and adjacency have independent bounded rows. No combined node/edge blob exists.
     }
     return buffer.toByteArray();
   }
@@ -2106,62 +3099,38 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     return input.readNBytes(length);
   }
 
-  private static int readCount(DataInputStream input) throws IOException {
-    int count = input.readInt();
-    if (count < 0 || count > input.available() / Integer.BYTES) {
-      throw new IOException("Invalid graph record collection length");
-    }
-    return count;
-  }
-
-  private NativeEntry decode(long id, SkyKey key, byte[] bytes) throws IOException {
-    try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes))) {
+  private NativeEntry decode(SkyKey key, Row row) throws IOException, SQLException {
+    try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(row.data()))) {
       if (input.readInt() != FORMAT) {
         throw new IOException("Unknown graph record format");
       }
       Version changed = codec.decodeVersion(readField(input));
       Version evaluated = codec.decodeVersion(readField(input));
-      SkyValue value = decodeGraphValue(id, key, readField(input));
-      GroupedDeps deps = new GroupedDeps();
-      int groups = readCount(input);
-      checkCapacity("dependency groups", groups, growthLimits.dependencyGroups());
-      long directSlots = 0;
-      long encodedKeyBytes = 0;
-      for (int group = 0; group < groups; group++) {
-        int size = readCount(input);
-        directSlots += size;
-        checkCapacity("direct dependency slots", directSlots, growthLimits.directDepSlots());
-        List<SkyKey> keys = new ArrayList<>(size);
-        for (int i = 0; i < size; i++) {
-          byte[] encoded = readField(input);
-          checkCapacity("encoded edge key", encoded.length, limits.maxKeyBytes());
-          encodedKeyBytes += encoded.length;
-          checkCapacity("edge key bytes", encodedKeyBytes, growthLimits.edgeKeyBytes());
-          keys.add(codec.decodeKey(encoded));
-        }
-        deps.appendGroup(keys);
-      }
-      int count = readCount(input);
-      long directKeyBytes = encodedKeyBytes;
-      checkCapacity("reverse dependency slots", count, growthLimits.reverseDepSlots());
-      List<SkyKey> reverse = new ArrayList<>(count);
-      for (int i = 0; i < count; i++) {
-        byte[] encoded = readField(input);
-        checkCapacity("encoded edge key", encoded.length, limits.maxKeyBytes());
-        encodedKeyBytes += encoded.length;
-        checkCapacity("edge key bytes", encodedKeyBytes, growthLimits.edgeKeyBytes());
-        reverse.add(codec.decodeKey(encoded));
-      }
       if (input.available() != 0) {
         throw new IOException("Trailing graph record data");
       }
+      Adjacency adjacency = row.adjacency();
+      checkCapacity("dependency groups", adjacency.groups(), growthLimits.dependencyGroups());
+      checkCapacity(
+          "direct dependency slots", adjacency.directCount(), growthLimits.directDepSlots());
+      checkCapacity(
+          "reverse dependency slots", adjacency.reverseCount(), growthLimits.reverseDepSlots());
+      checkCapacity(
+          "edge key bytes",
+          adjacency.directKeyBytes() + adjacency.reverseKeyBytes(),
+          growthLimits.edgeKeyBytes());
+      // Native dirty/active reconstruction is intentionally eager and governed by GrowthLimits.
+      // Point mutations and escaped DONE metadata views never enter this materialization path.
+      GroupedDeps deps = readDirectDeps(row);
+      List<SkyKey> reverse = readReverseDeps(row);
+      SkyValue value = decodeGraphValue(row.id(), key, readPayload(row));
       NativeEntry restored = new NativeEntry(key);
       restored.restore(value, changed, evaluated, deps, reverse);
-      restored.admittedDirectDeps = directSlots;
-      restored.admittedGroups = groups;
-      restored.admittedReverseDeps = count;
-      restored.admittedEdgeKeyBytes = encodedKeyBytes;
-      restored.admittedDirectEdgeKeyBytes = directKeyBytes;
+      restored.admittedDirectDeps = adjacency.directCount();
+      restored.admittedGroups = adjacency.groups();
+      restored.admittedReverseDeps = adjacency.reverseCount();
+      restored.admittedEdgeKeyBytes = adjacency.directKeyBytes() + adjacency.reverseKeyBytes();
+      restored.admittedDirectEdgeKeyBytes = adjacency.directKeyBytes();
       recordsRead++;
       return restored;
     }
@@ -2188,7 +3157,14 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           recordsWritten,
           recordsRead,
           peakActiveDelegates,
-          capacityRejections);
+          capacityRejections,
+          payloadBytesRead,
+          payloadBytesWritten,
+          adjacencyRowsRead,
+          adjacencyRowsWritten,
+          peakAdjacencyPageRows,
+          peakAdjacencyPageBytes,
+          adjacencyViews.size());
     } catch (SQLException e) {
       throw failure(e);
     }
@@ -2220,6 +3196,15 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     closed = true;
     SQLException failure = null;
     try {
+      // Closing explicitly invalidates escaped I/O views, so their history can now be reclaimed.
+      // Drain one bounded registry entry at a time; do not materialize a graph-sized cleanup list.
+      while (!adjacencyViews.isEmpty()) {
+        Iterator<AdjacencyReference> iterator = adjacencyViews.values().iterator();
+        AdjacencyReference reference = iterator.next();
+        iterator.remove();
+        reservedBytes -= reference.charge + reference.pageBytes;
+        collectAdjacencyHistory(reference.nodeId);
+      }
       if (poisoned == null && active.isEmpty()) {
         setCleanShutdown(true);
       }
@@ -2228,6 +3213,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     } finally {
       active.clear();
       wrappers.clear();
+      adjacencyViews.clear();
       reservedBytes = 0;
     }
     try {

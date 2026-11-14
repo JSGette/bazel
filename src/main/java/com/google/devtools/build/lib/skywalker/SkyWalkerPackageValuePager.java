@@ -54,11 +54,11 @@ import javax.annotation.Nullable;
  * progress for the first acquisition in each hydration round, not fairness between all waiters.
  * Abandoned readiness can leave protected pressure debt until acquisition or handle retirement.
  *
- * <p>Buffer accounting reserves two maximum-sized byte arrays plus an 64 KiB allowance per
- * operation. This covers the fixed encoder, its returned copy, or the store read buffer and decoder
- * copy, and the bounded package-key certificate read/copy. The store separately accounts its staged
- * copy. It does not measure native graph memory, codec memo tables, decoded objects, JDBC/native
- * caches, executor queues, or caller-retained values.
+ * <p>Buffer accounting reserves three maximum-sized byte arrays plus a 128 KiB allowance per
+ * operation. This covers the fixed encoder, its returned copy and the store's staged copy, or the
+ * store read buffer and decoder copy, and bounded package-key certificates. Publication borrows its
+ * staging allowance from that admitted reservation. It does not measure native graph memory, codec
+ * memo tables, decoded objects, JDBC/native caches, executor queues, or caller-retained values.
  */
 public final class SkyWalkerPackageValuePager implements AutoCloseable {
   private static final Cleaner CLEANER = Cleaner.create();
@@ -75,13 +75,32 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
       String commandId,
       int maxPayloadBytes,
       long bufferBudgetBytes) {
+    this(
+        store,
+        fileSystem,
+        ruleClasses,
+        ioExecutor,
+        commandId,
+        maxPayloadBytes,
+        new ByteBudget(bufferBudgetBytes));
+  }
+
+  /** Shares one buffer ledger with other native pagers using the same graph lifetime. */
+  public SkyWalkerPackageValuePager(
+      SqliteCompletionStore store,
+      FileSystem fileSystem,
+      RuleClassProvider ruleClasses,
+      Executor ioExecutor,
+      String commandId,
+      int maxPayloadBytes,
+      ByteBudget bufferBudget) {
     if (commandId.isEmpty() || commandId.getBytes(StandardCharsets.UTF_8).length > 1024) {
       throw new IllegalArgumentException("command identity must contain 1..1024 UTF-8 bytes");
     }
     if (maxPayloadBytes < 1024 || maxPayloadBytes > 32 * 1024 * 1024) {
       throw new IllegalArgumentException("package page limit must be between 1 KiB and 32 MiB");
     }
-    if (bufferBudgetBytes < operationCharge(maxPayloadBytes)) {
+    if (bufferBudget.snapshot().limitBytes() < operationCharge(maxPayloadBytes)) {
       throw new IllegalArgumentException("buffer budget cannot admit one package page operation");
     }
     this.commandId = commandId;
@@ -91,7 +110,7 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
             new NativePackageValuePageCodec(fileSystem, ruleClasses, commandId, maxPayloadBytes),
             ioExecutor,
             maxPayloadBytes,
-            new ByteBudget(bufferBudgetBytes));
+            bufferBudget);
   }
 
   /**
@@ -291,7 +310,7 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
   }
 
   private static long operationCharge(int maximumBytes) {
-    return 2L * maximumBytes + 65536;
+    return 3L * maximumBytes + 131072;
   }
 
   /**
@@ -497,7 +516,7 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
       return evicted;
     }
 
-    private void publish() throws IOException {
+    private void publish(ByteBudget stagingBudget) throws IOException {
       try (ResidentLease lease = acquireResident()) {
         if (lease == null) {
           throw new IOException("package payload was removed before durable publication");
@@ -512,7 +531,7 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
           encodedBytes = bytes.length;
           retention.setResidentBytes(encodedBytes);
         }
-        try (var batch = services.store.newBatch()) {
+        try (var batch = services.store.newBatch(stagingBudget)) {
           var valueDigest = batch.put(bytes, List.of());
           var bindingDigest = batch.put(binding, List.of(valueDigest));
           var ready = batch.complete(candidateKey, valueDigest, bindingDigest);
@@ -951,7 +970,7 @@ public final class SkyWalkerPackageValuePager implements AutoCloseable {
                 if (hydration) {
                   handle.hydrate();
                 } else {
-                  handle.publish();
+                  handle.publish(lease.subBudget(maximumBytes + 65536L));
                 }
               } catch (IOException | RuntimeException e) {
                 handle.failed(

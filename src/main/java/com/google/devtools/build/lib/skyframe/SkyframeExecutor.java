@@ -239,6 +239,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.SingleToolchainResoluti
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainContextKey;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
+import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerPackageValuePager;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
@@ -846,6 +847,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
+  // Graph-retained cold references can outlive commands. Their I/O shares the same ledger for
+  // this executor's lifetime, including staged store copies admitted before publication starts.
+  // This is the encoded-buffer domain, not a total graph or Java heap bound.
+  private final ByteBudget skyWalkerPagingBuffers = new ByteBudget(8L << 20);
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
   private boolean skyWalkerActionPagingActive;
@@ -900,7 +905,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                 io,
                 runtimeSessionId,
                 1 << 20,
-                8L << 20);
+                skyWalkerPagingBuffers);
         skyWalkerActionValueStore = store;
         skyWalkerActionValueIo = io;
       } catch (RuntimeException | Error failure) {
@@ -1064,7 +1069,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                 io,
                 runtimeSessionId,
                 1 << 20,
-                8L << 20);
+                skyWalkerPagingBuffers);
         skyWalkerPackageValueStore = store;
         skyWalkerPackageValueIo = io;
       } catch (RuntimeException | Error failure) {

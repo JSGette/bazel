@@ -106,7 +106,11 @@ public class ImmutableListCodec extends AsyncObjectCodec<ImmutableList> {
       throws IOException, SerializationException {
     int size = codedIn.readInt32();
     if (size == 0) {
-      return ImmutableList.of();
+      ImmutableList list = ImmutableList.of();
+      // Empty views need not be the registry's empty-list reference constant. They still use
+      // memoize-before and must register their own value rather than pop an enclosing list's.
+      context.registerInitialValue(list);
+      return list;
     }
 
     if (size == 1) {

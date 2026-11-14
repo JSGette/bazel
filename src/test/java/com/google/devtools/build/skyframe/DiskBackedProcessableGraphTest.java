@@ -325,6 +325,78 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void dirtySnapshotCapacityRejectionLeavesCompletedStateUnchanged() throws Exception {
+    SkyKey child = key("snapshot-admission");
+    SkyKey parent = key("snapshot-parent");
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(child)).get(child);
+    assertThat(entry.addReverseDepAndCheckIfDone(parent))
+        .isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    entry.markRebuilding();
+    entry.setValue(new StringValue("completed"), IntVersion.of(1), null);
+    disk.close();
+    // Fits one wrapper and the ordinary metadata operation, but not the escaping parent snapshot.
+    disk = new DiskBackedProcessableGraph(path, new TestCodec(), new Limits(1500, 256, 128));
+    graph = disk;
+    NodeEntry restored = graph.get(null, Reason.OTHER, child);
+    assertThat(restored.isDone()).isTrue();
+    long before = disk.snapshot().reservedBytes();
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> restored.markDirty(DirtyType.CHANGE));
+    assertThat(restored.isDone()).isTrue();
+    assertThat(restored.isDirty()).isFalse();
+    assertThat(disk.snapshot().reservedBytes()).isEqualTo(before);
+    assertThat(disk.snapshot().liveAdjacencyViews()).isEqualTo(0);
+    reopen();
+    assertThat(graph.get(null, Reason.OTHER, child).isDone()).isTrue();
+    assertThat(graph.get(null, Reason.OTHER, child).getReverseDepsForDoneEntry())
+        .containsExactly(parent);
+  }
+
+  @Test
+  public void lateDirtySnapshotCapacityFailureCannotCertifyCleanReopen(
+      @TestParameter boolean failPage) throws Exception {
+    SkyKey child = key("late-snapshot-child");
+    SkyKey spare = key("late-snapshot-spare");
+    SkyKey parent = key("p".repeat(80));
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(child)).get(child);
+    entry.addReverseDepAndCheckIfDone(parent);
+    entry.markRebuilding();
+    entry.setValue(new StringValue("child"), IntVersion.of(1), null);
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(spare)).get(spare),
+        new StringValue("spare"),
+        1);
+    disk.close();
+    disk =
+        new DiskBackedProcessableGraph(
+            path, new TestCodec(), new Limits(failPage ? 2000 : 1800, 256, 128));
+    graph = disk;
+    NodeEntry restored = graph.get(null, Reason.OTHER, child);
+    Collection<SkyKey> parents = restored.markDirty(DirtyType.CHANGE).getReverseDepsUnsafe();
+    Iterator<SkyKey> iterator = failPage ? parents.iterator() : null;
+    // Another live wrapper consumes the remaining credit after dirty state and its snapshot have
+    // been committed. Failure can now occur while acquiring the iterator or its first encoded page.
+    InMemoryNodeEntry held = (InMemoryNodeEntry) graph.get(null, Reason.OTHER, spare);
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> {
+          if (failPage) {
+            assertThat(iterator.hasNext()).isTrue();
+          } else {
+            Iterator<SkyKey> unused = parents.iterator();
+          }
+        });
+    assertThat(held.getKey()).isEqualTo(spare);
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, disk::snapshot);
+    disk.close();
+    IOException failure =
+        assertThrows(
+            IOException.class, () -> new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS));
+    assertThat(failure).hasCauseThat().hasMessageThat().contains("Unclean");
+  }
+
+  @Test
   public void oversizedCompletedRecordFailsClosedInsteadOfRecomputing() throws Exception {
     SkyKey key = key("oversized");
     NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key);
@@ -549,6 +621,253 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
         .isEqualTo(nonHermetic.functionName());
     assertThat(disk.getValues().get(hermetic)).isEqualTo(new StringValue("hermetic"));
     assertThat(disk.getValues().get(nonHermetic)).isEqualTo(new StringValue("nonhermetic"));
+  }
+
+  @Test
+  public void canonicalIdentityPreservesFirstRepresentativeAndEachEdgeAcrossInvalidation()
+      throws Exception {
+    useIdentityCodec(new CosmeticCodec());
+    CosmeticKey leaf = new CosmeticKey("leaf", "first-node-owner");
+    CosmeticKey requestedLeaf = new CosmeticKey("leaf", "second-request-owner");
+    InMemoryNodeEntry leafEntry =
+        (InMemoryNodeEntry) graph.createIfAbsentBatch(null, Reason.OTHER, List.of(leaf)).get(leaf);
+    assertThat(
+            graph
+                .createIfAbsentBatch(null, Reason.OTHER, List.of(requestedLeaf))
+                .get(requestedLeaf))
+        .isSameInstanceAs(leafEntry);
+    assertThat(((CosmeticKey) leafEntry.getKey()).owner()).isEqualTo("first-node-owner");
+
+    List<CosmeticKey> parents =
+        List.of(new CosmeticKey("left", "left-node"), new CosmeticKey("right", "right-node"));
+    for (CosmeticKey parent : parents) {
+      leafEntry.addReverseDepAndCheckIfDone(
+          new CosmeticKey(parent.name(), parent.name() + "-reverse-edge"));
+    }
+    leafEntry.markRebuilding();
+    leafEntry.setValue(new StringValue("leaf-value"), IntVersion.of(1), null);
+    for (CosmeticKey parent : parents) {
+      NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(parent)).get(parent);
+      entry.addReverseDepAndCheckIfDone(null);
+      entry.markRebuilding();
+      SkyKey dependency = new CosmeticKey("leaf", parent.name() + "-direct-edge");
+      entry.addSingletonTemporaryDirectDep(dependency);
+      entry.signalDep(IntVersion.of(1), dependency);
+      entry.setValue(new StringValue(parent.name()), IntVersion.of(1), null);
+    }
+    assertThat(disk.snapshot().nodes()).isEqualTo(3);
+    assertThat(disk.getDoneValues().containsKey(requestedLeaf)).isTrue();
+    reopenWithCodec(new CosmeticCodec());
+
+    InMemoryNodeEntry restored = disk.getIfPresent(requestedLeaf);
+    assertThat(((CosmeticKey) restored.getKey()).owner()).isEqualTo("first-node-owner");
+    assertThat(restored.getValue()).isEqualTo(new StringValue("leaf-value"));
+    assertThat(
+            java.util.stream.StreamSupport.stream(
+                    restored.getReverseDepsForDoneEntry().spliterator(), false)
+                .map(key -> ((CosmeticKey) key).owner())
+                .toList())
+        .containsExactly("left-reverse-edge", "right-reverse-edge");
+    for (CosmeticKey parent : parents) {
+      assertThat(
+              ((CosmeticKey) disk.getIfPresent(parent).getDirectDeps().iterator().next()).owner())
+          .isEqualTo(parent.name() + "-direct-edge");
+    }
+    assertThat(disk.getValues().keySet().stream().map(key -> ((CosmeticKey) key).owner()).toList())
+        .containsExactly("first-node-owner", "left-node", "right-node");
+
+    EagerInvalidator.invalidate(
+        disk,
+        List.of(requestedLeaf),
+        new DirtyAndInflightTrackingProgressReceiver(EvaluationProgressReceiver.NULL),
+        new InvalidatingNodeVisitor.DirtyingInvalidationState());
+    assertThat(disk.getIfPresent(leaf).isChanged()).isTrue();
+    for (CosmeticKey parent : parents) {
+      assertThat(disk.getIfPresent(parent).isDirty()).isTrue();
+    }
+    reopenWithCodec(new CosmeticCodec());
+    complete(disk.getIfPresent(requestedLeaf), new StringValue("leaf-value"), 2);
+    for (CosmeticKey parent : parents) {
+      InMemoryNodeEntry entry = disk.getIfPresent(new CosmeticKey(parent.name(), "lookup-owner"));
+      assertThat(entry.addReverseDepAndCheckIfDone(null))
+          .isEqualTo(DependencyState.NEEDS_SCHEDULING);
+      List<SkyKey> dirtyGroup = entry.getNextDirtyDirectDeps();
+      assertThat(dirtyGroup).hasSize(1);
+      assertThat(((CosmeticKey) dirtyGroup.get(0)).owner())
+          .isEqualTo(parent.name() + "-direct-edge");
+      entry.addTemporaryDirectDepGroup(dirtyGroup);
+      entry.signalDep(IntVersion.of(1), requestedLeaf);
+      entry.markClean();
+      assertThat(((CosmeticKey) entry.getKey()).owner()).isEqualTo(parent.owner());
+      disk.remove(new CosmeticKey(parent.name(), "remove-owner"));
+      assertThrows(DiskBackedProcessableGraph.StaleEntryException.class, entry::isDone);
+    }
+    NodeEntry oldLeaf = disk.getIfPresent(leaf);
+    disk.removeIfDone(requestedLeaf);
+    assertThat(disk.getValues().containsKey(leaf)).isFalse();
+    assertThat(disk.snapshot().nodes()).isEqualTo(0);
+    InMemoryNodeEntry replacement =
+        (InMemoryNodeEntry)
+            graph.createIfAbsentBatch(null, Reason.OTHER, List.of(requestedLeaf)).get(leaf);
+    assertThat(((CosmeticKey) replacement.getKey()).owner()).isEqualTo("second-request-owner");
+    complete(replacement, new StringValue("replacement"), 3);
+    assertThrows(DiskBackedProcessableGraph.StaleEntryException.class, oldLeaf::isDone);
+    reopenWithCodec(new CosmeticCodec());
+    assertThat(((CosmeticKey) disk.getIfPresent(leaf).getKey()).owner())
+        .isEqualTo("second-request-owner");
+  }
+
+  @Test
+  public void malformedIdentityIsRejectedBeforeDatabaseMutation(
+      @TestParameter({"empty", "null-bytes", "oversized"}) String malformed,
+      @TestParameter boolean lookup)
+      throws Exception {
+    useIdentityCodec(
+        new TestCodec() {
+          @Override
+          public byte[] encodeKeyIdentity(SkyKey key, int limit) {
+            return switch (malformed) {
+              case "empty" -> new byte[0];
+              case "null-bytes" -> null;
+              case "oversized" -> new byte[limit + 1];
+              default -> throw new AssertionError(malformed);
+            };
+          }
+        });
+    var failure =
+        assertThrows(
+            DiskBackedProcessableGraph.GraphStorageException.class,
+            () -> {
+              if (lookup) {
+                var unusedEntry = graph.get(null, Reason.OTHER, key("malformed"));
+              } else {
+                var unusedBatch =
+                    graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key("malformed")));
+              }
+            });
+    assertThat(failure)
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains(malformed.equals("oversized") ? "exceeds limit" : "nonempty");
+    try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + path);
+        Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("SELECT count(*) FROM nodes")) {
+      assertThat(rows.next()).isTrue();
+      assertThat(rows.getInt(1)).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void storedIdentityMustBeBoundedAndMatchFullRepresentative(
+      @TestParameter boolean oversized) throws Exception {
+    useIdentityCodec(new CosmeticCodec());
+    CosmeticKey key = new CosmeticKey("leaf", "recorded-owner");
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key),
+        new StringValue("value"),
+        1);
+    disk.close();
+    editDatabase(
+        "UPDATE nodes SET identity=zeroblob(" + (oversized ? LIMITS.maxKeyBytes() + 1 : 1) + ")");
+    AtomicInteger keyDecodes = new AtomicInteger();
+    AtomicInteger valueDecodes = new AtomicInteger();
+    reopenWithCodec(
+        new CosmeticCodec() {
+          @Override
+          public SkyKey decodeKey(byte[] bytes) throws IOException {
+            keyDecodes.incrementAndGet();
+            return super.decodeKey(bytes);
+          }
+
+          @Override
+          public SkyValue decodeValue(byte[] bytes) throws IOException {
+            valueDecodes.incrementAndGet();
+            return super.decodeValue(bytes);
+          }
+        });
+    var failure =
+        assertThrows(
+            DiskBackedProcessableGraph.GraphStorageException.class,
+            () -> disk.getAllNodeEntries().iterator().next());
+    assertThat(failure)
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains(oversized ? "exceeds configured limit" : "does not match");
+    assertThat(keyDecodes.get()).isEqualTo(oversized ? 0 : 1);
+    assertThat(valueDecodes.get()).isEqualTo(0);
+  }
+
+  private void useIdentityCodec(TestCodec codec) throws IOException {
+    disk.close();
+    path = temporaryFolder.getRoot().toPath().resolve("identity.sqlite");
+    disk = new DiskBackedProcessableGraph(path, codec, LIMITS);
+    graph = disk;
+  }
+
+  private record CosmeticKey(String name, String owner) implements SkyKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.createNonHermetic("COSMETIC_KEY");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return other instanceof CosmeticKey key && name.equals(key.name);
+    }
+
+    @Override
+    public int hashCode() {
+      return name.hashCode();
+    }
+  }
+
+  private static class CosmeticCodec extends TestCodec {
+    @Override
+    public byte[] encodeKeyIdentity(SkyKey key, int limit) throws IOException {
+      if (key instanceof CosmeticKey cosmetic) {
+        byte[] name = cosmetic.name().getBytes(UTF_8);
+        return TestCodec.bounded(
+            ByteBuffer.allocate(1 + name.length).put((byte) 5).put(name).array(), limit);
+      }
+      return super.encodeKeyIdentity(key, limit);
+    }
+
+    @Override
+    public byte[] encodeKey(SkyKey key, int limit) throws IOException {
+      if (key instanceof CosmeticKey cosmetic) {
+        byte[] name = cosmetic.name().getBytes(UTF_8);
+        byte[] owner = cosmetic.owner().getBytes(UTF_8);
+        return TestCodec.bounded(
+            ByteBuffer.allocate(1 + Integer.BYTES + name.length + owner.length)
+                .put((byte) 5)
+                .putInt(name.length)
+                .put(name)
+                .put(owner)
+                .array(),
+            limit);
+      }
+      return super.encodeKey(key, limit);
+    }
+
+    @Override
+    public SkyKey decodeKey(byte[] bytes) throws IOException {
+      if (bytes.length == 0 || bytes[0] != 5) {
+        return super.decodeKey(bytes);
+      }
+      if (bytes.length < 1 + Integer.BYTES) {
+        throw new IOException("Truncated cosmetic key");
+      }
+      ByteBuffer buffer = ByteBuffer.wrap(bytes);
+      buffer.get();
+      int length = buffer.getInt();
+      if (length < 0 || length > buffer.remaining()) {
+        throw new IOException("Invalid cosmetic key name length");
+      }
+      String name = new String(bytes, buffer.position(), length, UTF_8);
+      String owner =
+          new String(bytes, buffer.position() + length, buffer.remaining() - length, UTF_8);
+      return new CosmeticKey(name, owner);
+    }
   }
 
   @Test
@@ -1270,6 +1589,72 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     assertThat(ordinary.getTemporaryDirectDeps().numElements()).isEqualTo(0);
     disk.remove(key("ordinary-removal"));
     assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void invocationRetirementRefundsOriginalRepresentativeBytes(
+      @TestParameter boolean longerRetirementAlias) throws Exception {
+    try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
+      DiskController controller = new DiskController(ledger.id, ledger, 2);
+      InvocationCodec invocationCodec = new InvocationCodec(controller);
+      CosmeticCodec codec =
+          new CosmeticCodec() {
+            @Override
+            public String formatId() {
+              return "invocation-cosmetic-v1:" + controller.invocationId();
+            }
+
+            @Override
+            public byte[] encodeKey(SkyKey key, int limit) throws IOException {
+              return key.equals(controller)
+                  ? invocationCodec.encodeKey(key, limit)
+                  : super.encodeKey(key, limit);
+            }
+
+            @Override
+            public SkyKey decodeKey(byte[] bytes) throws IOException {
+              return bytes.length > 0 && bytes[0] == 4
+                  ? invocationCodec.decodeKey(bytes)
+                  : super.decodeKey(bytes);
+            }
+          };
+      int admittedOwnerLength = longerRetirementAlias ? 1 : 1024;
+      CosmeticKey admitted = new CosmeticKey("a", "x".repeat(admittedOwnerLength));
+      CosmeticKey retired = new CosmeticKey("a", "y".repeat(longerRetirementAlias ? 1024 : 1));
+      CosmeticKey blocked = new CosmeticKey("b", "z");
+      long byteLimit =
+          codec.encodeKey(admitted, 4096).length + codec.encodeKey(blocked, 4096).length;
+      disk.close();
+      path = temporaryFolder.getRoot().toPath().resolve("retirement-identity.sqlite");
+      disk =
+          new DiskBackedProcessableGraph(
+              path, codec, LIMITS, new GrowthLimits(1, 2, 2, 0, 0, byteLimit));
+      graph = disk;
+      NodeEntry entry =
+          disk.createIfAbsentBatch(null, Reason.OTHER, List.of(controller)).get(controller);
+      entry.addReverseDepAndCheckIfDone(null);
+      entry.markRebuilding();
+      entry.addTemporaryDirectDepGroup(List.of(admitted, blocked));
+      entry.signalDep(IntVersion.of(1), admitted);
+      entry.retireInvocationDependencies(Set.of(retired));
+      assertThat(entry.getTemporaryDirectDeps().getAllElementsAsIterable())
+          .containsExactly(blocked);
+
+      CosmeticKey oversized = new CosmeticKey("c", "x".repeat(admittedOwnerLength + 16));
+      assertThat(
+              assertThrows(
+                  DiskBackedProcessableGraph.CapacityException.class,
+                  () -> entry.addSingletonTemporaryDirectDep(oversized)))
+          .hasMessageThat()
+          .contains("edge key bytes");
+      CosmeticKey fitsOriginalCredit = new CosmeticKey("d", "x".repeat(admittedOwnerLength));
+      entry.addSingletonTemporaryDirectDep(fitsOriginalCredit);
+      assertThat(entry.getTemporaryDirectDeps().getAllElementsAsIterable())
+          .containsExactly(blocked, fitsOriginalCredit)
+          .inOrder();
+      disk.remove(controller);
+      assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    }
   }
 
   @Test

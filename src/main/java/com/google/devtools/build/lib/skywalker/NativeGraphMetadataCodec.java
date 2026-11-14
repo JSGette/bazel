@@ -3,14 +3,25 @@
 package com.google.devtools.build.lib.skywalker;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
 import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.FileValue;
+import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
+import com.google.devtools.build.lib.cmdline.LabelSyntaxException;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.packages.BuildFileName;
+import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
+import com.google.devtools.build.lib.skyframe.ContainingPackageLookupValue;
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.DirectoryListingStateValue;
 import com.google.devtools.build.lib.skyframe.DirectoryListingValue;
 import com.google.devtools.build.lib.skyframe.FileKey;
+import com.google.devtools.build.lib.skyframe.IgnoredSubdirectoriesValue;
+import com.google.devtools.build.lib.skyframe.PackageLookupValue;
+import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -39,8 +50,9 @@ import java.util.UUID;
  * <p>Records are scoped to one explicitly identified graph runtime and filesystem. They preserve
  * the original observation (including absence, symlinks, timestamps and inode identity), never
  * restat during reconstruction. Native graph versions/dependencies still determine validity.
- * Unsupported values fail explicitly. In particular this codec does not yet cover packages, action
- * values, error/event wrappers or provider identities.
+ * Package-boundary lookup observations preserve both success and diagnostic failures. Unsupported
+ * values fail explicitly. In particular this codec does not yet cover packages, action values,
+ * error/event wrappers or provider identities.
  *
  * <p>The ceiling bounds encoded records, not decoded Java allocation. A complete production graph
  * adapter must additionally account for decoded metadata, active nodes and escaping consumers.
@@ -50,6 +62,10 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
   private static final int KEY = 1;
   private static final int VALUE = 2;
   private static final int VERSION = 3;
+  private static final Class<?> PACKAGE_LOOKUP_KEY_TYPE =
+      ((SkyKey) PackageLookupValue.key(PackageIdentifier.EMPTY_PACKAGE_ID)).getClass();
+  private static final Class<?> IGNORED_DIRECTORIES_KEY_TYPE =
+      IgnoredSubdirectoriesValue.key().getClass();
   private final FileSystem fileSystem;
   private final UUID runtimeEpoch;
   private final int maximumBytes;
@@ -65,7 +81,7 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
 
   @Override
   public String formatId() {
-    return "native-filesystem-observations-v2:" + runtimeEpoch;
+    return "native-filesystem-observations-v3:" + runtimeEpoch;
   }
 
   @Override
@@ -88,6 +104,17 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
     } else if (key instanceof DirectoryListingKey directory) {
       out.writeByte(4);
       writePath(out, directory.argument());
+    } else if (key.getClass() == PACKAGE_LOOKUP_KEY_TYPE) {
+      out.writeByte(5);
+      writePackage(out, (PackageIdentifier) key.argument());
+    } else if (key.getClass() == ContainingPackageLookupValue.Key.class) {
+      out.writeByte(6);
+      writePackage(out, (PackageIdentifier) key.argument());
+    } else if (key.getClass() == IGNORED_DIRECTORIES_KEY_TYPE) {
+      out.writeByte(7);
+      writeRepository(out, (RepositoryName) key.argument());
+    } else if (key.equals(PrecomputedValue.PATH_PACKAGE_LOCATOR.getKey())) {
+      out.writeByte(8);
     } else {
       throw new IOException("Unsupported native metadata key: " + key.getClass().getName());
     }
@@ -105,6 +132,10 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
               case 2 -> FileValue.key(readPath(in));
               case 3 -> DirectoryListingStateValue.key(readPath(in));
               case 4 -> DirectoryListingValue.key(readPath(in));
+              case 5 -> PackageLookupValue.key(readPackage(in));
+              case 6 -> ContainingPackageLookupValue.key(readPackage(in));
+              case 7 -> IgnoredSubdirectoriesValue.key(readRepository(in));
+              case 8 -> PrecomputedValue.PATH_PACKAGE_LOCATOR.getKey();
               default -> throw new IOException("Unknown native metadata key tag");
             });
   }
@@ -165,6 +196,62 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
         writePaths(out, file.pathToUnboundedAncestorSymlinkExpansionChain());
         writePaths(out, file.unboundedAncestorSymlinkExpansionChain());
       }
+    } else if (value.getClass() == PackageLookupValue.SuccessfulPackageLookupValue.class) {
+      var lookup = (PackageLookupValue) value;
+      out.writeByte(16);
+      writeRoot(out, lookup.getRoot());
+      writeText(out, lookup.getBuildFileName().name());
+    } else if (value == PackageLookupValue.NO_BUILD_FILE_VALUE) {
+      out.writeByte(17);
+    } else if (value == PackageLookupValue.DELETED_PACKAGE_VALUE) {
+      out.writeByte(18);
+    } else if (value == PackageLookupValue.DELETED_BY_BAZELIGNORE_VALUE) {
+      out.writeByte(19);
+    } else if (value == PackageLookupValue.DELETED_BY_REPO_BAZEL_VALUE) {
+      out.writeByte(20);
+    } else if (value.getClass() == PackageLookupValue.InvalidNamePackageLookupValue.class) {
+      out.writeByte(21);
+      writeText(out, ((PackageLookupValue) value).getErrorMsg());
+    } else if (value.getClass() == PackageLookupValue.NoRepositoryPackageLookupValue.class) {
+      var lookup = (PackageLookupValue.NoRepositoryPackageLookupValue) value;
+      out.writeByte(22);
+      writeRepository(out, lookup.getRepositoryName());
+      writeText(out, lookup.getReason());
+    } else if (value.getClass() == ContainingPackageLookupValue.ContainingPackage.class) {
+      var lookup = (ContainingPackageLookupValue) value;
+      out.writeByte(23);
+      writePackage(out, lookup.getContainingPackageName());
+      writeRoot(out, lookup.getContainingPackageRoot());
+    } else if (value == ContainingPackageLookupValue.NONE) {
+      out.writeByte(24);
+    } else if (value.getClass() == ContainingPackageLookupValue.NoContainingPackage.class) {
+      out.writeByte(25);
+      writeText(out, ((ContainingPackageLookupValue) value).getReasonForNoContainingPackage());
+    } else if (value instanceof PrecomputedValue precomputed
+        && precomputed.get() instanceof PathPackageLocator locator) {
+      out.writeByte(26);
+      out.writeBoolean(locator.getOutputBase() != null);
+      if (locator.getOutputBase() != null) {
+        writeRoot(out, Root.fromPath(locator.getOutputBase()));
+      }
+      out.writeInt(locator.getPathEntries().size());
+      for (Root root : locator.getPathEntries()) {
+        writeRoot(out, root);
+      }
+      out.writeInt(locator.getBuildFilesByPriority().size());
+      for (BuildFileName name : locator.getBuildFilesByPriority()) {
+        writeText(out, name.name());
+      }
+    } else if (value.getClass() == IgnoredSubdirectoriesValue.class) {
+      out.writeByte(27);
+      IgnoredSubdirectories ignored =
+          ((IgnoredSubdirectoriesValue) value).asIgnoredSubdirectories();
+      writeFragments(out, ignored.prefixes());
+      out.writeInt(ignored.patterns().size());
+      for (String pattern : ignored.patterns()) {
+        writeText(out, pattern);
+      }
+      writeFragments(out, ignored.traversalExclusions());
     } else {
       throw new IOException("Unsupported native metadata value: " + value.getClass().getName());
     }
@@ -195,6 +282,18 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
               readPath(in), readDirents(in));
       case 9 -> ErrorTransienceValue.INSTANCE;
       case 10, 11, 12, 13, 14, 15 -> readFileWrapper(in, tag);
+      case 16 -> PackageLookupValue.success(readRoot(in), BuildFileName.valueOf(in.readUTF()));
+      case 17 -> PackageLookupValue.NO_BUILD_FILE_VALUE;
+      case 18 -> PackageLookupValue.DELETED_PACKAGE_VALUE;
+      case 19 -> PackageLookupValue.DELETED_BY_BAZELIGNORE_VALUE;
+      case 20 -> PackageLookupValue.DELETED_BY_REPO_BAZEL_VALUE;
+      case 21 -> PackageLookupValue.invalidPackageName(in.readUTF());
+      case 22 -> PackageLookupValue.repositoryNotFound(readRepository(in), in.readUTF());
+      case 23 -> ContainingPackageLookupValue.withContainingPackage(readPackage(in), readRoot(in));
+      case 24 -> ContainingPackageLookupValue.NONE;
+      case 25 -> ContainingPackageLookupValue.noContainingPackage(in.readUTF());
+      case 26 -> new PrecomputedValue(readLocator(in));
+      case 27 -> readIgnored(in);
       default -> throw new IOException("Unknown native metadata value tag");
     };
   }
@@ -298,32 +397,144 @@ public final class NativeGraphMetadataCodec implements DiskBackedProcessableGrap
   }
 
   private void writePath(DataOutputStream out, RootedPath path) throws IOException {
-    if (path.asPath().getFileSystem() != fileSystem) {
-      throw new IOException("Native metadata path belongs to another filesystem");
-    }
-    out.writeBoolean(path.getRoot().isAbsolute());
-    if (!path.getRoot().isAbsolute()) {
-      writeText(out, path.getRoot().asPath().getPathString());
-    }
+    writeRoot(out, path.getRoot());
     writeText(out, path.getRootRelativePath().getPathString());
   }
 
-  private RootedPath readPath(DataInputStream in) throws IOException {
-    Root root;
-    if (in.readBoolean()) {
-      root = Root.absoluteRoot(fileSystem);
-    } else {
-      PathFragment rootPath = readFragment(in);
-      if (!rootPath.isAbsolute()) {
-        throw new IOException("Native metadata root is not absolute");
-      }
-      root = Root.fromPath(fileSystem.getPath(rootPath));
+  private void writeRoot(DataOutputStream out, Root root) throws IOException {
+    if (root.isAbsolute()
+        ? !root.equals(Root.absoluteRoot(fileSystem))
+        : root.asPath().getFileSystem() != fileSystem) {
+      throw new IOException("Native metadata path belongs to another filesystem");
     }
+    out.writeBoolean(root.isAbsolute());
+    if (!root.isAbsolute()) {
+      writeText(out, root.asPath().getPathString());
+    }
+  }
+
+  private Root readRoot(DataInputStream in) throws IOException {
+    if (readBoolean(in)) {
+      return Root.absoluteRoot(fileSystem);
+    }
+    PathFragment rootPath = readFragment(in);
+    if (!rootPath.isAbsolute()) {
+      throw new IOException("Native metadata root is not absolute");
+    }
+    return Root.fromPath(fileSystem.getPath(rootPath));
+  }
+
+  private RootedPath readPath(DataInputStream in) throws IOException {
+    Root root = readRoot(in);
     PathFragment relative = readFragment(in);
     if (root.isAbsolute() != relative.isAbsolute() || relative.containsUplevelReferences()) {
       throw new IOException("Noncanonical native metadata rooted path");
     }
     return RootedPath.toRootedPath(root, relative);
+  }
+
+  private static boolean readBoolean(DataInputStream in) throws IOException {
+    int value = in.readUnsignedByte();
+    if (value > 1) {
+      throw new IOException("Invalid native metadata boolean");
+    }
+    return value != 0;
+  }
+
+  private static void writeRepository(DataOutputStream out, RepositoryName repo)
+      throws IOException {
+    writeText(out, repo.getName());
+    out.writeBoolean(repo.isVisible());
+    if (!repo.isVisible()) {
+      writeText(out, repo.getContextRepoIfNotVisible().getName());
+      writeText(out, repo.getDidYouMeanSuffix());
+    }
+  }
+
+  private static RepositoryName readRepository(DataInputStream in) throws IOException {
+    try {
+      RepositoryName repo = RepositoryName.create(in.readUTF());
+      return readBoolean(in)
+          ? repo
+          : repo.toNonVisible(RepositoryName.create(in.readUTF()), in.readUTF());
+    } catch (LabelSyntaxException e) {
+      throw new IOException("Invalid native metadata repository", e);
+    }
+  }
+
+  private static void writePackage(DataOutputStream out, PackageIdentifier pkg) throws IOException {
+    writeRepository(out, pkg.getRepository());
+    writeText(out, pkg.getPackageFragment().getPathString());
+  }
+
+  private static PackageIdentifier readPackage(DataInputStream in) throws IOException {
+    return PackageIdentifier.create(readRepository(in), readFragment(in));
+  }
+
+  private PathPackageLocator readLocator(DataInputStream in) throws IOException {
+    Root output = readBoolean(in) ? readRoot(in) : null;
+    if (output != null && output.isAbsolute()) {
+      throw new IOException("Package locator output must be a concrete path");
+    }
+    int roots = readCount(in, 1);
+    var entries = ImmutableList.<Root>builderWithExpectedSize(roots);
+    for (int i = 0; i < roots; i++) {
+      entries.add(readRoot(in));
+    }
+    int names = readCount(in, 2);
+    var priority = ImmutableList.<BuildFileName>builderWithExpectedSize(names);
+    for (int i = 0; i < names; i++) {
+      priority.add(BuildFileName.valueOf(in.readUTF()));
+    }
+    return new PathPackageLocator(
+        output == null ? null : output.asPath(), entries.build(), priority.build());
+  }
+
+  private static void writeFragments(DataOutputStream out, ImmutableSet<PathFragment> fragments)
+      throws IOException {
+    out.writeInt(fragments.size());
+    for (PathFragment fragment : fragments) {
+      writeText(out, fragment.getPathString());
+    }
+  }
+
+  private static ImmutableSet<PathFragment> readFragments(DataInputStream in) throws IOException {
+    int count = readCount(in, 2);
+    var fragments = ImmutableSet.<PathFragment>builderWithExpectedSize(count);
+    for (int i = 0; i < count; i++) {
+      fragments.add(readFragment(in));
+    }
+    var result = fragments.build();
+    if (result.size() != count) {
+      throw new IOException("Duplicate ignored directory prefix");
+    }
+    return result;
+  }
+
+  private static IgnoredSubdirectoriesValue readIgnored(DataInputStream in) throws IOException {
+    var prefixes = readFragments(in);
+    int count = readCount(in, 2);
+    var patterns = ImmutableList.<String>builderWithExpectedSize(count);
+    for (int i = 0; i < count; i++) {
+      patterns.add(in.readUTF());
+    }
+    var patternList = patterns.build();
+    var exclusions = readFragments(in);
+    // The native value factory intentionally treats exclusions-only input as EMPTY. It cannot
+    // produce such a record, and accepting one would silently discard encoded observations.
+    if (prefixes.isEmpty() && patternList.isEmpty() && !exclusions.isEmpty()) {
+      throw new IOException("Ignored directory record contains only traversal exclusions");
+    }
+    return IgnoredSubdirectoriesValue.of(
+        IgnoredSubdirectories.of(prefixes, patternList, exclusions));
+  }
+
+  private static int readCount(DataInputStream in, int minimumElementBytes) throws IOException {
+    int count = in.readInt();
+    if (count < 0 || count > in.available() / minimumElementBytes) {
+      throw new IOException("Invalid native metadata collection size");
+    }
+    return count;
   }
 
   private static PathFragment readFragment(DataInputStream in) throws IOException {

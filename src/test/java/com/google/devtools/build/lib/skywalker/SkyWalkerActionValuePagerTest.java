@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.testutil.Scratch;
@@ -68,7 +69,7 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public final class SkyWalkerActionValuePagerTest {
   private static final int PAGE_LIMIT = 8192;
-  private static final long BUFFER_LIMIT = 2L * PAGE_LIMIT + 8192;
+  private static final long BUFFER_LIMIT = 3L * PAGE_LIMIT + 16384;
   private static final ActionLookupData KEY =
       ActionLookupData.create(
           ConfiguredTargetKey.builder()
@@ -78,6 +79,7 @@ public final class SkyWalkerActionValuePagerTest {
   @Rule public final TemporaryFolder temporary = new TemporaryFolder();
   private final Scratch scratch = new Scratch();
   private final ManualExecutor executor = new ManualExecutor();
+  private final UUID graphDatabaseId = UUID.randomUUID();
   private ArtifactRoot outputRoot;
   private Path database;
   private SqliteCompletionStore store;
@@ -91,6 +93,7 @@ public final class SkyWalkerActionValuePagerTest {
     pager =
         new SkyWalkerActionValuePager(
             store, scratch.getFileSystem(), executor, "test-command", PAGE_LIMIT, BUFFER_LIMIT);
+    pager.bindGraphDatabase(graphDatabaseId);
   }
 
   @After
@@ -98,6 +101,53 @@ public final class SkyWalkerActionValuePagerTest {
     pager.close();
     executor.runAll();
     store.close();
+  }
+
+  @Test
+  public void graphNamespaceIsDurableBeforeOwnerPublicationAndBindingDoesNotPerformIo()
+      throws Exception {
+    var handle = published(value(KEY, 1));
+    assertThat(store.lookupGraphNamespace(graphDatabaseId)).isEmpty();
+    var retaining = pager.retainForGraph(handle, pager.graphOwner(71, 1));
+    assertThat(retaining.isDone()).isFalse();
+    assertThat(store.lookupGraphNamespace(graphDatabaseId)).isEmpty();
+    executor.runAll();
+    GraphRecord descriptor = retaining.get(1, TimeUnit.SECONDS);
+    var namespace = store.lookupGraphNamespace(graphDatabaseId).orElseThrow();
+    assertThat(namespace).isEqualTo(new GraphNamespace(pager.runtimeEpoch(), graphDatabaseId));
+    assertThat(store.graphOwnerPage(namespace, java.util.Optional.empty(), 32, 65536).records())
+        .containsExactly(descriptor);
+  }
+
+  @Test
+  public void unboundGraphRetainFailsAndNewRuntimeCannotReplacePersistedNamespace()
+      throws Exception {
+    GraphRecord installed = retain(published(value(KEY, 1)), 72, 1);
+    var namespace = store.lookupGraphNamespace(graphDatabaseId).orElseThrow();
+    pager.close();
+    executor.runAll();
+    pager =
+        new SkyWalkerActionValuePager(
+            store, scratch.getFileSystem(), executor, "new-runtime", PAGE_LIMIT, BUFFER_LIMIT);
+    var handle = published(value(KEY, 1));
+    var unbound = pager.retainForGraph(handle, pager.graphOwner(72, 2));
+    assertThat(assertThrows(ExecutionException.class, () -> unbound.get(1, TimeUnit.SECONDS)))
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains("explicit database binding");
+    pager.bindGraphDatabase(graphDatabaseId);
+    var conflicting = pager.retainForGraph(handle, pager.graphOwner(72, 2));
+    executor.runAll();
+    assertThat(assertThrows(ExecutionException.class, () -> conflicting.get(1, TimeUnit.SECONDS)))
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains("namespace");
+    assertThat(store.lookupGraphNamespace(graphDatabaseId)).hasValue(namespace);
+    assertThat(store.graphOwnerPage(namespace, java.util.Optional.empty(), 32, 65536).records())
+        .containsExactly(installed);
+    try (var retained = store.lookupGraphOwner(installed)) {
+      assertThat(retained.candidate()).isEqualTo(installed.candidate());
+    }
   }
 
   @Test
@@ -436,6 +486,7 @@ public final class SkyWalkerActionValuePagerTest {
       pager =
           new SkyWalkerActionValuePager(
               store, scratch.getFileSystem(), io, "graph-worker", PAGE_LIMIT, BUFFER_LIMIT);
+      pager.bindGraphDatabase(UUID.randomUUID());
       var handle = publishOnAsyncExecutor(0);
       var publicationThread = new AtomicReference<String>();
       store.setGraphOwnerCommitHookForTesting(
@@ -473,6 +524,7 @@ public final class SkyWalkerActionValuePagerTest {
       pager =
           new SkyWalkerActionValuePager(
               store, scratch.getFileSystem(), io, "restore-close", PAGE_LIMIT, BUFFER_LIMIT);
+      pager.bindGraphDatabase(UUID.randomUUID());
       var worker = new AtomicReference<Thread>();
       store.setGraphOwnerCommitHookForTesting(point -> worker.set(Thread.currentThread()));
       var handle = publishOnAsyncExecutor(0);
@@ -911,6 +963,48 @@ public final class SkyWalkerActionValuePagerTest {
     assertThrows(ExecutionException.class, () -> ready.get());
     assertThrows(SkyValueReference.UnavailableException.class, handle::readBlocking);
     assertThat(handle.isResident()).isFalse();
+  }
+
+  @Test
+  public void sharedLedgerAdmitsCompletePublicationsAcrossPagersWithoutMoreStoreCredit()
+      throws Exception {
+    var shared = new ByteBudget(BUFFER_LIMIT);
+    try (var isolatedStore =
+            SqliteCompletionStore.open(
+                temporary.getRoot().toPath().resolve("shared-ledger.db"), 1, 128);
+        var firstPager =
+            new SkyWalkerActionValuePager(
+                isolatedStore,
+                scratch.getFileSystem(),
+                executor,
+                "shared-first",
+                PAGE_LIMIT,
+                shared);
+        var secondPager =
+            new SkyWalkerActionValuePager(
+                isolatedStore,
+                scratch.getFileSystem(),
+                executor,
+                "shared-second",
+                PAGE_LIMIT,
+                shared)) {
+      var first = firstPager.register(KEY, value(KEY, 1));
+      var second = secondPager.register(otherKey(), value(otherKey(), 2));
+      assertThat(executor.size()).isEqualTo(1);
+      assertThat(shared.snapshot().usedBytes()).isEqualTo(BUFFER_LIMIT);
+      executor.runOne();
+      first.durableReady().get(1, TimeUnit.SECONDS);
+      assertThat(second.durableReady().isDone()).isFalse();
+      assertThat(executor.size()).isEqualTo(1);
+      executor.runAll();
+      second.durableReady().get(1, TimeUnit.SECONDS);
+      assertThat(shared.snapshot().peakBytes()).isEqualTo(BUFFER_LIMIT);
+      assertThat(shared.snapshot().usedBytes()).isEqualTo(0);
+      assertThat(isolatedStore.pendingBytes().usedBytes()).isEqualTo(0);
+      firstPager.close();
+      secondPager.close();
+      executor.runAll();
+    }
   }
 
   @Test

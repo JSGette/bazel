@@ -20,6 +20,9 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetVisitor;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.concurrent.MultiThreadPoolsQuiescingExecutor;
@@ -33,7 +36,10 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
@@ -70,8 +76,51 @@ class ParallelEvaluatorContext {
   // A key's map is accessed by its serialized compute activations, then by evaluation cleanup
   // only after all evaluator workers have quiesced. Different keys have independent maps.
   private final ConcurrentHashMap<SkyKey, ValueLeaseOwner> valueLeases = new ConcurrentHashMap<>();
+  private final ValueLeaseRetirement valueLeaseRetirement;
   @Nullable private InvocationDependencyState invocationController;
   @Nullable private volatile ErrorInfo invocationAbort;
+
+  private record PublicationAbort(SkyKey key, ValueWithMetadata failure) {}
+
+  @Nullable private volatile PublicationAbort publicationAbort;
+  private long publicationRewindEpoch;
+  private int activeRewinds;
+  private int activePublications;
+
+  synchronized long publicationRewindEpoch() {
+    return publicationRewindEpoch;
+  }
+
+  synchronized boolean lockPublicationAfterRewinding(long observedEpoch) {
+    if (activeRewinds != 0 || publicationRewindEpoch != observedEpoch) {
+      return false;
+    }
+    activePublications++;
+    return true;
+  }
+
+  synchronized void unlockPublication() {
+    checkState(activePublications > 0, "No publication owns the mutation gate");
+    activePublications--;
+    notifyAll();
+  }
+
+  synchronized void beginPublicationRewind() throws InterruptedException {
+    // Same-kind entrants must remain concurrent even when the opposite kind is waiting: native
+    // rewinds and graph mutation observers can coordinate with another entrant of their kind.
+    while (activePublications != 0) {
+      wait();
+    }
+    activeRewinds++;
+    publicationRewindEpoch++;
+  }
+
+  synchronized void endPublicationRewind() {
+    checkState(activeRewinds > 0, "No rewind owns the mutation gate");
+    activeRewinds--;
+    publicationRewindEpoch++;
+    notifyAll();
+  }
 
   void registerInvocationController(Set<SkyKey> roots, NodeBatch batch)
       throws InterruptedException {
@@ -79,6 +128,7 @@ class ParallelEvaluatorContext {
     // Prior owners are closed before eval returns; callbacks retain their own inactive owner.
     invocationController = null;
     invocationAbort = null;
+    publicationAbort = null;
     for (SkyKey root : roots) {
       if (root instanceof InvocationControllerKey controller) {
         checkState(
@@ -120,6 +170,19 @@ class ParallelEvaluatorContext {
     return invocationController(key) != null && invocationAbort == error;
   }
 
+  void abortValuePublication(SkyKey key, ValueWithMetadata failure) {
+    // Only the winner of preventNewEvaluations reaches this method.
+    publicationAbort = new PublicationAbort(key, failure);
+  }
+
+  @Nullable
+  ValueWithMetadata valuePublicationAbort(SkyKey key, ErrorInfo error) {
+    PublicationAbort abort = publicationAbort;
+    return abort != null && key.equals(abort.key()) && abort.failure().getErrorInfo() == error
+        ? abort.failure()
+        : null;
+  }
+
   void closeInvocationController() {
     if (invocationController != null) {
       invocationController.close();
@@ -141,41 +204,349 @@ class ParallelEvaluatorContext {
 
   /** Identity of one in-flight evaluation generation and its decoded dependency working set. */
   static final class ValueLeaseOwner implements AutoCloseable {
+    private final ValueLeaseRetirement retirement;
     private final Map<SkyValueReference, SkyValueReference.Lease> leases = new IdentityHashMap<>();
+    private final Map<SkyValueReference.Lease, Boolean> closingLeases = new IdentityHashMap<>();
+    @Nullable private PendingValuePublication publication;
+    private boolean closing;
+    private boolean closingLeaseCallbacks;
+    private int activeCloseAttempts;
+
+    ValueLeaseOwner(ValueLeaseRetirement retirement) {
+      this.retirement = retirement;
+    }
 
     @Nullable
-    SkyValueReference.Lease get(SkyValueReference reference) {
+    synchronized PendingValuePublication publication() {
+      return publication;
+    }
+
+    synchronized void setPublication(PendingValuePublication publication) {
+      checkState(!closing, "Lease generation is retiring");
+      checkState(this.publication == null, "Publication already pending");
+      this.publication = publication;
+      publication.cleanupChanged = () -> retirement.publicationChanged(this);
+    }
+
+    @Nullable
+    synchronized SkyValueReference.Lease get(SkyValueReference reference) {
       return leases.get(reference);
     }
 
-    void put(SkyValueReference reference, SkyValueReference.Lease lease) {
+    synchronized void put(SkyValueReference reference, SkyValueReference.Lease lease) {
+      checkState(!closing, "Lease generation is retiring");
       leases.put(reference, lease);
     }
 
     void release(SkyValue value) {
-      ArrayList<SkyValueReference.Lease> released = null;
-      var iterator = leases.values().iterator();
-      while (iterator.hasNext()) {
-        SkyValueReference.Lease lease = iterator.next();
-        if (lease.value() == value) {
-          if (released == null) {
-            released = new ArrayList<>();
+      synchronized (this) {
+        var iterator = leases.values().iterator();
+        while (iterator.hasNext()) {
+          SkyValueReference.Lease lease = iterator.next();
+          if (lease.value() == value) {
+            closingLeases.put(lease, Boolean.TRUE);
+            iterator.remove();
           }
-          released.add(lease);
-          iterator.remove();
         }
       }
       // A close may trigger eviction or another callback. Remove every matching association
       // before any close, so a subsequent read can only acquire a fresh pin.
-      if (released != null) {
-        released.forEach(SkyValueReference.Lease::close);
+      closeLeases(null);
+    }
+
+    void releaseLease(SkyValueReference.Lease lease) {
+      synchronized (this) {
+        closingLeases.put(lease, Boolean.TRUE);
+      }
+      closeLeases(null);
+    }
+
+    @Override
+    public void close() {
+      PendingValuePublication pending;
+      synchronized (this) {
+        closing = true;
+        activeCloseAttempts++;
+        pending = publication;
+        leases.values().forEach(lease -> closingLeases.put(lease, Boolean.TRUE));
+        leases.clear();
+      }
+      try {
+        RuntimeException failure = null;
+        if (pending != null) {
+          failure = appendCleanupFailure(failure, pending.takeCleanupFailure());
+          try {
+            pending.close();
+          } catch (RuntimeException | Error e) {
+            failure = appendCleanupFailure(failure, e);
+          }
+          failure = appendCleanupFailure(failure, pending.takeCleanupFailure());
+          synchronized (this) {
+            if (pending.isTerminal() && pending.cleanupFailure() == null) {
+              publication = null;
+            }
+          }
+        }
+        closeLeases(failure);
+      } finally {
+        synchronized (this) {
+          activeCloseAttempts--;
+        }
+      }
+    }
+
+    private void closeLeases(@Nullable RuntimeException failure) {
+      ArrayList<SkyValueReference.Lease> snapshot;
+      synchronized (this) {
+        if (closingLeaseCallbacks) {
+          if (failure != null) {
+            throw failure;
+          }
+          return;
+        }
+        closingLeaseCallbacks = true;
+        snapshot = new ArrayList<>(closingLeases.keySet());
+      }
+      try {
+        // No arbitrary close callback runs under an owner monitor. Different owners can close
+        // concurrently, and callbacks can coordinate without cross-owner lock inversion.
+        for (SkyValueReference.Lease lease : snapshot) {
+          try {
+            lease.close();
+            synchronized (this) {
+              closingLeases.remove(lease);
+            }
+          } catch (RuntimeException | Error e) {
+            failure = appendCleanupFailure(failure, e);
+          }
+        }
+      } finally {
+        synchronized (this) {
+          closingLeaseCallbacks = false;
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
+    }
+
+    synchronized boolean isTerminal() {
+      return closing
+          && leases.isEmpty()
+          && closingLeases.isEmpty()
+          && !closingLeaseCallbacks
+          && activeCloseAttempts == 0
+          && (publication == null
+              || (publication.isTerminal() && publication.cleanupFailure() == null));
+    }
+
+    @Nullable
+    synchronized Throwable publicationCleanupFailure() {
+      return publication == null ? null : publication.cleanupFailure();
+    }
+  }
+
+  /**
+   * Retiring generations only, retained by the memoizing evaluator across failed invocations. Every
+   * member already owns admitted in-flight resources; failed starts cannot add members.
+   */
+  static final class ValueLeaseRetirement {
+    private final Map<ValueLeaseOwner, Boolean> owners = new IdentityHashMap<>();
+    @Nullable private Consumer<RuntimeException> failureReporter;
+
+    synchronized void setFailureReporter(@Nullable Consumer<RuntimeException> reporter) {
+      failureReporter = reporter;
+    }
+
+    synchronized void retain(ValueLeaseOwner owner) {
+      owners.put(owner, Boolean.TRUE);
+    }
+
+    void closeOwner(ValueLeaseOwner owner) {
+      retain(owner);
+      try {
+        owner.close();
+      } finally {
+        removeIfTerminal(owner);
+      }
+    }
+
+    private void removeIfTerminal(ValueLeaseOwner owner) {
+      if (owner.isTerminal()) {
+        synchronized (this) {
+          owners.remove(owner);
+        }
+      }
+    }
+
+    void publicationChanged(ValueLeaseOwner owner) {
+      removeIfTerminal(owner);
+      Throwable failure = owner.publicationCleanupFailure();
+      if (failure == null) {
+        return;
+      }
+      Consumer<RuntimeException> reporter;
+      synchronized (this) {
+        reporter = failureReporter;
+      }
+      if (reporter != null) {
+        RuntimeException reported = appendCleanupFailure(null, failure);
+        try {
+          reporter.accept(reported);
+        } catch (RuntimeException | Error deliveryFailure) {
+          // A stopped executor cannot receive a late callback. Ownership and the original failure
+          // remain in this registry and must be inspected before another evaluation is admitted.
+          if (deliveryFailure != failure && deliveryFailure != reported) {
+            failure.addSuppressed(deliveryFailure);
+          }
+        }
+      }
+    }
+
+    void retryAll() {
+      ArrayList<ValueLeaseOwner> snapshot;
+      synchronized (this) {
+        snapshot = new ArrayList<>(owners.keySet());
+      }
+      RuntimeException failure = null;
+      for (ValueLeaseOwner owner : snapshot) {
+        try {
+          closeOwner(owner);
+        } catch (RuntimeException | Error e) {
+          failure = appendCleanupFailure(failure, e);
+        }
+      }
+      synchronized (this) {
+        if (!owners.isEmpty()) {
+          failure =
+              appendCleanupFailure(
+                  failure,
+                  new IllegalStateException("Unresolved value lease retirement: " + owners.size()));
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
+    }
+
+    synchronized int pendingOwnersForTesting() {
+      return owners.size();
+    }
+  }
+
+  @Nullable
+  static RuntimeException appendCleanupFailure(
+      @Nullable RuntimeException aggregate, @Nullable Throwable failure) {
+    if (failure == null) {
+      return aggregate;
+    }
+    if (aggregate == null) {
+      return new IllegalStateException("Value lease retirement failed", failure);
+    }
+    if (failure != aggregate && failure != aggregate.getCause()) {
+      aggregate.addSuppressed(failure);
+    }
+    return aggregate;
+  }
+
+  /**
+   * One suspended commit, owned by the existing in-flight lease generation, never compute state.
+   */
+  static final class PendingValuePublication implements AutoCloseable {
+    final SkyFunctionEnvironment environment;
+    final NodeEntry entry;
+    final SkyValueReference original;
+    final ListenableFuture<? extends ProcessableGraph.ValuePublication> ready;
+    private boolean closed;
+    private boolean cancellationAttempted;
+    private boolean resultClosing;
+    private boolean resultClosed;
+    @Nullable private Throwable cleanupFailure;
+    private volatile Runnable cleanupChanged = () -> {};
+
+    PendingValuePublication(
+        SkyFunctionEnvironment environment,
+        NodeEntry entry,
+        SkyValueReference original,
+        ListenableFuture<? extends ProcessableGraph.ValuePublication> ready) {
+      this.environment = environment;
+      this.entry = entry;
+      this.original = original;
+      this.ready = ready;
+      ready.addListener(this::closeResultIfAbandoned, MoreExecutors.directExecutor());
+    }
+
+    private void closeResultIfAbandoned() {
+      synchronized (this) {
+        if (!closed) {
+          return;
+        }
+      }
+      try {
+        close();
+      } catch (RuntimeException | Error failure) {
+        // close records the failure before releasing its close-in-progress fence. It remains
+        // visible even when a concurrent explicit retry succeeds before this listener returns.
+      } finally {
+        cleanupChanged.run();
       }
     }
 
     @Override
     public void close() {
-      leases.values().forEach(SkyValueReference.Lease::close);
-      leases.clear();
+      boolean cancel;
+      synchronized (this) {
+        closed = true;
+        if (resultClosing || resultClosed) {
+          return;
+        }
+        resultClosing = true;
+        cancel = !cancellationAttempted;
+        cancellationAttempted = true;
+      }
+      boolean terminal = false;
+      try {
+        if (cancel) {
+          ready.cancel(/* mayInterruptIfRunning= */ true);
+        }
+        if (!ready.isDone()) {
+          return;
+        }
+        ProcessableGraph.ValuePublication result = Futures.getDone(ready);
+        if (result != null) {
+          result.close();
+        }
+        terminal = true;
+      } catch (ExecutionException | CancellationException ignored) {
+        // Failed/cancelled preparation retains cleanup responsibility under the graph API.
+        terminal = true;
+      } catch (RuntimeException | Error failure) {
+        synchronized (this) {
+          cleanupFailure = failure;
+        }
+        throw failure;
+      } finally {
+        synchronized (this) {
+          resultClosing = false;
+          resultClosed = terminal;
+        }
+      }
+    }
+
+    synchronized boolean isTerminal() {
+      return closed && resultClosed;
+    }
+
+    @Nullable
+    synchronized Throwable cleanupFailure() {
+      return cleanupFailure;
+    }
+
+    @Nullable
+    synchronized Throwable takeCleanupFailure() {
+      Throwable failure = cleanupFailure;
+      cleanupFailure = null;
+      return failure;
     }
   }
 
@@ -206,7 +577,8 @@ class ParallelEvaluatorContext {
       QuiescingExecutor executor,
       Supplier<NodeEntryVisitor> visitorSupplier,
       Cache<SkyKey, SkyKeyComputeState> stateCache,
-      Predicate<SkyKey> keepGoing) {
+      Predicate<SkyKey> keepGoing,
+      ValueLeaseRetirement valueLeaseRetirement) {
     this.graph = graph;
     this.graphVersion = graphVersion;
     this.minimalVersion = minimalVersion;
@@ -224,6 +596,7 @@ class ParallelEvaluatorContext {
     this.visitorSupplier = Suppliers.memoize(visitorSupplier);
     this.stateCache = stateCache;
     this.keepGoing = keepGoing;
+    this.valueLeaseRetirement = valueLeaseRetirement;
     this.dfsScheduling =
         executor instanceof AbstractQueueVisitor queueVisitor
             && queueVisitor.ordersTasksByPriority();
@@ -360,7 +733,36 @@ class ParallelEvaluatorContext {
   }
 
   ValueLeaseOwner valueLeases(SkyKey key) {
-    return valueLeases.computeIfAbsent(key, unused -> new ValueLeaseOwner());
+    return valueLeases.computeIfAbsent(key, unused -> new ValueLeaseOwner(valueLeaseRetirement));
+  }
+
+  void beginValueLeaseEvaluation() {
+    valueLeaseRetirement.retryAll();
+    valueLeaseRetirement.setFailureReporter(
+        failure -> {
+          getVisitor().preventNewEvaluations();
+          getVisitor().noteCrash(failure);
+          executor.execute(
+              () -> {
+                throw failure;
+              });
+        });
+  }
+
+  void endValueLeaseEvaluation() {
+    valueLeaseRetirement.setFailureReporter(null);
+  }
+
+  void closeResultLease(SkyValueReference.Lease lease) {
+    try {
+      lease.close();
+    } catch (RuntimeException | Error failure) {
+      var owner = new ValueLeaseOwner(valueLeaseRetirement);
+      owner.closing = true;
+      owner.closingLeases.put(lease, Boolean.TRUE);
+      valueLeaseRetirement.retain(owner);
+      throw failure;
+    }
   }
 
   @Nullable
@@ -371,7 +773,19 @@ class ParallelEvaluatorContext {
   /** Detaches only this generation before DONE publication can permit a later generation. */
   void detachValueLeases(SkyKey key, @Nullable ValueLeaseOwner owner) {
     if (owner != null) {
-      valueLeases.remove(key, owner);
+      synchronized (owner) {
+        valueLeaseRetirement.retain(owner);
+        valueLeases.remove(key, owner);
+      }
+    }
+  }
+
+  /** Generation validation, signal, and enqueue are atomic with respect to detach/reset. */
+  void signalValuePublication(SkyKey key, NodeEntry entry, ValueLeaseOwner owner) {
+    synchronized (owner) {
+      if (valueLeases.get(key) == owner && entry.signalDep(entry.getVersion(), null)) {
+        getVisitor().enqueueEvaluation(key, /* signalingDep= */ null, /* alreadyStarted= */ true);
+      }
     }
   }
 
@@ -379,13 +793,14 @@ class ParallelEvaluatorContext {
   void releaseValueLeases(SkyKey key, @Nullable ValueLeaseOwner owner) {
     detachValueLeases(key, owner);
     if (owner != null) {
-      owner.close();
+      valueLeaseRetirement.closeOwner(owner);
     }
   }
 
   /** Releases unfinished generations after evaluator workers and error bubbling have stopped. */
   void releaseAllValueLeases() {
-    valueLeases.forEach(this::releaseValueLeases);
+    valueLeases.forEach(this::detachValueLeases);
+    valueLeaseRetirement.retryAll();
   }
 
   /** Receives the events from the NestedSet and delegates to the reporter. */

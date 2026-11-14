@@ -67,6 +67,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
   private static final int MAX_CYCLE_ROOTS_TO_LOG = 100;
 
   private final UnnecessaryTemporaryStateDropperReceiver unnecessaryTemporaryStateDropperReceiver;
+  private boolean temporaryStateDropperStarted;
 
   public ParallelEvaluator(
       ProcessableGraph graph,
@@ -83,6 +84,40 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       CycleDetector cycleDetector,
       UnnecessaryTemporaryStateDropperReceiver unnecessaryTemporaryStateDropperReceiver,
       Predicate<SkyKey> keepGoing) {
+    this(
+        graph,
+        graphVersion,
+        minimalVersion,
+        skyFunctions,
+        reporter,
+        emittedEventState,
+        storedEventFilter,
+        errorInfoManager,
+        progressReceiver,
+        graphInconsistencyReceiver,
+        executor,
+        cycleDetector,
+        unnecessaryTemporaryStateDropperReceiver,
+        keepGoing,
+        new ParallelEvaluatorContext.ValueLeaseRetirement());
+  }
+
+  ParallelEvaluator(
+      ProcessableGraph graph,
+      Version graphVersion,
+      Version minimalVersion,
+      ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions,
+      ExtendedEventHandler reporter,
+      EmittedEventState emittedEventState,
+      EventFilter storedEventFilter,
+      ErrorInfoManager errorInfoManager,
+      InflightTrackingProgressReceiver progressReceiver,
+      GraphInconsistencyReceiver graphInconsistencyReceiver,
+      QuiescingExecutor executor,
+      CycleDetector cycleDetector,
+      UnnecessaryTemporaryStateDropperReceiver unnecessaryTemporaryStateDropperReceiver,
+      Predicate<SkyKey> keepGoing,
+      ParallelEvaluatorContext.ValueLeaseRetirement valueLeaseRetirement) {
     super(
         graph,
         graphVersion,
@@ -96,7 +131,8 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         graphInconsistencyReceiver,
         executor,
         cycleDetector,
-        keepGoing);
+        keepGoing,
+        valueLeaseRetirement);
     this.unnecessaryTemporaryStateDropperReceiver = unnecessaryTemporaryStateDropperReceiver;
   }
 
@@ -340,6 +376,11 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
     Set<SkyKey> rootValues = ImmutableSet.copyOf(roots);
     ErrorInfo error = leafFailure;
     LinkedHashMap<SkyKey, ValueWithMetadata> bubbleErrorInfo = new LinkedHashMap<>();
+    ValueWithMetadata unpublishedFailure =
+        evaluatorContext.valuePublicationAbort(errorKey, leafFailure);
+    if (unpublishedFailure != null) {
+      bubbleErrorInfo.put(errorKey, unpublishedFailure);
+    }
     boolean externalInterrupt = false;
     boolean firstIteration = true;
     while (true) {
@@ -358,7 +399,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         reverseDeps = rdepsToBubbleUpTo;
       } else {
         Preconditions.checkState(
-            !firstIteration,
+            !firstIteration || unpublishedFailure != null,
             "undone first iteration: %s %s %s %s %s %s",
             errorKey,
             errorEntry,
@@ -376,7 +417,10 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
             "Current key %s has to be a top-level key: %s",
             errorKey,
             rootValues);
-        SkyValue valueMaybeWithMetadata = errorEntry.getValueMaybeWithMetadataNonBlocking();
+        SkyValue valueMaybeWithMetadata =
+            evaluatorContext.valuePublicationAbort(errorKey, leafFailure) == null
+                ? errorEntry.getValueMaybeWithMetadataNonBlocking()
+                : null;
         if (valueMaybeWithMetadata != null) {
           replay(ValueWithMetadata.getEvents(valueMaybeWithMetadata));
         }
@@ -634,7 +678,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
   }
 
   @Nullable
-  private static SkyValue maybeGetValueFromError(
+  private SkyValue maybeGetValueFromError(
       SkyKey key,
       @Nullable NodeEntry entry,
       @Nullable Map<SkyKey, ValueWithMetadata> bubbleErrorInfo)
@@ -652,8 +696,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
    * storage failure belongs in the returned evaluation result without changing native doneness.
    */
   @Nullable
-  private static SkyValue getRootValueMaybeWithMetadata(NodeEntry entry)
-      throws InterruptedException {
+  private SkyValue getRootValueMaybeWithMetadata(NodeEntry entry) throws InterruptedException {
     SkyValue value = entry.getValueMaybeWithMetadataNonBlocking();
     if (!(ValueWithMetadata.justValue(value) instanceof SkyValueReference reference)) {
       return value;
@@ -662,7 +705,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       while (true) {
         SkyValueReference.Lease lease = reference.acquireResident();
         if (lease != null) {
-          try (lease) {
+          try (SilentCloseable cleanup = () -> evaluatorContext.closeResultLease(lease)) {
             return value instanceof ValueWithMetadata
                 ? ValueWithMetadata.normal(
                     lease.value(),
@@ -742,6 +785,47 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
   @ThreadCompatible
   public <T extends SkyValue> EvaluationResult<T> eval(Iterable<? extends SkyKey> skyKeys)
       throws InterruptedException {
+    evaluatorContext.beginValueLeaseEvaluation();
+    temporaryStateDropperStarted = false;
+    Throwable primaryFailure = null;
+    try {
+      return evalInternal(skyKeys);
+    } catch (InterruptedException | RuntimeException | Error failure) {
+      primaryFailure = failure;
+      throw failure;
+    } finally {
+      RuntimeException cleanupFailure = null;
+      try {
+        evaluatorContext.closeInvocationController();
+      } catch (RuntimeException | Error failure) {
+        cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
+      }
+      try {
+        evaluatorContext.releaseAllValueLeases();
+      } catch (RuntimeException | Error failure) {
+        cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
+      }
+      try {
+        if (temporaryStateDropperStarted) {
+          unnecessaryTemporaryStateDropperReceiver.onEvaluationFinished();
+        }
+      } catch (RuntimeException | Error failure) {
+        cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
+      } finally {
+        evaluatorContext.endValueLeaseEvaluation();
+      }
+      if (cleanupFailure != null) {
+        if (primaryFailure != null) {
+          primaryFailure.addSuppressed(cleanupFailure);
+        } else {
+          throw cleanupFailure;
+        }
+      }
+    }
+  }
+
+  private <T extends SkyValue> EvaluationResult<T> evalInternal(Iterable<? extends SkyKey> skyKeys)
+      throws InterruptedException {
     ImmutableSet<SkyKey> skyKeySet = ImmutableSet.copyOf(skyKeys);
 
     NodeBatch batch =
@@ -792,13 +876,10 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
 
     unnecessaryTemporaryStateDropperReceiver.onEvaluationStarted(
         () -> evaluatorContext.stateCache().invalidateAll());
+    temporaryStateDropperStarted = true;
     try (SilentCloseable c =
         Profiler.instance().profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation")) {
       return doMutatingEvaluation(skyKeySet, doneBeforeEvaluation);
-    } finally {
-      evaluatorContext.closeInvocationController();
-      evaluatorContext.releaseAllValueLeases();
-      unnecessaryTemporaryStateDropperReceiver.onEvaluationFinished();
     }
   }
 }

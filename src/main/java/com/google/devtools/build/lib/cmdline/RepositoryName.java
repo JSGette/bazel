@@ -214,6 +214,18 @@ public class RepositoryName {
     return contextRepoIfNotVisible == null;
   }
 
+  /** Context preserved when reconstructing a non-visible repository identity. */
+  @Nullable
+  public RepositoryName getContextRepoIfNotVisible() {
+    return contextRepoIfNotVisible;
+  }
+
+  /** Diagnostic suffix is part of non-visible repository equality. */
+  @Nullable
+  public String getDidYouMeanSuffix() {
+    return didYouMeanSuffix;
+  }
+
   public boolean isContextRepoMainRepo() {
     return !isVisible() && contextRepoIfNotVisible.isMain();
   }

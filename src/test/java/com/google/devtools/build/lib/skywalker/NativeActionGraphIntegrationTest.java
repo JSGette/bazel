@@ -29,9 +29,11 @@ import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.Limits;
 import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.NodeEntry;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
+import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.ArrayList;
@@ -88,7 +90,7 @@ public final class NativeActionGraphIntegrationTest {
             io,
             "graph-integration",
             PAGE_LIMIT,
-            2L * PAGE_LIMIT + 8192);
+            3L * PAGE_LIMIT + 16384);
     adapter = new NativeActionGraphAdapter(pager);
     codec =
         new NativeActionGraphCodec(
@@ -116,6 +118,229 @@ public final class NativeActionGraphIntegrationTest {
       io.shutdown();
       assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
       store.close();
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void equalConfigurationRepresentationsUseTheSameIdentityWithFreshReaders()
+      throws Exception {
+    var first = encodeAndForgetSharingKey();
+    for (WeakReference<?> original : first.originals()) {
+      GcFinalization.awaitClear(original);
+    }
+    ActionLookupData second = sharingKey(false);
+    byte[] secondBytes = codec.encodeKey(second, PAGE_LIMIT);
+    assertThat(first.bytes()).isNotEqualTo(secondBytes);
+    assertThat(first.identity()).isEqualTo(codec.encodeKeyIdentity(second, PAGE_LIMIT));
+    var secondOwner = (ConfiguredTargetKey) second.getActionLookupKey();
+    assertThat(secondOwner.getConfigurationKey().getOptionsChecksum()).isEqualTo(first.checksum());
+    for (int read = 0; read < 3; read++) {
+      var reader =
+          new NativeActionGraphCodec(
+              new NativeGraphMetadataCodec(
+                  scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+              scratch.getFileSystem(),
+              PAGE_LIMIT);
+      var restored = (ActionLookupData) reader.decodeKey(first.bytes());
+      assertThat(restored).isEqualTo(second);
+      assertThat(reader.encodeKeyIdentity(restored, PAGE_LIMIT)).isEqualTo(first.identity());
+      // Native interning selects the live equal configuration, whose memoization topology differs.
+      assertThat(reader.encodeKey(restored, PAGE_LIMIT)).isEqualTo(secondBytes);
+    }
+    assertThat(codec.encodeKeyIdentity(ActionLookupData.create(secondOwner, 8), PAGE_LIMIT))
+        .isNotEqualTo(first.identity());
+    assertThat(
+            codec.encodeKeyIdentity(ActionLookupData.createUnshareable(secondOwner, 7), PAGE_LIMIT))
+        .isNotEqualTo(first.identity());
+    for (ConfiguredTargetKey different :
+        List.of(
+            secondOwner.toBuilder()
+                .setLabel(Label.parseCanonicalUnchecked("//graph:other"))
+                .build(),
+            secondOwner.toBuilder()
+                .setExecutionPlatformLabel(Label.parseCanonicalUnchecked("//platform:other"))
+                .build(),
+            secondOwner.toBuilder().setShouldApplyRuleTransition(false).build(),
+            secondOwner.toBuilder().setConfigurationKey(null).build())) {
+      assertThat(ActionLookupData.create(different, 7)).isNotEqualTo(second);
+      assertThat(codec.encodeKeyIdentity(ActionLookupData.create(different, 7), PAGE_LIMIT))
+          .isNotEqualTo(first.identity());
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void configurationChecksumMismatchIsRejectedBeforeInterning() throws Exception {
+    ActionLookupData key = sharingKey(true);
+    String checksum =
+        ((ConfiguredTargetKey) key.getActionLookupKey()).getConfigurationKey().getOptionsChecksum();
+    byte[] bytes = codec.encodeKey(key, PAGE_LIMIT);
+    int offset = new String(bytes, StandardCharsets.ISO_8859_1).indexOf(checksum);
+    assertThat(offset).isAtLeast(0);
+    bytes[offset] = bytes[offset] == '0' ? (byte) '1' : (byte) '0';
+    assertThat(assertThrows(IOException.class, () -> codec.decodeKey(bytes)))
+        .hasMessageThat()
+        .contains("configuration checksum mismatch");
+  }
+
+  private record EncodedConfiguredKeys(
+      List<byte[]> records,
+      List<byte[]> identities,
+      List<WeakReference<?>> originals,
+      String checksum) {}
+
+  private EncodedConfiguredKeys encodeAndForgetConfiguredKeys() throws Exception {
+    BuildOptions options =
+        BuildOptions.of(ImmutableList.of(CoreOptions.class), "--cpu=cold-configuration-key")
+            .toBuilder()
+            .addStarlarkOption(Label.parseCanonicalUnchecked("//flags:mode"), "cold")
+            .build();
+    BuildConfigurationKey configuration = BuildConfigurationKey.create(options);
+    ConfiguredTargetKey target =
+        ConfiguredTargetKey.builder()
+            .setLabel(Label.parseCanonicalUnchecked("//graph:configuration"))
+            .setExecutionPlatformLabel(Label.parseCanonicalUnchecked("//platform:cold"))
+            .setShouldApplyRuleTransition(false)
+            .setConfigurationKey(configuration)
+            .build();
+    return new EncodedConfiguredKeys(
+        List.of(codec.encodeKey(configuration, PAGE_LIMIT), codec.encodeKey(target, PAGE_LIMIT)),
+        List.of(
+            codec.encodeKeyIdentity(configuration, PAGE_LIMIT),
+            codec.encodeKeyIdentity(target, PAGE_LIMIT)),
+        List.of(
+            new WeakReference<>(options),
+            new WeakReference<>(configuration),
+            new WeakReference<>(target)),
+        options.checksum());
+  }
+
+  @Test(timeout = 60000)
+  public void configurationAndConfiguredTargetKeysReconstructAfterAllOriginalsAreCollected()
+      throws Exception {
+    EncodedConfiguredKeys encoded = encodeAndForgetConfiguredKeys();
+    for (WeakReference<?> original : encoded.originals()) {
+      GcFinalization.awaitClear(original);
+    }
+    for (int read = 0; read < 3; read++) {
+      var fresh =
+          new NativeActionGraphCodec(
+              new NativeGraphMetadataCodec(
+                  scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+              scratch.getFileSystem(),
+              PAGE_LIMIT);
+      var configuration = (BuildConfigurationKey) fresh.decodeKey(encoded.records().get(0));
+      var target = (ConfiguredTargetKey) fresh.decodeKey(encoded.records().get(1));
+      assertThat(configuration.getOptionsChecksum()).isEqualTo(encoded.checksum());
+      assertThat(configuration.getOptions().get(CoreOptions.class).getCpu())
+          .isEqualTo("cold-configuration-key");
+      assertThat(configuration.getOptions().getStarlarkOptions())
+          .containsExactly(Label.parseCanonicalUnchecked("//flags:mode"), "cold");
+      assertThat(target.getConfigurationKey()).isEqualTo(configuration);
+      assertThat(target.getLabel())
+          .isEqualTo(Label.parseCanonicalUnchecked("//graph:configuration"));
+      assertThat(target.getExecutionPlatformLabel())
+          .isEqualTo(Label.parseCanonicalUnchecked("//platform:cold"));
+      assertThat(target.shouldApplyRuleTransition()).isFalse();
+      List<SkyKey> keys = List.of(configuration, target);
+      for (int i = 0; i < keys.size(); i++) {
+        assertThat(fresh.encodeKeyIdentity(keys.get(i), PAGE_LIMIT))
+            .isEqualTo(encoded.identities().get(i));
+        byte[] corrupt = encoded.records().get(i).clone();
+        int offset = new String(corrupt, StandardCharsets.ISO_8859_1).indexOf(encoded.checksum());
+        assertThat(offset).isAtLeast(0);
+        corrupt[offset] = corrupt[offset] == '0' ? (byte) '1' : (byte) '0';
+        assertThrows(IOException.class, () -> fresh.decodeKey(corrupt));
+      }
+      assertThat(encoded.identities().get(0)).isNotEqualTo(encoded.identities().get(1));
+      assertThat(fresh.encodeKeyIdentity(ActionLookupData.create(target, 0), PAGE_LIMIT))
+          .isNotEqualTo(encoded.identities().get(1));
+    }
+  }
+
+  @Test
+  public void configuredTargetKeyIdentityPreservesNullConfigurationAndEveryNativeIdentityField()
+      throws Exception {
+    ConfiguredTargetKey base =
+        ConfiguredTargetKey.builder()
+            .setLabel(Label.parseCanonicalUnchecked("//graph:configuration"))
+            .setConfigurationKey(BuildConfigurationKey.create(BuildOptions.of(ImmutableMap.of())))
+            .build();
+    List<ConfiguredTargetKey> keys =
+        List.of(
+            base,
+            base.toBuilder().setConfigurationKey(null).build(),
+            base.toBuilder()
+                .setExecutionPlatformLabel(Label.parseCanonicalUnchecked("//platform:other"))
+                .build(),
+            base.toBuilder().setShouldApplyRuleTransition(false).build(),
+            base.toBuilder().setLabel(Label.parseCanonicalUnchecked("//graph:other")).build());
+    for (int i = 0; i < keys.size(); i++) {
+      ConfiguredTargetKey key = keys.get(i);
+      assertThat(codec.decodeKey(codec.encodeKey(key, PAGE_LIMIT))).isEqualTo(key);
+      for (int j = i + 1; j < keys.size(); j++) {
+        assertThat(key).isNotEqualTo(keys.get(j));
+        assertThat(codec.encodeKeyIdentity(key, PAGE_LIMIT))
+            .isNotEqualTo(codec.encodeKeyIdentity(keys.get(j), PAGE_LIMIT));
+      }
+    }
+    ConfiguredTargetKey noConfiguration = base.toBuilder().setConfigurationKey(null).build();
+    for (SkyKey key : List.of(noConfiguration, ActionLookupData.create(noConfiguration, 0))) {
+      byte[] invalid = codec.encodeKey(key, PAGE_LIMIT);
+      invalid[invalid.length - 2] = 0; // Final transition flag without a configuration is invalid.
+      assertThat(assertThrows(IOException.class, () -> codec.decodeKey(invalid)))
+          .hasMessageThat()
+          .contains("requires a configuration");
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void nullEmptyAndPopulatedConfigurationsRoundTripWithFreshReaders() throws Exception {
+    List<BuildOptions> options = new ArrayList<>();
+    options.add(null);
+    options.add(BuildOptions.of(ImmutableMap.of()));
+    options.add(BuildOptions.of(ImmutableList.of(CoreOptions.class), "--cpu=native-only"));
+    options.add(
+        BuildOptions.of(
+            ImmutableMap.of(
+                Label.parseCanonicalUnchecked("//flags:empty"),
+                ImmutableList.of(),
+                Label.parseCanonicalUnchecked("//flags:mode"),
+                "starlark-only")));
+    options.add(
+        BuildOptions.of(ImmutableList.of(CoreOptions.class), "--cpu=mixed").toBuilder()
+            .addStarlarkOption(Label.parseCanonicalUnchecked("//flags:empty"), ImmutableList.of())
+            .addStarlarkOption(Label.parseCanonicalUnchecked("//flags:mode"), "mixed")
+            .build());
+    for (BuildOptions original : options) {
+      var target =
+          ConfiguredTargetKey.builder().setLabel(Label.parseCanonicalUnchecked("//graph:config"));
+      if (original != null) {
+        target.setConfigurationKey(BuildConfigurationKey.create(original));
+      }
+      ActionLookupData key = ActionLookupData.create(target.build(), 3);
+      byte[] bytes = codec.encodeKey(key, PAGE_LIMIT);
+      for (int read = 0; read < 3; read++) {
+        var freshCodec =
+            new NativeActionGraphCodec(
+                new NativeGraphMetadataCodec(
+                    scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+                scratch.getFileSystem(),
+                PAGE_LIMIT);
+        var restored = (ActionLookupData) freshCodec.decodeKey(bytes);
+        assertThat(restored).isEqualTo(key);
+        var configuration =
+            ((ConfiguredTargetKey) restored.getActionLookupKey()).getConfigurationKey();
+        if (original == null) {
+          assertThat(configuration).isNull();
+        } else {
+          assertThat(configuration.getOptions()).isEqualTo(original);
+          assertThat(configuration.getOptions().getStarlarkOptions())
+              .isEqualTo(original.getStarlarkOptions());
+          assertThat(configuration.getOptions().getNativeOptions())
+              .containsExactlyElementsIn(original.getNativeOptions());
+        }
+        assertThat(freshCodec.encodeKey(restored, PAGE_LIMIT)).isEqualTo(bytes);
+      }
     }
   }
 
@@ -422,6 +647,39 @@ public final class NativeActionGraphIntegrationTest {
   }
 
   private record EncodedKey(byte[] bytes, String checksum, List<WeakReference<?>> originals) {}
+
+  private record EncodedRepresentative(
+      byte[] bytes, byte[] identity, String checksum, List<WeakReference<?>> originals) {}
+
+  private EncodedRepresentative encodeAndForgetSharingKey() throws Exception {
+    ActionLookupData key = sharingKey(true);
+    var target = (ConfiguredTargetKey) key.getActionLookupKey();
+    var configuration = target.getConfigurationKey();
+    return new EncodedRepresentative(
+        codec.encodeKey(key, PAGE_LIMIT),
+        codec.encodeKeyIdentity(key, PAGE_LIMIT),
+        configuration.getOptionsChecksum(),
+        List.of(
+            new WeakReference<>(key),
+            new WeakReference<>(target),
+            new WeakReference<>(configuration)));
+  }
+
+  private static ActionLookupData sharingKey(boolean shared) {
+    ImmutableList<String> first = ImmutableList.of("same-value");
+    ImmutableList<String> second = shared ? first : ImmutableList.of("same-value");
+    BuildOptions options =
+        BuildOptions.of(
+            ImmutableMap.of(
+                Label.parseCanonicalUnchecked("//flags:first"), first,
+                Label.parseCanonicalUnchecked("//flags:second"), second));
+    return ActionLookupData.create(
+        ConfiguredTargetKey.builder()
+            .setLabel(Label.parseCanonicalUnchecked("//graph:sharing"))
+            .setConfigurationKey(BuildConfigurationKey.create(options))
+            .build(),
+        7);
+  }
 
   private EncodedKey encodeAndForgetKey(boolean shareable) throws Exception {
     var options =

@@ -30,9 +30,9 @@ import com.google.devtools.build.skyframe.SkyValue;
 import javax.annotation.Nonnull;
 
 /**
- * A value that represents the result of looking for the existence of a package that owns a
- * specific directory path. Compare with {@link PackageLookupValue}, which deals with existence of
- * a specific package.
+ * A value that represents the result of looking for the existence of a package that owns a specific
+ * directory path. Compare with {@link PackageLookupValue}, which deals with existence of a specific
+ * package.
  */
 public abstract class ContainingPackageLookupValue implements SkyValue {
 
@@ -61,9 +61,7 @@ public abstract class ContainingPackageLookupValue implements SkyValue {
   }
 
   static String getErrorMessageForLabelCrossingPackageBoundary(
-      Root pkgRoot,
-      Label label,
-      ContainingPackageLookupValue containingPkgLookupValue) {
+      Root pkgRoot, Label label, ContainingPackageLookupValue containingPkgLookupValue) {
     PackageIdentifier containingPkg = containingPkgLookupValue.getContainingPackageName();
     boolean crossesPackageBoundaryBelow =
         containingPkg.getSourceRoot().startsWith(label.getPackageIdentifier().getSourceRoot());
@@ -84,8 +82,7 @@ public abstract class ContainingPackageLookupValue implements SkyValue {
       PathFragment labelNameInContainingPackage =
           crossesPackageBoundaryBelow
               ? labelNameFragment.subFragment(
-                  containingPkgFragment.segmentCount()
-                      - label.getPackageFragment().segmentCount(),
+                  containingPkgFragment.segmentCount() - label.getPackageFragment().segmentCount(),
                   labelNameFragment.segmentCount())
               : label.toPathFragment().relativeTo(containingPkgFragment);
       message += "; perhaps you meant to put the colon here: '";
@@ -139,7 +136,7 @@ public abstract class ContainingPackageLookupValue implements SkyValue {
     return new ContainingPackage(pkgId, root);
   }
 
-  static ContainingPackageLookupValue noContainingPackage(String reason) {
+  public static ContainingPackageLookupValue noContainingPackage(String reason) {
     return new NoContainingPackage(reason);
   }
 

@@ -48,9 +48,21 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
       this.ruleClass = (target instanceof Rule) ? ((Rule) target).getRuleClass() : null;
     }
 
+    private ThinTarget(Label label, String targetKind, @Nullable String ruleClass) {
+      this.label = Preconditions.checkNotNull(label);
+      this.targetKind = Preconditions.checkNotNull(targetKind);
+      this.ruleClass = ruleClass;
+    }
+
     /** Captures event metadata without retaining the target or its owning package. */
     public static ThinTarget fromTarget(Target target) {
       return new ThinTarget(target);
+    }
+
+    /** Reconstructs detached event metadata; this does not reconstruct or retain a package. */
+    public static ThinTarget fromMetadata(
+        Label label, String targetKind, @Nullable String ruleClass) {
+      return new ThinTarget(label, targetKind, ruleClass);
     }
 
     public boolean isRule() {

@@ -12,6 +12,7 @@ import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.skyframe.InvocationDependencyLedger;
 import com.google.devtools.build.skyframe.SkyKey;
@@ -137,7 +138,8 @@ final class SkyWalkerRequestStore implements InvocationDependencyLedger, AutoClo
                 + " explicit INTEGER NOT NULL CHECK(explicit IN (0,1)),"
                 + " completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)),"
                 + " UNIQUE(label,explicit))");
-        statement.execute("PRAGMA user_version=1");
+        SkyWalkerDiscoveryCatalog.create(connection);
+        statement.execute("PRAGMA user_version=2");
       }
     } catch (SQLException | ClassNotFoundException e) {
       throw new IOException("Cannot open SkyWalker invocation receipts", e);
@@ -170,17 +172,99 @@ final class SkyWalkerRequestStore implements InvocationDependencyLedger, AutoClo
   }
 
   ListenableFuture<Boolean> admit(BuildDriverKey key) {
+    return admit(key, ImmutableList.of());
+  }
+
+  ListenableFuture<Boolean> admit(
+      BuildDriverKey key, ImmutableList<SkyWalkerDiscoveryCatalog.EventRow> events) {
     Identity identity = identity(key);
     return submit(
-        () -> {
-          try (var statement =
-              connection.prepareStatement(
-                  "INSERT OR IGNORE INTO admitted(label,explicit) VALUES (?,?)")) {
-            statement.setString(1, identity.label());
-            statement.setInt(2, identity.explicitlyRequested() ? 1 : 0);
-            return statement.executeUpdate() == 1;
-          }
-        });
+        () ->
+            transaction(
+                () -> {
+                  SkyWalkerDiscoveryCatalog.appendEvents(connection, events);
+                  try (var statement =
+                      connection.prepareStatement(
+                          "INSERT OR IGNORE INTO admitted(label,explicit) VALUES (?,?)")) {
+                    statement.setString(1, identity.label());
+                    statement.setInt(2, identity.explicitlyRequested() ? 1 : 0);
+                    return statement.executeUpdate() == 1;
+                  }
+                }));
+  }
+
+  ListenableFuture<Void> enqueueVisits(
+      ImmutableList<SkyWalkerDiscoveryCatalog.Visit> visits,
+      @Nullable SkyWalkerDiscoveryCatalog.Visit completedDirectory) {
+    return submit(
+        () ->
+            transaction(
+                () -> {
+                  SkyWalkerDiscoveryCatalog.enqueue(connection, visits);
+                  if (completedDirectory != null) {
+                    SkyWalkerDiscoveryCatalog.directoryVisited(
+                        connection, completedDirectory, true);
+                  }
+                  return null;
+                }));
+  }
+
+  ListenableFuture<SkyWalkerDiscoveryCatalog.ClaimedVisit> nextVisit() {
+    return submit(() -> transaction(() -> SkyWalkerDiscoveryCatalog.poll(connection)));
+  }
+
+  ListenableFuture<Void> appendEvents(ImmutableList<SkyWalkerDiscoveryCatalog.EventRow> events) {
+    return submit(
+        () ->
+            transaction(
+                () -> {
+                  SkyWalkerDiscoveryCatalog.appendEvents(connection, events);
+                  return null;
+                }));
+  }
+
+  ListenableFuture<Void> finishPackage(
+      String fragment, ImmutableList<SkyWalkerDiscoveryCatalog.EventRow> events) {
+    return submit(
+        () ->
+            transaction(
+                () -> {
+                  SkyWalkerDiscoveryCatalog.appendEvents(connection, events);
+                  SkyWalkerDiscoveryCatalog.packageVisited(connection, fragment, true);
+                  return null;
+                }));
+  }
+
+  ListenableFuture<SkyWalkerDiscoveryCatalog.DiscoveryEvents> discoveryEvents(
+      ImmutableList<String> patterns, RepositoryMapping mapping) {
+    return submit(() -> SkyWalkerDiscoveryCatalog.events(connection, patterns, mapping));
+  }
+
+  private <T> T transaction(Callable<T> operation) throws Exception {
+    connection.setAutoCommit(false);
+    Throwable primaryFailure = null;
+    try {
+      T result = operation.call();
+      connection.commit();
+      return result;
+    } catch (Exception | Error failure) {
+      primaryFailure = failure;
+      try {
+        connection.rollback();
+      } catch (SQLException cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+      throw failure;
+    } finally {
+      try {
+        connection.setAutoCommit(true);
+      } catch (SQLException cleanupFailure) {
+        if (primaryFailure == null) {
+          throw cleanupFailure;
+        }
+        primaryFailure.addSuppressed(cleanupFailure);
+      }
+    }
   }
 
   @Override

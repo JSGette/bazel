@@ -13,7 +13,7 @@ registered interval. Child placement uses the existing clone3 launcher. There is
 no per-action gate. The observed arm retains Bazel's action-parent counters with
 an empty keeper; the baseline uses ordinary cleanup. Whole ancestor counters
 survive both paths. Baseline action CPU is explicitly not independently available.
-The comparison includes observer, keeper, BEP and execution-log costs. It does not
+The comparison includes the registered observer, keeper and logging costs. It does not
 qualify every M0 lifecycle endpoint, shared-page attribution or M3 performance.
 """
 
@@ -24,6 +24,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -35,6 +37,9 @@ import benchmark
 import cgroup_accounting as cg
 import qualify_bazel_cgroups as native
 import qualify_instrumentation as protocol
+
+
+OBSERVER_MODES = ("cgroup-placement", "process-pss")
 
 
 ACTION = r'''import json, os, sys, time
@@ -127,6 +132,7 @@ def prepare(args):
                      "Use isolated Linux-root storage /home/jgett/skywalker-m0-*; not the compact image")
     protocol.require(0.05 <= args.observer_interval_seconds <= 1.0,
                      "Observer interval must be preregistered between 50 ms and 1 second")
+    protocol.require(args.observer_mode in OBSERVER_MODES, "Unknown observer mode")
     pins = {"binary": file_pin(args.binary), "launcher": file_pin(args.launcher),
             "python": file_pin(args.python), "harness": file_pin(__file__),
             "fixture": {"sha256": hashlib.sha256(ACTION.encode()).hexdigest()}}
@@ -139,6 +145,9 @@ def prepare(args):
         "jobs": 2, "heap_mb": 512, "local_memory_mb": 1024, "action_memory_mb": 256,
         "actions": 4, "helper_cpu_ns": 100000000,
         "observer_interval_seconds": args.observer_interval_seconds,
+        "observer_mode": args.observer_mode,
+        "observer_stop": "inherited-pipe",
+        "observed_logs": observed_logs(args.observer_mode),
         "minimum_available_memory_bytes": 2 * 1024**3, "minimum_free_disk_bytes": 32 * 1024**3,
         "accounting_boundary": "fresh-cgroup-lifetime-and-independent-monotonic-clock",
         "observer_scope": "inside-charged-cohort", "launcher_scope": "inside-charged-cohort",
@@ -148,7 +157,8 @@ def prepare(args):
         "comparison": "ordinary-cleanup-vs-observed-retention",
         "common_path": ["independent coordinator", "clone3 child placement",
                         "identical action self-report/exclusive producer/short-lived helper oracle"],
-        "observed_only": ["empty action-parent keeper", "optional process observer", "execution log", "BEP"],
+        "observed_only": ["empty action-parent keeper", args.observer_mode + " observer",
+                          *observed_logs(args.observer_mode)],
         "scope_limits": ["registered observer/retention/logging overhead only; M0 remains incomplete",
                          "no action-demand/cache-resolution/dispatch latency claim",
                          "no total control-memory claim: kernel first-charge attribution remains unqualified",
@@ -270,15 +280,121 @@ class InstrumentationCohort(cg.OwnedCohort):
         self.path.rmdir()
 
 
-def observer(root, cohort, interval):
-    """Optional process sampler runs entirely in the charged observer cgroup."""
+def observed_logs(mode):
+    protocol.require(mode in OBSERVER_MODES, "Unknown observer mode")
+    return ["execution.json"] + (["bep.jsonl"] if mode == "process-pss" else [])
+
+
+def instrumentation_argv(build, arm, mode):
+    """Keep native execution evidence; BEP is only part of the diagnostic path."""
+    excluded = (("--execution_log_json_file=", "--build_event_json_file=")
+                if arm == "boundary_only" else
+                (("--build_event_json_file=",) if mode == "cgroup-placement" else ()))
+    return [argument for argument in build if not argument.startswith(excluded)]
+
+
+def scope_role(parts):
+    if not parts:
+        return "whole"
+    if len(parts) == 1 and parts[0] in ("control", "observer", "launcher"):
+        return parts[0]
+    if re.fullmatch(r"blaze_[0-9]+_spawns\.slice", parts[0]):
+        if len(parts) == 1 or (len(parts) == 2 and
+                              (parts[1] == "skywalker_m0_counter_retention"
+                               or native.ACTION_SCOPE.fullmatch(parts[1]))):
+            return "actions"
+    raise ValueError("Unexpected cgroup in measurement cohort: " + "/".join(parts))
+
+
+def placement_record(pid, proc_root=Path("/proc")):
+    """Read only a listed process identity/placement, never global /proc or PSS."""
+    process = proc_root / str(pid)
+    before = (process / "stat").read_text()
+    fields = before[before.rfind(")") + 2:].split()
+    placement = (process / "cgroup").read_text()
+    after = (process / "stat").read_text()
+    protocol.require(after[after.rfind(")") + 2:].split()[19] == fields[19],
+                     "PID identity changed while sampling placement")
+    return {"pid": pid, "parent_pid": int(fields[1]), "start_ticks": int(fields[19]),
+            "placement": placement}
+
+
+def cgroup_sample(cohort, inode):
+    """Placement diagnostics only; final lifetime counters remain the CPU authority.
+
+    Every extant process listed in the owned subtree is checked. A process may exit
+    between listing and reading; short-lived fixture helpers independently report
+    membership and CPU. No sampled PID sum is used as complete CPU accounting.
+    """
+    native.verified_directory(cohort, inode)
+    root_placement = PurePosixPath(native.relative_cgroup(cohort))
+    sample = {"at_monotonic_ns": time.monotonic_ns(), "cgroups": [], "processes": [],
+              "exited_before_read": 0, "pss_collected": False}
+    pending = [cohort]
+    while pending:
+        path = pending.pop()
+        protocol.require(not path.is_symlink(), "Measurement cgroup became a symlink")
+        role = scope_role(path.relative_to(cohort).parts)
+        try:
+            counters = {"path": str(path), "role": role,
+                        "cpu": cg.flat_counters((path / "cpu.stat").read_text()),
+                        "memory_current_bytes": int((path / "memory.current").read_text()),
+                        "memory_peak_bytes": int((path / "memory.peak").read_text()),
+                        "events": cg.flat_counters((path / "cgroup.events").read_text())}
+            pids = (path / "cgroup.procs").read_text().split()
+            children = [child for child in path.iterdir() if child.is_dir() or child.is_symlink()]
+        except FileNotFoundError:
+            if path == cohort:
+                raise
+            continue  # A native sandbox scope can disappear after its task exits.
+        sample["cgroups"].append(counters)
+        pending.extend(children)
+        for pid in pids:
+            try:
+                record = placement_record(int(pid))
+            except (FileNotFoundError, ProcessLookupError):
+                sample["exited_before_read"] += 1
+                continue
+            placements = [line.removeprefix("0::") for line in record["placement"].splitlines()
+                          if line.startswith("0::")]
+            protocol.require(len(placements) == 1, "Ambiguous sampled process placement")
+            actual = PurePosixPath(placements[0])
+            protocol.require(actual.is_relative_to(root_placement), "Sampled process escaped cohort")
+            record["role"] = scope_role(actual.relative_to(root_placement).parts)
+            protocol.require(record["role"] != "whole", "Process in undelegated cohort root")
+            record["listed_cgroup"] = str(path)
+            record["straddled_placement_change"] = actual != root_placement.joinpath(
+                *path.relative_to(cohort).parts)
+            sample["processes"].append(record)
+    sample["finished_monotonic_ns"] = time.monotonic_ns()
+    return sample
+
+
+def wait_for_observer_stop(stop_fd, interval):
+    """Wake immediately on coordinator completion; do not add a sampling-period tail."""
+    ready, _, _ = select.select([stop_fd], [], [], interval)
+    if ready:
+        os.read(stop_fd, 1)  # Data or EOF both terminate this invocation's observer.
+        return True
+    return False
+
+
+def observer(root, cohort, interval, mode, stop_fd):
+    """The selected observer runs entirely inside its separately charged cgroup."""
+    protocol.require(mode in OBSERVER_MODES, "Unknown observer mode")
+    inode = cohort.stat().st_ino
     with (root / "observer-samples.jsonl").open("x") as output:
-        while not (root / "observer-stop").exists():
-            sample = {"at_monotonic_ns": time.monotonic_ns(), "whole": cg.snapshot(cohort),
-                      "processes": benchmark.process_sample(None, set(), str(root / "base"))}
+        while True:
+            sample = cgroup_sample(cohort, inode)
+            if mode == "process-pss":
+                sample["diagnostic_pss"] = benchmark.process_sample(None, set(), str(root / "base"))
+                sample["pss_collected"] = True
             output.write(json.dumps(sample) + "\n")
             output.flush()
-            time.sleep(interval)
+            if wait_for_observer_stop(stop_fd, interval):
+                break
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def verify_outputs(root, cohort, identities, observed=True):
@@ -318,11 +434,13 @@ def enter(path):
 
 def arm_run(registered, stage, block, arm, root):
     config = registered["config"]
+    observer_mode = config.get("observer_mode", "process-pss")
     original = cg.CGROUP_MOUNT / str(native.cgroup_path(Path("/proc/self/cgroup").read_text())).lstrip("/")
     original_inode = original.stat().st_ino
     provisioning_start = time.process_time_ns()
     cohort = InstrumentationCohort(config["delegated_parent"], config["resources"])
     processes = []
+    observer_stop_write = None
     entered = False
     row = {"registration_sha256": protocol.json_digest(registered), "stage": stage, "block": block,
            "arm": arm, "started_unix_ns": time.time_ns(), "returncode": None, "timed_out": False,
@@ -330,7 +448,7 @@ def arm_run(registered, stage, block, arm, root):
            "cache_state_id": config["cache_state_id"], "observed_runners": ["linux-sandbox"],
            "source_unchanged": False, "pins_unchanged": False, "host_contention": False,
            "effective_resources": deepcopy(config["resources"]),
-           "endpoints_monotonic_ns": {}}
+            "endpoints_monotonic_ns": {}, "observer_mode": observer_mode}
     row["provisioning_cpu_ns"] = time.process_time_ns() - provisioning_start
     try:
         enter(cohort.groups["launcher"][0]); entered = True
@@ -360,9 +478,7 @@ def arm_run(registered, stage, block, arm, root):
         source_hashes = {p.name: native.digest(p) for p in (root / "workspace").iterdir()}
         endpoints["source_ready"] = time.monotonic_ns()
         build, shutdown = native.argv_for(root, args, identities)
-        if arm == "boundary_only":
-            build = [argument for argument in build if not argument.startswith(
-                ("--execution_log_json_file=", "--build_event_json_file="))]
+        build = instrumentation_argv(build, arm, observer_mode)
         build.insert(build.index("--"), "--repository_disable_download")
         protocol.write_new(root / "run.json", {"build": build, "shutdown": shutdown,
             "timeout_seconds": config["resources"]["timeout_seconds"],
@@ -371,13 +487,14 @@ def arm_run(registered, stage, block, arm, root):
         launcher = config["pins"]["launcher"]["path"]
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "LANG": "C.UTF-8",
                "TMPDIR": str(root / "tmp"), "XDG_CACHE_HOME": str(root / "home/cache")}
-        def launch(role, command):
+        def launch(role, command, inherited_fds=()):
             fd = cohort.directory_fd(role)
             try:
                 out = (root / (role + ".stdout")).open("wb")
                 err = (root / (role + ".stderr")).open("wb")
                 try:
-                    process = subprocess.Popen([launcher, str(fd), "--", *command], pass_fds=(fd,),
+                    process = subprocess.Popen([launcher, str(fd), "--", *command],
+                                               pass_fds=(fd, *inherited_fds),
                                                env=env, cwd=root, stdout=out, stderr=err)
                 finally:
                     out.close(); err.close()
@@ -387,8 +504,13 @@ def arm_run(registered, stage, block, arm, root):
                 os.close(fd)
         monitor = None
         if arm == "observed":
-            monitor = launch("observer", [python, "-B", __file__, "_observe", str(root), str(cohort.path),
-                                          str(config["observer_interval_seconds"])])
+            observer_stop_read, observer_stop_write = os.pipe()
+            try:
+                monitor = launch("observer", [python, "-B", __file__, "_observe", str(root),
+                    str(cohort.path), str(config["observer_interval_seconds"]), observer_mode,
+                    str(observer_stop_read)], inherited_fds=(observer_stop_read,))
+            finally:
+                os.close(observer_stop_read)
         endpoints["demand_established"] = time.monotonic_ns()
         row["demand_endpoint_scope"] = "Declared fixture roots at invocation; not native action-demand latency"
         control = launch("control", [python, "-I", "-S", str(root / "control.py"), str(root)])
@@ -404,7 +526,11 @@ def arm_run(registered, stage, block, arm, root):
         if arm == "observed":
             cohort.discover_actions(root)
         if monitor is not None:
-            (root / "observer-stop").touch()
+            try:
+                os.write(observer_stop_write, b"1")
+            finally:
+                os.close(observer_stop_write)
+                observer_stop_write = None
             protocol.require(monitor.wait(timeout=10) == 0, "Observer failed")
         outputs, control_record = verify_outputs(root, cohort, identities, arm == "observed")
         row["short_lived_helper_cpu_usec"] = sum(
@@ -418,7 +544,7 @@ def arm_run(registered, stage, block, arm, root):
                                     if "path" in pin)
         reports = [root / "control-result.json"]
         if arm == "observed":
-            reports += [root / "execution.json", root / "bep.jsonl"]
+            reports += [root / name for name in observed_logs(observer_mode)]
         for item in reports:
             with item.open("rb") as stream:
                 os.fsync(stream.fileno())
@@ -431,6 +557,8 @@ def arm_run(registered, stage, block, arm, root):
     except BaseException as error:
         row["oracle_errors"].append(type(error).__name__ + ": " + str(error))
     finally:
+        if observer_stop_write is not None:
+            os.close(observer_stop_write)
         if entered:
             native.verified_directory(original, original_inode)
             enter(original)
@@ -521,7 +649,7 @@ def run(args):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "_observe":
-        observer(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]))
+        observer(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), sys.argv[5], int(sys.argv[6]))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -530,6 +658,7 @@ def main():
         freeze.add_argument("--" + name, required=True)
     freeze.add_argument("--confirmation-blocks", type=int, default=20)
     freeze.add_argument("--observer-interval-seconds", type=float, default=0.25)
+    freeze.add_argument("--observer-mode", choices=OBSERVER_MODES, default="cgroup-placement")
     execute = commands.add_parser("run")
     execute.add_argument("--registration", required=True)
     args = parser.parse_args()

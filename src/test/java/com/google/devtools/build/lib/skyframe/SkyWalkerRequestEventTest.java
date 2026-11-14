@@ -42,26 +42,30 @@ public final class SkyWalkerRequestEventTest {
     Target target = target("//p:t");
     SkyWalkerRequest request = request("//p:t");
 
-    assertThat(record(request, target)).isTrue();
-    Object candidate = candidates(request).getFirst();
+    Object candidate = record(request, target);
+    assertThat(component(candidate, "included")).isEqualTo(true);
+    var row = (SkyWalkerDiscoveryCatalog.EventRow) component(candidate, "row");
 
     // Assert the retained schema rather than GC timing: no Target, Rule, Package, supplier, or
     // outer-instance field can hide the package graph behind this record or its thin snapshot.
-    assertThat(candidate.getClass().isRecord()).isTrue();
+    assertThat(row.getClass().isRecord()).isTrue();
     assertThat(
-            Arrays.stream(candidate.getClass().getRecordComponents())
+            Arrays.stream(row.getClass().getRecordComponents())
                 .map(component -> component.getType())
                 .toList())
-        .containsExactly(ThinTarget.class, boolean.class, ImmutableList.class)
+        .containsExactly(
+            String.class, String.class, String.class, boolean.class, ImmutableList.class)
         .inOrder();
-    ThinTarget thin = (ThinTarget) component(candidate, "target");
+    ThinTarget thin =
+        ThinTarget.fromMetadata(
+            Label.parseCanonical(row.label()), row.targetKind(), row.ruleClass());
     assertThat(
             Arrays.stream(ThinTarget.class.getDeclaredFields())
                 .filter(field -> !Modifier.isStatic(field.getModifiers()))
                 .map(Field::getType)
                 .toList())
         .containsExactly(Label.class, String.class, String.class);
-    assertThat(component(candidate, "positivePatterns")).isEqualTo(ImmutableList.of("//p:t"));
+    assertThat(row.positivePatterns()).isEqualTo(ImmutableList.of(0));
     assertThat(thin.getLabel()).isEqualTo(Label.parseCanonicalUnchecked("//p:t"));
     assertThat(thin.getTargetKind()).isEqualTo("source file");
 
@@ -81,17 +85,17 @@ public final class SkyWalkerRequestEventTest {
   public void candidatePreservesOrderedExclusionAndAllPositivePatternMappings() throws Exception {
     Target target = target("//p/sub:t");
     SkyWalkerRequest reincluded = request("//p/...:*", "-//p/sub/...:*", "//p/sub:t");
-    assertThat(record(reincluded, target)).isTrue();
-    Object candidate = candidates(reincluded).getFirst();
+    Object candidate = record(reincluded, target);
     assertThat(component(candidate, "included")).isEqualTo(true);
-    assertThat(component(candidate, "positivePatterns"))
-        .isEqualTo(ImmutableList.of("//p/...:*", "//p/sub:t"));
+    assertThat(
+            ((SkyWalkerDiscoveryCatalog.EventRow) component(candidate, "row")).positivePatterns())
+        .isEqualTo(ImmutableList.of(0, 2));
 
     SkyWalkerRequest excluded = request("//p/...:*", "-//p/sub/...:*");
-    assertThat(record(excluded, target)).isFalse();
-    Object filtered = candidates(excluded).getFirst();
+    Object filtered = record(excluded, target);
     assertThat(component(filtered, "included")).isEqualTo(false);
-    assertThat(component(filtered, "positivePatterns")).isEqualTo(ImmutableList.of("//p/...:*"));
+    assertThat(((SkyWalkerDiscoveryCatalog.EventRow) component(filtered, "row")).positivePatterns())
+        .isEqualTo(ImmutableList.of(0));
   }
 
   @Test
@@ -144,16 +148,10 @@ public final class SkyWalkerRequestEventTest {
     return new SkyWalkerRequest(List.of(patterns), PathFragment.EMPTY_FRAGMENT, 1, false, false);
   }
 
-  private static boolean record(SkyWalkerRequest request, Target target) throws Exception {
+  private static Object record(SkyWalkerRequest request, Target target) throws Exception {
     Method method = SkyWalkerRequest.class.getDeclaredMethod("recordEventCandidate", Target.class);
     method.setAccessible(true);
-    return (boolean) method.invoke(request, target);
-  }
-
-  private static List<?> candidates(SkyWalkerRequest request) throws Exception {
-    Field field = SkyWalkerRequest.class.getDeclaredField("eventCandidates");
-    field.setAccessible(true);
-    return (List<?>) field.get(request);
+    return method.invoke(request, target);
   }
 
   private static Object component(Object candidate, String name) throws Exception {

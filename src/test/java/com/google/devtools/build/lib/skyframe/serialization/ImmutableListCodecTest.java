@@ -33,6 +33,32 @@ import org.junit.runner.RunWith;
 @RunWith(TestParameterInjector.class)
 public class ImmutableListCodecTest {
   @Test
+  public void nestedEmptyListsWithoutReferenceConstants_preserveMemoization() throws Exception {
+    ImmutableList<?> empty = ImmutableList.of();
+    ImmutableList<?> nested = ImmutableList.of(empty, empty, ImmutableList.of(empty));
+    // AutoRegistry's singleton empty-list constant normally hides this codec branch. A registry
+    // without constants exercises both a top-level empty list and an empty child whose enclosing
+    // list already registered its initial value, followed by a backreference to that child.
+    new SerializationTester(ImmutableList.of(empty, nested))
+        .setObjectCodecs(
+            new ObjectCodecs(
+                ObjectCodecRegistry.newBuilder().add(new ImmutableListCodec()).build()))
+        .makeMemoizing()
+        .setRepetitions(3)
+        .setVerificationFunction(
+            (VerificationFunction<ImmutableList<?>>)
+                (original, deserialized) -> {
+                  assertThat(deserialized).isEqualTo(original);
+                  if (!deserialized.isEmpty()) {
+                    assertThat(deserialized.get(0)).isSameInstanceAs(deserialized.get(1));
+                    assertThat(((ImmutableList<?>) deserialized.get(2)).get(0))
+                        .isSameInstanceAs(deserialized.get(0));
+                  }
+                })
+        .runTests();
+  }
+
+  @Test
   public void smoke(@TestParameter boolean memoize) throws Exception {
     SerializationTester tester =
         new SerializationTester(

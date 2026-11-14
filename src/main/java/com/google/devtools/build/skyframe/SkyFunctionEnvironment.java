@@ -177,6 +177,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   @Nullable private Set<ErrorInfo> childErrorInfos = null;
 
   private final ParallelEvaluatorContext evaluatorContext;
+  private final long publicationRewindEpoch;
 
   @Nullable private List<Reportable> eventsToReport = null;
 
@@ -241,6 +242,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     this.bubbleErrorInfo = bubbleErrorInfo;
     this.oldDeps = checkNotNull(oldDeps);
     this.evaluatorContext = checkNotNull(evaluatorContext);
+    this.publicationRewindEpoch = evaluatorContext.publicationRewindEpoch();
     this.valueLeases = evaluatorContext.existingValueLeases(skyKey);
     this.maxTransitiveSourceVersion = maxTransitiveSourceVersion;
     this.previouslyRequestedDepsValues = batchPrefetch(throwIfPreviouslyRequestedDepsUndone);
@@ -394,6 +396,14 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       return NestedSetBuilder.emptySet(Order.STABLE_ORDER);
     }
 
+    NestedSet<Reportable> events = collectStoredEvents(entry, expectDoneDeps);
+    evaluatorContext.getReplayingNestedSetEventVisitor().visit(events);
+    return events;
+  }
+
+  private NestedSet<Reportable> collectStoredEvents(NodeEntry entry, boolean expectDoneDeps)
+      throws InterruptedException {
+    EventFilter eventFilter = evaluatorContext.getStoredEventFilter();
     GroupedDeps depKeys = entry.getTemporaryDirectDeps();
     if ((eventsToReport == null || eventsToReport.isEmpty()) && depKeys.isEmpty()) {
       return NestedSetBuilder.emptySet(Order.STABLE_ORDER);
@@ -412,9 +422,33 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
             depKey -> eventFilter.shouldPropagate(depKey, skyKey)),
         expectDoneDeps);
 
-    NestedSet<Reportable> events = eventBuilder.buildInterruptibly();
-    evaluatorContext.getReplayingNestedSetEventVisitor().visit(events);
-    return events;
+    return eventBuilder.buildInterruptibly();
+  }
+
+  private record DeferredCommitEvents(
+      NestedSet<Reportable> stored, ImmutableList<Reportable> unstored) {}
+
+  private DeferredCommitEvents collectCommitEvents(NodeEntry entry, boolean expectDoneDeps)
+      throws InterruptedException {
+    if (evaluatorContext.getStoredEventFilter().storeEvents()) {
+      return new DeferredCommitEvents(
+          collectStoredEvents(entry, expectDoneDeps), ImmutableList.of());
+    }
+    String tag = getTagFromKey();
+    return new DeferredCommitEvents(
+        NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+        eventsToReport == null
+            ? ImmutableList.of()
+            : ImmutableList.copyOf(Lists.transform(eventsToReport, event -> event.withTag(tag))));
+  }
+
+  /** An admission token held only across graph mutations, never event/progress callbacks. */
+  interface CommitGuard extends AutoCloseable {
+    boolean acquire() throws InterruptedException;
+
+    /** Idempotent, including after an admission that returned false. */
+    @Override
+    void close();
   }
 
   /**
@@ -961,6 +995,48 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     }
   }
 
+  ParallelEvaluatorContext.PendingValuePublication prepareValuePublication(
+      NodeEntry entry,
+      SkyValueReference original,
+      ListenableFuture<? extends ProcessableGraph.ValuePublication> ready) {
+    checkState(!building, "Publication starts only after compute finishes");
+    checkNotNull(checkNotNull(valueLeases, skyKey).get(original), skyKey);
+    var publication =
+        new ParallelEvaluatorContext.PendingValuePublication(this, entry, original, ready);
+    valueLeases.setPublication(publication);
+    return publication;
+  }
+
+  boolean lockPublicationAfterRewinding() throws InterruptedException {
+    return evaluatorContext.lockPublicationAfterRewinding(publicationRewindEpoch);
+  }
+
+  /** Pins the prepared wrapper without reopening a finished SkyFunction environment. */
+  void setPreparedValue(SkyValueReference original, SkyValueReference prepared) throws IOException {
+    checkState(!building, "Prepared publication cannot run inside compute");
+    var owner = checkNotNull(valueLeases, skyKey);
+    var originalLease = checkNotNull(owner.get(original), skyKey);
+    SkyValueReference.Lease lease = prepared.acquireResident();
+    if (lease == null) {
+      throw new IOException("Prepared graph value lost its pinned original payload");
+    }
+    if (lease.value() != originalLease.value()) {
+      var mismatch = new IOException("Prepared graph value replaced its original payload");
+      try {
+        owner.releaseLease(lease);
+      } catch (RuntimeException | Error failure) {
+        mismatch.addSuppressed(failure);
+      }
+      throw mismatch;
+    }
+    if (owner.get(prepared) == null) {
+      owner.put(prepared, lease);
+    } else {
+      owner.releaseLease(lease);
+    }
+    setValue(prepared);
+  }
+
   @Nullable
   private SkyValue resolveReference(@Nullable SkyValue value) {
     // All entry points have already checked the dependency key's immutable partition. Do not
@@ -1148,6 +1224,14 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
    */
   Set<SkyKey> commitAndGetParents(NodeEntry primaryEntry, boolean expectDoneDeps)
       throws InterruptedException {
+    return checkNotNull(commitAndGetParents(primaryEntry, expectDoneDeps, null));
+  }
+
+  /** Returns null if publication validation requires a native reset before any mutation. */
+  @Nullable
+  Set<SkyKey> commitAndGetParents(
+      NodeEntry primaryEntry, boolean expectDoneDeps, @Nullable CommitGuard guard)
+      throws InterruptedException {
     // Construct the definitive error info, if there is one.
     if (errorInfo == null) {
       errorInfo =
@@ -1175,10 +1259,13 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     // (2) value == null && enqueueParents happens for values that are found to have errors
     // during a --keep_going build.
 
+    boolean requireDoneDeps = expectDoneDeps && !skyKey.supportsPartialReevaluation();
+    DeferredCommitEvents deferred =
+        guard == null ? null : collectCommitEvents(primaryEntry, /* expectDoneDeps= */ false);
     NestedSet<Reportable> events =
-        reportEventsAndGetEventsToStore(
-            primaryEntry,
-            /* expectDoneDeps= */ expectDoneDeps && !skyKey.supportsPartialReevaluation());
+        deferred == null
+            ? reportEventsAndGetEventsToStore(primaryEntry, requireDoneDeps)
+            : deferred.stored();
 
     SkyValue valueWithMetadata;
     if (value == null) {
@@ -1189,66 +1276,94 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     }
     GroupedDeps temporaryDirectDeps = primaryEntry.getTemporaryDirectDeps();
     ImmutableSet<SkyKey> resetDeps = primaryEntry.getResetDirectDeps();
-    if (!oldDeps.isEmpty() || !resetDeps.isEmpty()) {
-      // Remove the rdep on this entry for each of 1) its old deps from a prior evaluation that are
-      // no longer direct deps and 2) reset deps that were not requested again post-restart.
-      ImmutableList<SkyKey> depsToRemove =
-          ImmutableList.copyOf(
-              Sets.difference(Sets.union(oldDeps, resetDeps), temporaryDirectDeps.toSet()));
-      NodeBatch oldDepEntries =
-          evaluatorContext.getGraph().getBatch(skyKey, Reason.RDEP_REMOVAL, depsToRemove);
-      for (SkyKey key : depsToRemove) {
-        NodeEntry oldDepEntry = checkNotNull(oldDepEntries.get(key), key);
-        oldDepEntry.removeReverseDep(skyKey);
-      }
+    if (guard != null && !guard.acquire()) {
+      return null;
     }
-
-    // If this entry is dirty, setValue may not actually change it, if it determines that the data
-    // being written now is the same as the data already present in the entry. We detect this case
-    // by comparing versions before and after setting the value.
-    Version previousVersion = primaryEntry.getVersion();
-    SkyValue progressValue = value;
-    if (value instanceof SkyValueReference reference) {
-      // The evaluator acquires this lease before publication, while the environment is active.
-      // Observers receive the native typed value; only the graph stores its paging reference.
-      progressValue =
-          checkNotNull(checkNotNull(valueLeases, skyKey).get(reference), skyKey).value();
-    }
-    // A newly DONE node can be rewound into another evaluation generation before this commit's
-    // callbacks return. Detach this generation first, but keep its pins through those callbacks.
-    evaluatorContext.detachValueLeases(skyKey, valueLeases);
     try {
-      InvocationDependencyState controller = evaluatorContext.invocationController(skyKey);
-      if (controller != null) {
-        // Compute may return before an ordinary dependency's native signal arrives. Close only
-        // after commit readiness has been established, so that such a retry can still read its
-        // receipts. Fence future listeners before DONE to avoid resurrecting a completed mailbox.
-        controller.stopWakeups();
+      if (!oldDeps.isEmpty() || !resetDeps.isEmpty()) {
+        // Remove the rdep on this entry for each of 1) its old deps from a prior evaluation that
+        // are
+        // no longer direct deps and 2) reset deps that were not requested again post-restart.
+        ImmutableList<SkyKey> depsToRemove =
+            ImmutableList.copyOf(
+                Sets.difference(Sets.union(oldDeps, resetDeps), temporaryDirectDeps.toSet()));
+        NodeBatch oldDepEntries =
+            evaluatorContext.getGraph().getBatch(skyKey, Reason.RDEP_REMOVAL, depsToRemove);
+        for (SkyKey key : depsToRemove) {
+          NodeEntry oldDepEntry = checkNotNull(oldDepEntries.get(key), key);
+          oldDepEntry.removeReverseDep(skyKey);
+        }
       }
-      Set<SkyKey> reverseDeps =
-          primaryEntry.setValue(
-              valueWithMetadata, evaluatorContext.getGraphVersion(), maxTransitiveSourceVersion);
-      Version currentVersion = primaryEntry.getVersion();
-      boolean changed = !currentVersion.equals(previousVersion);
 
-      // Tell the receiver that this value was built. If currentVersion.equals(evaluationVersion),
-      // it was evaluated this run, and so was changed. Otherwise, it is less than
-      // evaluationVersion,
-      // by the Preconditions check above, and was not actually changed this run -- when it was
-      // written above, its version stayed below this update's version, so its value remains the
-      // same.
-      evaluatorContext
-          .getProgressReceiver()
-          .evaluated(
-              skyKey,
-              EvaluationState.get(value, changed),
-              /* newValue= */ changed ? progressValue : null,
-              /* newError= */ changed ? errorInfo : null,
-              temporaryDirectDeps);
-      return reverseDeps;
+      // If this entry is dirty, setValue may not actually change it, if it determines that the data
+      // being written now is the same as the data already present in the entry. We detect this case
+      // by comparing versions before and after setting the value.
+      Version previousVersion = primaryEntry.getVersion();
+      SkyValue progressValue = value;
+      if (value instanceof SkyValueReference reference) {
+        // The evaluator acquires this lease before publication, while the environment is active.
+        // Observers receive the native typed value; only the graph stores its paging reference.
+        progressValue =
+            checkNotNull(checkNotNull(valueLeases, skyKey).get(reference), skyKey).value();
+      }
+      // A newly DONE node can be rewound into another evaluation generation before this commit's
+      // callbacks return. Detach this generation first, but keep its pins through those callbacks.
+      evaluatorContext.detachValueLeases(skyKey, valueLeases);
+      Throwable primaryFailure = null;
+      try {
+        InvocationDependencyState controller = evaluatorContext.invocationController(skyKey);
+        if (controller != null) {
+          // Compute may return before an ordinary dependency's native signal arrives. Close only
+          // after commit readiness has been established, so that such a retry can still read its
+          // receipts. Fence future listeners before DONE to avoid resurrecting a completed mailbox.
+          controller.stopWakeups();
+        }
+        Set<SkyKey> reverseDeps =
+            primaryEntry.setValue(
+                valueWithMetadata, evaluatorContext.getGraphVersion(), maxTransitiveSourceVersion);
+        Version currentVersion = primaryEntry.getVersion();
+        boolean changed = !currentVersion.equals(previousVersion);
+        if (guard != null) {
+          guard.close();
+        }
+        if (deferred != null) {
+          evaluatorContext.getReplayingNestedSetEventVisitor().visit(deferred.stored());
+          for (Reportable event : deferred.unstored()) {
+            event.reportTo(evaluatorContext.getReporter());
+          }
+        }
+        // Tell the receiver that this value was built. If currentVersion.equals(evaluationVersion),
+        // it was evaluated this run, and so was changed. Otherwise, it is less than
+        // evaluationVersion,
+        // by the Preconditions check above, and was not actually changed this run -- when it was
+        // written above, its version stayed below this update's version, so its value remains the
+        // same.
+        evaluatorContext
+            .getProgressReceiver()
+            .evaluated(
+                skyKey,
+                EvaluationState.get(value, changed),
+                /* newValue= */ changed ? progressValue : null,
+                /* newError= */ changed ? errorInfo : null,
+                temporaryDirectDeps);
+        return reverseDeps;
+      } catch (InterruptedException | RuntimeException | Error failure) {
+        primaryFailure = failure;
+        throw failure;
+      } finally {
+        try {
+          evaluatorContext.releaseValueLeases(skyKey, valueLeases);
+        } catch (RuntimeException | Error failure) {
+          if (primaryFailure != null) {
+            primaryFailure.addSuppressed(failure);
+          } else {
+            throw failure;
+          }
+        }
+      }
     } finally {
-      if (valueLeases != null) {
-        valueLeases.close();
+      if (guard != null) {
+        guard.close();
       }
     }
   }

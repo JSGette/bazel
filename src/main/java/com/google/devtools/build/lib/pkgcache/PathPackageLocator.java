@@ -130,6 +130,10 @@ public final class PathPackageLocator {
     return pathEntries;
   }
 
+  public ImmutableList<BuildFileName> getBuildFilesByPriority() {
+    return buildFilesByPriority;
+  }
+
   @Override
   public String toString() {
     return "PathPackageLocator" + pathEntries;

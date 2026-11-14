@@ -56,9 +56,11 @@ import java.util.function.Consumer;
  * while a store is open; this is not a hostile-directory race defense.
  */
 public final class SqliteCompletionStore implements AutoCloseable {
-  private static final int FORMAT_VERSION = 2;
+  private static final int FORMAT_VERSION = 3;
   private static final int MAX_CHUNK_BYTES = 64 * 1024 * 1024;
   private static final int MAX_CHILDREN = 65_536;
+  private static final int MAX_GRAPH_OWNER_PAGE_ROWS = 32;
+  private static final int MAX_GRAPH_OWNER_PAGE_BYTES = 256 * 1024;
   private final Connection connection;
   private final FileChannel ownershipChannel;
   private final FileLock ownershipLock;
@@ -68,6 +70,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private boolean closed;
   private Consumer<CommitPoint> commitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
+  private Consumer<GraphOwnerCommitPoint> graphSequenceCommitHook = unused -> {};
   private Consumer<Candidate> exactRemovalHook = unused -> {};
 
   synchronized void setExactRemovalHookForTesting(Consumer<Candidate> hook) {
@@ -81,6 +84,10 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   synchronized void setGraphOwnerCommitHookForTesting(Consumer<GraphOwnerCommitPoint> hook) {
     graphOwnerCommitHook = hook;
+  }
+
+  synchronized void setGraphSequenceCommitHookForTesting(Consumer<GraphOwnerCommitPoint> hook) {
+    graphSequenceCommitHook = hook;
   }
 
   enum CommitPoint {
@@ -156,11 +163,25 @@ public final class SqliteCompletionStore implements AutoCloseable {
                 + "certificate TEXT NOT NULL REFERENCES chunks(digest), "
                 + "PRIMARY KEY(semantic_key,snapshot,codec))");
         statement.execute(
+            "CREATE TABLE IF NOT EXISTS graph_namespaces ("
+                + "epoch TEXT PRIMARY KEY, graph_database_id TEXT NOT NULL UNIQUE, "
+                + "payload_high_water INTEGER NOT NULL DEFAULT 0"
+                + " CHECK(typeof(payload_high_water)='integer' AND payload_high_water>=0), "
+                + "version_high_water INTEGER NOT NULL DEFAULT 0"
+                + " CHECK(typeof(version_high_water)='integer' AND version_high_water>=0))");
+        statement.execute(
             "CREATE TABLE IF NOT EXISTS graph_owners ("
-                + "epoch TEXT NOT NULL, incarnation INTEGER NOT NULL, generation INTEGER NOT NULL, "
+                + "epoch TEXT NOT NULL REFERENCES graph_namespaces(epoch), "
+                + "incarnation INTEGER NOT NULL"
+                + " CHECK(typeof(incarnation)='integer' AND incarnation>=0), "
+                + "generation INTEGER NOT NULL"
+                + " CHECK(typeof(generation)='integer' AND generation>=0), "
                 + "semantic_key TEXT NOT NULL, snapshot TEXT NOT NULL, codec TEXT NOT NULL, "
                 + "value TEXT NOT NULL, certificate TEXT NOT NULL, native_key TEXT NOT NULL, "
-                + "encoded_bytes INTEGER NOT NULL, "
+                + "encoded_bytes INTEGER NOT NULL"
+                + " CHECK(typeof(encoded_bytes)='integer' AND encoded_bytes BETWEEN 1 AND "
+                + MAX_CHUNK_BYTES
+                + "), "
                 + "PRIMARY KEY(epoch,incarnation,generation), "
                 + "FOREIGN KEY(semantic_key,snapshot,codec) REFERENCES completed"
                 + "(semantic_key,snapshot,codec))");
@@ -251,6 +272,150 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   public record Candidate(CandidateKey key, Digest value, Digest certificate) {}
 
+  /** Durable owner namespace, bound to the original graph UUID rather than a new process UUID. */
+  public record GraphNamespace(UUID ownerEpoch, UUID graphDatabaseId) {
+    public GraphNamespace {
+      java.util.Objects.requireNonNull(ownerEpoch);
+      java.util.Objects.requireNonNull(graphDatabaseId);
+    }
+  }
+
+  /** Independent durable high-water marks; callers must explicitly adopt these reservations. */
+  public enum GraphSequence {
+    PAYLOAD_GENERATION("payload_high_water"),
+    EVALUATION_VERSION("version_high_water");
+
+    private final String column;
+
+    GraphSequence(String column) {
+      this.column = column;
+    }
+  }
+
+  public record GraphSequenceRange(long firstInclusive, long lastInclusive) {}
+
+  /**
+   * Registers an exact one-to-one binding. Reopening must discover the original namespace, never
+   * silently substitute the new process's epoch. This is ownership metadata, not semantic recovery.
+   */
+  public synchronized void registerGraphNamespace(GraphNamespace namespace) throws IOException {
+    checkOpen();
+    try (var insert =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO graph_namespaces(epoch,graph_database_id) VALUES (?,?)")) {
+      insert.setString(1, namespace.ownerEpoch().toString());
+      insert.setString(2, namespace.graphDatabaseId().toString());
+      insert.executeUpdate();
+      requireGraphNamespace(namespace);
+    } catch (SQLException e) {
+      throw new IOException("could not bind graph owner namespace", e);
+    }
+  }
+
+  public synchronized Optional<GraphNamespace> lookupGraphNamespace(UUID graphDatabaseId)
+      throws IOException {
+    checkOpen();
+    try (var query =
+        connection.prepareStatement(
+            "SELECT length(epoch),epoch FROM graph_namespaces WHERE graph_database_id=?")) {
+      query.setString(1, graphDatabaseId.toString());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return Optional.empty();
+        }
+        if (rows.getLong(1) != 36) {
+          throw new IOException("invalid graph owner namespace identity length");
+        }
+        return Optional.of(new GraphNamespace(UUID.fromString(rows.getString(2)), graphDatabaseId));
+      }
+    } catch (SQLException | IllegalArgumentException e) {
+      throw new IOException("could not read graph owner namespace", e);
+    }
+  }
+
+  private void requireGraphNamespace(GraphNamespace namespace) throws SQLException, IOException {
+    try (var query =
+        connection.prepareStatement(
+            "SELECT length(graph_database_id),graph_database_id FROM graph_namespaces WHERE"
+                + " epoch=?")) {
+      query.setString(1, namespace.ownerEpoch().toString());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()
+            || rows.getLong(1) != 36
+            || !namespace.graphDatabaseId().toString().equals(rows.getString(2))) {
+          throw new IOException("missing or mismatched graph owner namespace");
+        }
+      }
+    }
+  }
+
+  public synchronized long graphSequenceHighWater(GraphNamespace namespace, GraphSequence sequence)
+      throws IOException {
+    checkOpen();
+    try {
+      requireGraphNamespace(namespace);
+      try (var query =
+          connection.prepareStatement(
+              "SELECT " + sequence.column + " FROM graph_namespaces WHERE epoch=?")) {
+        query.setString(1, namespace.ownerEpoch().toString());
+        try (var rows = query.executeQuery()) {
+          if (!rows.next() || rows.getLong(1) < 0) {
+            throw new IOException("invalid graph sequence high-water mark");
+          }
+          return rows.getLong(1);
+        }
+      }
+    } catch (SQLException e) {
+      throw new IOException("could not read graph sequence high-water mark", e);
+    }
+  }
+
+  /**
+   * Coordinator/I/O-only reservation. Durable before return; an ambiguous failure may burn the
+   * range, so retry by reserving a new one. Neither existing pager counters nor native evaluator
+   * versions automatically adopt it. A recovery coordinator must do so before issuing new work.
+   */
+  public synchronized GraphSequenceRange reserveGraphSequence(
+      GraphNamespace namespace, GraphSequence sequence, int count) throws IOException {
+    return reserveGraphSequence(namespace, sequence, 0, count);
+  }
+
+  /**
+   * Reserves strictly above both the stored floor and a coordinator-validated existing graph floor.
+   * The latter must cover every previously issued identity, including interrupted work.
+   */
+  public synchronized GraphSequenceRange reserveGraphSequence(
+      GraphNamespace namespace, GraphSequence sequence, long minimumExclusive, int count)
+      throws IOException {
+    checkOpen();
+    if (minimumExclusive < 0 || count < 1 || count > 1_000_000) {
+      throw new IOException("graph sequence reservation must contain 1..1000000 identities");
+    }
+    try {
+      connection.setAutoCommit(false);
+      long previous = Math.max(graphSequenceHighWater(namespace, sequence), minimumExclusive);
+      long last = Math.addExact(previous, count);
+      try (var update =
+          connection.prepareStatement(
+              "UPDATE graph_namespaces SET " + sequence.column + "=? WHERE epoch=?")) {
+        update.setLong(1, last);
+        update.setString(2, namespace.ownerEpoch().toString());
+        if (update.executeUpdate() != 1) {
+          throw new IOException("graph owner namespace disappeared");
+        }
+      }
+      graphSequenceCommitHook.accept(GraphOwnerCommitPoint.BEFORE_COMMIT);
+      connection.commit();
+      graphSequenceCommitHook.accept(GraphOwnerCommitPoint.AFTER_COMMIT);
+      return new GraphSequenceRange(previous + 1, last);
+    } catch (SQLException | IOException | RuntimeException e) {
+      rollback(e);
+      throw new IOException("could not confirm graph sequence reservation", e);
+    } finally {
+      autoCommit();
+    }
+  }
+
   /** One graph database's never-reused node incarnation and exact value generation. */
   public record GraphOwner(UUID runtimeEpoch, long nodeIncarnation, long valueGeneration) {
     public GraphOwner {
@@ -272,6 +437,133 @@ public final class SqliteCompletionStore implements AutoCloseable {
         throw new IllegalArgumentException("graph payload size outside format limits");
       }
     }
+
+    /** Canonical descriptor field bytes, including the complete native-key digest binding. */
+    public int descriptorBytes() {
+      return 256
+          + candidate.key().semanticKey().getBytes(StandardCharsets.UTF_8).length
+          + candidate.key().snapshot().getBytes(StandardCharsets.UTF_8).length
+          + candidate.key().codec().getBytes(StandardCharsets.UTF_8).length;
+    }
+  }
+
+  public record GraphOwnerPage(List<GraphRecord> records, int descriptorBytes) {
+    public GraphOwnerPage {
+      records = List.copyOf(records);
+    }
+  }
+
+  /**
+   * Bounded keyset scan for a quiesced namespace's recovery coordinator. Continue after the last
+   * returned owner until an empty page; no JDBC cursor or per-owner Java registry escapes. Both row
+   * count and total descriptor bytes are bounded before strings are materialized. Payload blobs are
+   * never read. This cannot determine semantic graph reachability: the coordinator must reconcile
+   * each exact record against an authoritative graph journal before targeted release.
+   */
+  public synchronized GraphOwnerPage graphOwnerPage(
+      GraphNamespace namespace, Optional<GraphOwner> after, int maxRows, int maxDescriptorBytes)
+      throws IOException {
+    checkOpen();
+    if (maxRows < 1
+        || maxRows > MAX_GRAPH_OWNER_PAGE_ROWS
+        || maxDescriptorBytes < 1
+        || maxDescriptorBytes > MAX_GRAPH_OWNER_PAGE_BYTES
+        || (after.isPresent() && !after.get().runtimeEpoch().equals(namespace.ownerEpoch()))) {
+      throw new IOException("invalid graph owner page bounds or namespace cursor");
+    }
+    try {
+      requireGraphNamespace(namespace);
+      try (var query =
+          connection.prepareStatement(
+              "SELECT incarnation,generation,length(CAST(semantic_key AS"
+                  + " BLOB)),length(CAST(snapshot AS BLOB)),length(CAST(codec AS"
+                  + " BLOB)),length(value),length(certificate),length(native_key),"
+                  + "semantic_key,snapshot,codec,value,certificate,native_key,encoded_bytes,"
+                  + "typeof(incarnation),typeof(generation),typeof(encoded_bytes) FROM"
+                  + " graph_owners WHERE epoch=?"
+                  // No synthetic first cursor: corrupt negative identities must be read and
+                  // rejected, rather than silently omitted from the namespace's first page.
+                  + (after.isEmpty() ? "" : " AND (incarnation,generation)>(?,?)")
+                  + " ORDER BY incarnation,generation LIMIT ?")) {
+        query.setString(1, namespace.ownerEpoch().toString());
+        if (after.isPresent()) {
+          query.setLong(2, after.get().nodeIncarnation());
+          query.setLong(3, after.get().valueGeneration());
+          query.setInt(4, maxRows);
+        } else {
+          query.setInt(2, maxRows);
+        }
+        try (var rows = query.executeQuery()) {
+          List<GraphRecord> records = new ArrayList<>();
+          int totalBytes = 0;
+          while (rows.next()) {
+            if (!"integer".equals(rows.getString(16))
+                || !"integer".equals(rows.getString(17))
+                || !"integer".equals(rows.getString(18))
+                || rows.getLong(1) < 0
+                || rows.getLong(2) < 0) {
+              throw new IOException("invalid graph owner numeric identity or payload type");
+            }
+            long encodedBytes = 256;
+            for (int column = 3; column <= 5; column++) {
+              long length = rows.getLong(column);
+              if (length < 1 || length > 4L * 4096) {
+                throw new IOException("invalid graph owner key field length");
+              }
+              encodedBytes += length;
+            }
+            if (rows.getLong(6) != 64 || rows.getLong(7) != 64 || rows.getLong(8) != 64) {
+              throw new IOException("invalid graph owner digest binding length");
+            }
+            if (rows.getLong(15) < 1 || rows.getLong(15) > MAX_CHUNK_BYTES) {
+              throw new IOException("invalid graph owner payload length");
+            }
+            if (encodedBytes > maxDescriptorBytes - totalBytes) {
+              if (records.isEmpty()) {
+                throw new IOException("graph owner descriptor exceeds page byte budget");
+              }
+              break;
+            }
+            GraphRecord record =
+                new GraphRecord(
+                    new GraphOwner(namespace.ownerEpoch(), rows.getLong(1), rows.getLong(2)),
+                    new Candidate(
+                        new CandidateKey(rows.getString(9), rows.getString(10), rows.getString(11)),
+                        new Digest(rows.getString(12)),
+                        new Digest(rows.getString(13))),
+                    new Digest(rows.getString(14)),
+                    rows.getInt(15));
+            if (record.descriptorBytes() != encodedBytes) {
+              throw new IOException("noncanonical graph owner descriptor text");
+            }
+            records.add(record);
+            totalBytes += Math.toIntExact(encodedBytes);
+          }
+          return new GraphOwnerPage(records, totalBytes);
+        }
+      }
+    } catch (SQLException | IllegalArgumentException e) {
+      throw new IOException("could not scan graph owners", e);
+    }
+  }
+
+  /**
+   * Releases a coordinator-proven orphan from the exact persisted namespace. Other owners and read
+   * pins still protect its candidate. Releasing every owner is not graph recovery; interrupted
+   * native state and invalidation require a separate graph mutation journal and validity check.
+   */
+  public synchronized boolean releaseGraphOwner(GraphNamespace namespace, GraphRecord expected)
+      throws IOException {
+    checkOpen();
+    try {
+      requireGraphNamespace(namespace);
+      if (!expected.owner().runtimeEpoch().equals(namespace.ownerEpoch())) {
+        throw new IOException("graph owner belongs to another namespace");
+      }
+      return releaseGraphOwner(expected);
+    } catch (SQLException e) {
+      throw new IOException("could not reconcile graph owner", e);
+    }
   }
 
   /**
@@ -282,6 +574,15 @@ public final class SqliteCompletionStore implements AutoCloseable {
     checkOpen();
     try {
       connection.setAutoCommit(false);
+      try (var query =
+          connection.prepareStatement("SELECT 1 FROM graph_namespaces WHERE epoch=?")) {
+        query.setString(1, record.owner().runtimeEpoch().toString());
+        try (var rows = query.executeQuery()) {
+          if (!rows.next()) {
+            throw new IOException("graph owner requires a registered database namespace");
+          }
+        }
+      }
       try (Pin retained =
           lookup(record.candidate().key())
               .orElseThrow(
@@ -390,8 +691,13 @@ public final class SqliteCompletionStore implements AutoCloseable {
   }
 
   public synchronized Batch newBatch() throws IOException {
+    return newBatch(pendingBudget);
+  }
+
+  /** Uses an already admitted producer's staging allowance, retaining its credit through close. */
+  synchronized Batch newBatch(ByteBudget stagingBudget) throws IOException {
     checkOpen();
-    var batch = new Batch();
+    var batch = new Batch(java.util.Objects.requireNonNull(stagingBudget));
     batches.add(batch);
     return batch;
   }
@@ -566,12 +872,15 @@ public final class SqliteCompletionStore implements AutoCloseable {
   }
 
   public final class Batch implements AutoCloseable {
+    private final ByteBudget stagingBudget;
     private final Map<Digest, PendingChunk> chunks = new LinkedHashMap<>();
     private final List<ReadyResult> results = new ArrayList<>();
     private final List<ByteBudget.Lease> leases = new ArrayList<>();
     private boolean finished;
 
-    private Batch() {}
+    private Batch(ByteBudget stagingBudget) {
+      this.stagingBudget = stagingBudget;
+    }
 
     /** Copies bytes only after admission. Equal chunks in this batch consume one reservation. */
     public Digest put(byte[] bytes, List<Digest> references) throws IOException {
@@ -583,7 +892,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
         List<Digest> canonical = List.copyOf(new TreeSet<>(references));
         Digest digest = digest(bytes, canonical);
         if (!chunks.containsKey(digest)) {
-          var lease = reserve(pendingBudget, charge(bytes.length, canonical.size()));
+          var lease = reserve(stagingBudget, charge(bytes.length, canonical.size()));
           leases.add(lease);
           chunks.put(digest, new PendingChunk(bytes.clone(), canonical));
         }
@@ -599,7 +908,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
         throws IOException {
       synchronized (SqliteCompletionStore.this) {
         checkActive();
-        leases.add(reserve(pendingBudget, key.encodedBytes()));
+        leases.add(reserve(stagingBudget, key.encodedBytes()));
         var ready = new ReadyResult(pin(new Candidate(key, value, certificate)));
         results.add(ready);
         return ready;

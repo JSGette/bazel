@@ -58,7 +58,10 @@ java_library(
     name = "skyframe_tests",
     srcs = glob(
         ["*.java"],
-        exclude = TESTUTIL_FILES + ["DiskBackedProcessableGraphTest.java"],
+        exclude = TESTUTIL_FILES + [
+            "DiskBackedProcessableGraphTest.java",
+            "DiskGraphAdjacencyTest.java",
+        ],
     ),
     deps = [
         ":testutil",
@@ -166,6 +169,23 @@ java_test(
         "//third_party/java/guava:concurrent",
         "//third_party/java/guava:testing",
         "//third_party/java/jsr305_annotations",
+        "//third_party/java/junit",
+        "//third_party/java/testparameterinjector",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "DiskGraphAdjacencyTest",
+    size = "medium",
+    srcs = ["DiskGraphAdjacencyTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:testing",
         "//third_party/java/junit",
         "//third_party/java/testparameterinjector",
         "//third_party/java/truth",

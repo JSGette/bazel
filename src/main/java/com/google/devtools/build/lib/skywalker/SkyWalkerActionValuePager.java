@@ -11,6 +11,7 @@ import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -56,11 +57,11 @@ import javax.annotation.Nullable;
  * progress for the first acquisition in each hydration round, not fairness between all waiters.
  * Abandoned readiness can leave protected pressure debt until acquisition or handle retirement.
  *
- * <p>Buffer accounting reserves two maximum-sized byte arrays plus an 8 KiB allowance per
- * operation. This covers the fixed encoder, its returned copy, or the store read buffer and decoder
- * copy. The store separately accounts its staged copy. It does not measure native graph memory,
- * codec memo tables, decoded objects, JDBC/native caches, executor queues, or caller-retained
- * values.
+ * <p>Buffer accounting reserves three maximum-sized byte arrays plus a 16 KiB allowance per
+ * operation. This covers the fixed encoder, its returned copy and the store's staged copy, or the
+ * store read buffer and decoder copy. Publication borrows its staging allowance from that admitted
+ * reservation. It does not measure native graph memory, codec memo tables, decoded objects,
+ * JDBC/native caches, executor queues, or caller-retained values.
  */
 public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final Cleaner CLEANER = Cleaner.create();
@@ -79,13 +80,30 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       String commandId,
       int maxPayloadBytes,
       long bufferBudgetBytes) {
+    this(
+        store,
+        fileSystem,
+        ioExecutor,
+        commandId,
+        maxPayloadBytes,
+        new ByteBudget(bufferBudgetBytes));
+  }
+
+  /** Shares one buffer ledger with other native pagers using the same graph lifetime. */
+  public SkyWalkerActionValuePager(
+      SqliteCompletionStore store,
+      FileSystem fileSystem,
+      Executor ioExecutor,
+      String commandId,
+      int maxPayloadBytes,
+      ByteBudget bufferBudget) {
     if (commandId.isEmpty() || commandId.getBytes(StandardCharsets.UTF_8).length > 1024) {
       throw new IllegalArgumentException("command identity must contain 1..1024 UTF-8 bytes");
     }
     if (maxPayloadBytes < 1024 || maxPayloadBytes > 32 * 1024 * 1024) {
       throw new IllegalArgumentException("action page limit must be between 1 KiB and 32 MiB");
     }
-    if (bufferBudgetBytes < operationCharge(maxPayloadBytes)) {
+    if (bufferBudget.snapshot().limitBytes() < operationCharge(maxPayloadBytes)) {
       throw new IllegalArgumentException("buffer budget cannot admit one action page operation");
     }
     this.commandId = commandId;
@@ -95,7 +113,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
             new ActionExecutionValuePageCodec(fileSystem),
             ioExecutor,
             maxPayloadBytes,
-            new ByteBudget(bufferBudgetBytes));
+            bufferBudget);
   }
 
   /**
@@ -182,6 +200,14 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     if (handle.services != services || !runtimeEpoch.equals(owner.runtimeEpoch())) {
       return Futures.immediateFailedFuture(new IOException("foreign action graph runtime"));
     }
+    final GraphNamespace namespace;
+    synchronized (this) {
+      if (graphDatabaseId == null) {
+        return Futures.immediateFailedFuture(
+            new IOException("graph ownership requires an explicit database binding"));
+      }
+      namespace = new GraphNamespace(runtimeEpoch, graphDatabaseId);
+    }
     return services.graphOperation(
         handle.durableReady(),
         () -> {
@@ -197,6 +223,9 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
                     handle.nativeKey,
                     Math.toIntExact(handle.encodedBytes));
           }
+          // bindGraphDatabase itself is nonblocking. Persist the exact original binding here,
+          // on the I/O worker, before any durable owner can become an orphan after a crash.
+          services.store.registerGraphNamespace(namespace);
           services.store.retainGraphOwner(record);
           return record;
         });
@@ -481,7 +510,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   }
 
   private static long operationCharge(int maximumBytes) {
-    return 2L * maximumBytes + 8192;
+    return 3L * maximumBytes + 16384;
   }
 
   /**
@@ -654,7 +683,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       return evicted;
     }
 
-    private void publish() throws IOException {
+    private void publish(ByteBudget stagingBudget) throws IOException {
       try (ResidentLease lease = acquireResident()) {
         if (lease == null) {
           throw new IOException("action payload was removed before durable publication");
@@ -673,7 +702,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
           binding = bindingBytes;
           retention.setResidentBytes(encodedBytes);
         }
-        try (var batch = services.store.newBatch()) {
+        try (var batch = services.store.newBatch(stagingBudget)) {
           var valueDigest = batch.put(bytes, List.of());
           var bindingDigest = batch.put(binding, List.of(valueDigest));
           var ready = batch.complete(candidateKey, valueDigest, bindingDigest);
@@ -1188,7 +1217,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
                 if (hydration) {
                   handle.hydrate();
                 } else {
-                  handle.publish();
+                  handle.publish(lease.subBudget(maximumBytes + 8192L));
                 }
               } catch (IOException | RuntimeException e) {
                 handle.failed(

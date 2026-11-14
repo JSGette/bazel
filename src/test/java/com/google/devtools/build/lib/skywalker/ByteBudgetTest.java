@@ -15,6 +15,61 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public final class ByteBudgetTest {
   @Test
+  public void downstreamBuffersKeepGlobalCreditAfterProducerCloses() throws Exception {
+    var budget = new ByteBudget(100);
+    var producer = budget.tryAcquire(100);
+    var staging = producer.subBudget(40);
+    var staged = staging.tryAcquire(30);
+    var waiting = budget.whenAvailable(100);
+    producer.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(100);
+    assertThat(budget.tryAcquire(1)).isNull();
+    assertThrows(IllegalStateException.class, () -> staging.tryAcquire(1));
+    assertThrows(IllegalStateException.class, () -> staging.whenAvailable(1));
+    staged.close();
+    waiting.get(1, TimeUnit.SECONDS);
+    assertThat(staging.snapshot().usedBytes()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    staged.close();
+    producer.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void stagingPartitionsCannotOvercommitOwningReservation() {
+    var budget = new ByteBudget(100);
+    try (var producer = budget.tryAcquire(100)) {
+      var first = producer.subBudget(40);
+      var second = producer.subBudget(60);
+      assertThrows(IllegalArgumentException.class, () -> producer.subBudget(1));
+      try (var firstLease = first.tryAcquire(40);
+          var secondLease = second.tryAcquire(60)) {
+        assertThat(first.tryAcquire(1)).isNull();
+        assertThat(second.tryAcquire(1)).isNull();
+        assertThat(budget.snapshot().usedBytes()).isEqualTo(100);
+      }
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(100);
+    }
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void nestedBorrowersCannotOutrunClosedAncestor() {
+    var budget = new ByteBudget(100);
+    var producer = budget.tryAcquire(100);
+    var child = producer.subBudget(80).tryAcquire(80);
+    var grandchildBudget = child.subBudget(60);
+    var grandchild = grandchildBudget.tryAcquire(60);
+    producer.close();
+    assertThrows(IllegalStateException.class, () -> grandchildBudget.tryAcquire(1));
+    assertThrows(IllegalStateException.class, () -> child.subBudget(1));
+    child.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(100);
+    grandchild.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
   public void releaseCannotBeMissedBetweenAcquisitionAndSubscription() throws Exception {
     var budget = new ByteBudget(10);
     var lease = budget.tryAcquire(10);

@@ -4179,6 +4179,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skyframe/toolchains:toolchain_resolution_function",
         "//src/main/java/com/google/devtools/build/lib/skyframe/toolchains:unloaded_toolchain_context",
         "//src/main/java/com/google/devtools/build/lib/skywalker:action_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
         "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
         "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
         "//src/main/java/com/google/devtools/build/lib/util",
@@ -4209,6 +4210,7 @@ java_library(
 java_library(
     name = "skywalker_request",
     srcs = [
+        "SkyWalkerDiscoveryCatalog.java",
         "SkyWalkerRequest.java",
         "SkyWalkerRequestStore.java",
     ],

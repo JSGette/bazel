@@ -179,6 +179,14 @@ public final class IgnoredSubdirectories {
     return prefixes;
   }
 
+  public ImmutableList<String> patterns() {
+    return patterns;
+  }
+
+  public ImmutableSet<PathFragment> traversalExclusions() {
+    return traversalExclusions;
+  }
+
   public boolean isEmpty() {
     return this.prefixes.isEmpty() && this.patterns.isEmpty();
   }
