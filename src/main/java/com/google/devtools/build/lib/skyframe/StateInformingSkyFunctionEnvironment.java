@@ -19,6 +19,7 @@ import com.google.devtools.build.skyframe.GroupedDeps;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import com.google.devtools.build.skyframe.Version;
 import java.util.Set;
@@ -113,6 +114,23 @@ final class StateInformingSkyFunctionEnvironment implements SkyFunction.Environm
   @Override
   public boolean valuesMissing() {
     return delegate.valuesMissing();
+  }
+
+  @Override
+  @Nullable
+  public SkyValueReference getDependencyValueReference(SkyKey depKey, SkyValue resolvedValue) {
+    return delegate.getDependencyValueReference(depKey, resolvedValue);
+  }
+
+  @Override
+  @Nullable
+  public SkyValue getValueFromReference(SkyValueReference reference) {
+    return delegate.getValueFromReference(reference);
+  }
+
+  @Override
+  public void releaseValue(SkyValue value) {
+    delegate.releaseValue(value);
   }
 
   @Override

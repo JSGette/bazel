@@ -2593,6 +2593,24 @@ java_test(
 )
 
 java_test(
+    name = "ConfiguredTargetValueReferenceTest",
+    srcs = ["ConfiguredTargetValueReferenceTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:state_informing_sky_function_environment",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/jsr305_annotations",
+        "//third_party/java/junit",
+        "//third_party/java/mockito",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "GraphBackedRecursivePackageProviderTest",
     srcs = ["GraphBackedRecursivePackageProviderTest.java"],
     deps = [

@@ -16,7 +16,6 @@ package com.google.devtools.build.lib.analysis.producers;
 import static com.google.devtools.build.lib.buildeventstream.BuildEventIdUtil.configurationId;
 
 import com.google.auto.value.AutoOneOf;
-import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.analysis.InconsistentNullConfigException;
 import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
@@ -51,7 +50,6 @@ import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
-import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import net.starlark.java.syntax.Location;
 
@@ -66,7 +64,6 @@ public final class TargetAndConfigurationProducer
     implements TargetAndConfigurationData,
         StateMachine,
         StateMachine.ValueOrExceptionSink<InvalidConfigurationException>,
-        Consumer<SkyValue>,
         TargetProducer.ResultSink,
         RuleTransitionApplier.ResultSink {
 
@@ -74,7 +71,8 @@ public final class TargetAndConfigurationProducer
   public interface ResultSink {
     void acceptTargetAndConfiguration(TargetAndConfiguration value, ConfiguredTargetKey fullKey);
 
-    void acceptTargetAndConfigurationDelegatedValue(ConfiguredTargetValue value);
+    void acceptTargetAndConfigurationDelegatedValue(
+        ConfiguredTargetValue value, ConfiguredTargetKey delegate);
 
     void acceptTargetAndConfigurationError(TargetAndConfigurationError error);
   }
@@ -279,13 +277,12 @@ public final class TargetAndConfigurationProducer
     return coreOptions != null && !coreOptions.getHostFlagAliases().isEmpty();
   }
 
-  private void delegateTo(Tasks tasks, ActionLookupKey delegate) {
-    tasks.lookUp(delegate, (Consumer<SkyValue>) this);
-  }
-
-  @Override
-  public void accept(SkyValue value) {
-    sink.acceptTargetAndConfigurationDelegatedValue((ConfiguredTargetValue) value);
+  private void delegateTo(Tasks tasks, ConfiguredTargetKey delegate) {
+    tasks.lookUp(
+        delegate,
+        value ->
+            sink.acceptTargetAndConfigurationDelegatedValue(
+                (ConfiguredTargetValue) value, delegate));
   }
 
   private void lookUpConfigurationValue(Tasks tasks) {
@@ -351,7 +348,7 @@ public final class TargetAndConfigurationProducer
       keyBuilder.setShouldApplyRuleTransition(false);
     }
 
-    tasks.lookUp(keyBuilder.build(), (Consumer<SkyValue>) this);
+    delegateTo(tasks, keyBuilder.build());
     return DONE;
   }
 
@@ -388,5 +385,4 @@ public final class TargetAndConfigurationProducer
                 Analysis.newBuilder().setCode(Analysis.Code.CONFIGURED_VALUE_CREATION_FAILED))
             .build());
   }
-
 }

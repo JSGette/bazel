@@ -76,6 +76,7 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -90,7 +91,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Manual dependency-only filegroup lifetime proof; no production configured-target paging. */
+/** Native delegation with a manual canonical filegroup page; no production CT serialization. */
 @RunWith(JUnit4.class)
 public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildIntegrationTestCase {
   private static final Label FILES = Label.parseCanonicalUnchecked("//payload:files");
@@ -104,6 +105,8 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
         "--experimental_skywalker",
         "--experimental_skywalker_target_window=1",
         "--noenforce_project_configs",
+        "--trim_test_configuration",
+        "--experimental_retain_test_configuration_across_testonly",
         "--spawn_strategy=standalone",
         "--genrule_strategy=standalone");
     writeFixture();
@@ -131,25 +134,20 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
                 }
                 try {
                   synchronized (reference) {
-                    StoredConfiguredTarget stored = reference.get();
-                    if (stored == null) {
-                      stored =
-                          new StoredConfiguredTarget(
-                              (RuleConfiguredTargetValue) value,
-                              staticCodecs(key),
-                              store,
-                              io,
-                              serializationExecutor,
-                              compression);
-                      reference.set(stored);
-                      stored.publishAsync();
-                    } else {
-                      // Configuration-trimming aliases must retain the same authoritative handle.
-                      try (var lease = checkNotNull(stored.acquireResident())) {
-                        assertThat(value).isSameInstanceAs(lease.value());
-                      }
-                    }
-                    stored.recordPublication(key);
+                    // Only the canonical computation reaches this decorator with a raw value.
+                    // Native delegated nodes must publish their own reference wrappers instead.
+                    assertThat(key).isEqualTo(value.getConfiguredTarget().getLookupKey());
+                    assertThat(reference.get()).isNull();
+                    var stored =
+                        new StoredConfiguredTarget(
+                            (RuleConfiguredTargetValue) value,
+                            staticCodecs(key),
+                            store,
+                            io,
+                            serializationExecutor,
+                            compression);
+                    reference.set(stored);
+                    stored.publishAsync();
                     return stored;
                   }
                 } catch (Exception error) {
@@ -188,15 +186,23 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
                   if (entry.getKey() instanceof ConfiguredTargetKey key
                       && key.getLabel().equals(FILES)) {
                     assertThat(entry.isDone()).isTrue();
-                    assertThat(
-                            ValueWithMetadata.justValue(
-                                entry.getValueMaybeWithMetadataNonBlocking()))
-                        .isSameInstanceAs(stored);
+                    var raw =
+                        ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+                    if (key.equals(stored.canonicalKey)) {
+                      assertThat(raw).isSameInstanceAs(stored);
+                    } else {
+                      assertThat(raw).isInstanceOf(SkyValueReference.class);
+                      assertThat(raw).isNotSameInstanceAs(stored);
+                      assertThat(key.getConfigurationKey())
+                          .isNotEqualTo(stored.canonicalKey.getConfigurationKey());
+                    }
                     originals.put(key, NodeObservation.of(entry));
                   }
                 }
                 assertThat(originals).containsKey(stored.canonicalKey);
-                assertThat(originals.keySet()).containsExactlyElementsIn(stored.publishedKeys());
+                assertThat(originals.size()).isGreaterThan(1);
+                assertDelegationChains(originals, stored.canonicalKey);
+                assertThat(stored.publications.get()).isEqualTo(1);
                 try (var lease = checkNotNull(stored.acquireResident())) {
                   assertThat(stored.tryEvict()).isFalse();
                 }
@@ -224,7 +230,7 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
         assertThat(stored.hydrations.get()).isEqualTo(1);
         assertThat(stored.synchronousColdReads.get()).isEqualTo(0);
         assertThat(stored.deniedLookups.get()).isEqualTo(0);
-        assertThat(stored.publications.get()).isEqualTo(originals.size());
+        assertThat(stored.publications.get()).isEqualTo(1);
         assertThat(hasConfiguredTarget(LATE)).isTrue();
         originals.forEach((key, observation) -> observation.assertUnchanged());
         try (var lease = checkNotNull(stored.acquireResident())) {
@@ -268,6 +274,7 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
   private record NodeObservation(
       InMemoryNodeEntry entry,
       Version version,
+      SkyValue reference,
       ImmutableSet<SkyKey> deps,
       ImmutableSet<SkyKey> reverseDeps,
       Object events) {
@@ -275,6 +282,7 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
       return new NodeObservation(
           entry,
           entry.getVersion(),
+          ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking()),
           ImmutableSet.copyOf(entry.getDirectDeps()),
           ImmutableSet.copyOf(entry.getReverseDepsForDoneEntry()),
           ValueWithMetadata.getEvents(entry.getValueMaybeWithMetadataNonBlocking()));
@@ -283,12 +291,34 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
     void assertUnchanged() {
       assertThat(entry.isDone()).isTrue();
       assertThat(entry.getVersion()).isEqualTo(version);
+      assertThat(ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(reference);
       assertThat(ImmutableSet.copyOf(entry.getDirectDeps())).isEqualTo(deps);
       // Later consumers legitimately add reverse edges, but none of the old edges may disappear.
       assertThat(ImmutableSet.copyOf(entry.getReverseDepsForDoneEntry()))
           .containsAtLeastElementsIn(reverseDeps);
       assertThat(ValueWithMetadata.getEvents(entry.getValueMaybeWithMetadataNonBlocking()))
           .isSameInstanceAs(events);
+    }
+  }
+
+  private static void assertDelegationChains(
+      Map<SkyKey, NodeObservation> nodes, ConfiguredTargetKey canonical) {
+    for (SkyKey start : nodes.keySet()) {
+      var visited = new HashSet<SkyKey>();
+      SkyKey current = start;
+      while (!current.equals(canonical)) {
+        assertThat(visited.add(current)).isTrue();
+        // A native delegation may contain multiple transition steps. Every alias retains its
+        // actual one-step semantic edge, and every chain must terminate at this canonical page.
+        var delegates =
+            checkNotNull(nodes.get(current)).deps().stream()
+                .filter(
+                    dep -> dep instanceof ConfiguredTargetKey key && key.getLabel().equals(FILES))
+                .toList();
+        assertThat(delegates).hasSize(1);
+        current = Iterables.getOnlyElement(delegates);
+      }
     }
   }
 
@@ -337,12 +367,14 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
         """);
     write(
         "roots/a/BUILD",
-        "genrule(name='early', srcs=['//payload:files'], outs=['early.txt'], cmd='cat $(SRCS) >"
-            + " $@')");
+        // Retain TestOptions in the consumers. The non-testonly filegroup must perform the
+        // native trimming transition itself, creating a genuine dependency-only alias.
+        "genrule(name='early', testonly=True, srcs=['//payload:files'], outs=['early.txt'],"
+            + " cmd='cat $(SRCS) > $@')");
     write(
         "roots/z/BUILD",
-        "genrule(name='late', srcs=['//payload:files', '//payload:unused'], outs=['late.txt'],"
-            + " cmd='cat $(location //payload:files) > $@')");
+        "genrule(name='late', testonly=True, srcs=['//payload:files', '//payload:unused'],"
+            + " outs=['late.txt'], cmd='cat $(location //payload:files) > $@')");
   }
 
   private ObjectCodecs staticCodecs(ConfiguredTargetKey key) throws Exception {
@@ -469,7 +501,6 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
     private final SafeExecutorOwner serializationExecutor;
     private final CompressionServiceImpl compression;
     private final ImmutableList<WeakReference<?>> originalClosure;
-    private final Map<ConfiguredTargetKey, Boolean> aliases = new LinkedHashMap<>();
     private final SettableFuture<Void> durable = SettableFuture.create();
     private final AtomicInteger publications = new AtomicInteger();
     private final AtomicInteger hydrations = new AtomicInteger();
@@ -480,6 +511,7 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
     @Nullable private SettableFuture<Void> loading;
     @Nullable private Throwable failure;
     private int readers;
+    private boolean published;
 
     StoredConfiguredTarget(
         RuleConfiguredTargetValue value,
@@ -507,15 +539,6 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
               new WeakReference<>(target.getProvidersForMetrics()),
               new WeakReference<>(target.getProvider(FileProvider.class)));
       assertThat(target.getProvider(FileProvider.class).getFilesToBuild().toList()).hasSize(1);
-    }
-
-    synchronized void recordPublication(ConfiguredTargetKey key) {
-      assertThat(aliases.put(key, false)).isNull();
-      publications.incrementAndGet();
-    }
-
-    synchronized ImmutableSet<ConfiguredTargetKey> publishedKeys() {
-      return ImmutableSet.copyOf(aliases.keySet());
     }
 
     private FingerprintValueService service(InMemoryFingerprintValueStore chunks) {
@@ -679,8 +702,11 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
 
     @Override
     public synchronized void graphPublished(SkyKey key, Version version) {
-      assertThat(aliases).containsKey((ConfiguredTargetKey) key);
-      aliases.put((ConfiguredTargetKey) key, true);
+      assertThat(key).isEqualTo(canonicalKey);
+      assertThat(version).isNotNull();
+      assertThat(published).isFalse();
+      published = true;
+      publications.incrementAndGet();
     }
 
     synchronized boolean tryEvict() {
@@ -689,8 +715,7 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
           || failure != null
           || readers != 0
           || resident == null
-          || aliases.isEmpty()
-          || aliases.containsValue(false)) {
+          || !published) {
         return false;
       }
       resident = null;

@@ -77,6 +77,7 @@ import com.google.devtools.build.lib.util.OrderedSetMultimap;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.state.Driver;
 import java.io.IOException;
 import java.util.Map;
@@ -213,6 +214,8 @@ public final class ConfiguredTargetFunction implements SkyFunction {
      */
     private Object targetAndConfigurationResult;
 
+    @Nullable private ConfiguredTargetKey delegatedKey;
+
     final DependencyResolver.State computeDependenciesState;
 
     State(boolean storeTransitivePackages, PrerequisitePackageFunction prerequisitePackages) {
@@ -228,8 +231,10 @@ public final class ConfiguredTargetFunction implements SkyFunction {
     }
 
     @Override
-    public void acceptTargetAndConfigurationDelegatedValue(ConfiguredTargetValue value) {
+    public void acceptTargetAndConfigurationDelegatedValue(
+        ConfiguredTargetValue value, ConfiguredTargetKey delegate) {
       this.targetAndConfigurationResult = value;
+      this.delegatedKey = delegate;
     }
 
     @Override
@@ -280,6 +285,15 @@ public final class ConfiguredTargetFunction implements SkyFunction {
       // be null, a `ConfiguredTargetKey` or a `ConfiguredTargetValue`.
       Object result = state.targetAndConfigurationResult;
       if (!(result instanceof ConfiguredTargetKey)) {
+        if (result instanceof ConfiguredTargetValue value && state.delegatedKey != null) {
+          SkyValueReference reference = env.getDependencyValueReference(state.delegatedKey, value);
+          if (reference != null) {
+            // Keep this logical node's native dependency and publication identity, without
+            // independently retaining the canonical node's decoded configured target.
+            return new ConfiguredTargetValueReference(
+                configuredTargetKey, state.delegatedKey, reference);
+          }
+        }
         return (ConfiguredTargetValue) result; // Null or an immediate `ConfiguredTargetValue`.
       }
       // Otherwise, `result` contains a `ConfiguredTargetKey`.
