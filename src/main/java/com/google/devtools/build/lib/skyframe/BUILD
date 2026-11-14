@@ -2959,6 +2959,7 @@ java_library(
     name = "rule_configured_target_value",
     srcs = [
         "AbstractConfiguredTargetValue.java",
+        "ConfiguredTargetValueMutation.java",
         "NonRuleConfiguredTargetValue.java",
         "RemoteConfiguredTargetValue.java",
         "RuleConfiguredTargetValue.java",
@@ -2976,6 +2977,8 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/packages",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization:deserialized-sky-value",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/autocodec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:mutable_generation_registry",
         "//third_party/java/error_prone:annotations",
         "//third_party/java/guava:base",
         "//third_party/java/guava:collect",

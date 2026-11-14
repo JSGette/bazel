@@ -47,6 +47,9 @@ public final class MutableGenerationRegistryTest {
 
   private static final class Adapter implements MutableGenerationRegistry.Adapter<Value> {
     private volatile boolean failClear;
+    private boolean failBind;
+    private int binds;
+    private MutableGenerationRegistry.MutationAccess access;
     private CountDownLatch decodeEntered;
     private CountDownLatch decodeRelease;
 
@@ -63,6 +66,15 @@ public final class MutableGenerationRegistryTest {
         assertThat(decodeRelease.await(10, TimeUnit.SECONDS)).isTrue();
       }
       return new Value();
+    }
+
+    @Override
+    public void bind(Value value, MutableGenerationRegistry.MutationAccess access) {
+      this.access = access;
+      binds++;
+      if (failBind) {
+        throw new IllegalStateException("injected binding failure");
+      }
     }
 
     @Override
@@ -154,6 +166,7 @@ public final class MutableGenerationRegistryTest {
     @Override
     public void close() throws Exception {
       adapter.failClear = false;
+      adapter.failBind = false;
       executor.reject = false;
       store.setClearStateCommitHookForTesting(unused -> {});
       registry.retry();
@@ -168,6 +181,33 @@ public final class MutableGenerationRegistryTest {
       assertThat(registry.snapshot().closed()).isTrue();
       assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
       store.close();
+    }
+  }
+
+  @Test
+  public void failedBindingIsNeverReadableAndRetriesTheSamePrivateWrapperAndCapability()
+      throws Exception {
+    try (var fixture = new Fixture(1, 8192)) {
+      fixture.adapter.failBind = true;
+      try (var scope = fixture.registry.admit(fixture.publish("bind-retry"), RESIDENT_BYTES)) {
+        fixture.executor.all();
+        var access = fixture.adapter.access;
+        assertThrows(ExecutionException.class, () -> await(scope.whenReady()));
+        assertThrows(IllegalStateException.class, scope::value);
+        assertThrows(IllegalStateException.class, access::checkReadable);
+        assertThrows(IllegalStateException.class, () -> access.clear(ClearState.ALL));
+        fixture.adapter.failBind = false;
+        fixture.registry.retry();
+        fixture.executor.all();
+        await(scope.whenReady());
+        access.checkReadable();
+        assertThat(fixture.adapter.access).isSameInstanceAs(access);
+        assertThat(fixture.adapter.binds).isEqualTo(2);
+        assertThat(fixture.registry.snapshot().decodes()).isEqualTo(1);
+        assertThat(scope.value().target).isEqualTo("target");
+        assertThrows(ExecutionException.class, () -> await(fixture.registry.whenIdle()));
+        await(fixture.registry.whenIdle());
+      }
     }
   }
 

@@ -44,6 +44,27 @@ import javax.annotation.Nullable;
  * production pager.
  */
 public final class MutableGenerationRegistry<V> {
+  /**
+   * Exact cell capability for a native wrapper's mutation observer and read guard.
+   *
+   * <p>This does not own the wrapper: every use, including escaped inner values, still needs a live
+   * Scope or Escape. A retired capability never follows a replacement generation. Native callers
+   * must drop their own monitors before invoking either operation, because physical clearing takes
+   * the cell monitor before entering the adapter's native mutation monitor.
+   */
+  public interface MutationAccess {
+    MutableGeneration identity();
+
+    /** Fails synchronously while unready, failed, unowned or retiring; never performs I/O. */
+    void checkReadable();
+
+    /**
+     * Coalesced mutation with no per-call future or listener. Known failures throw synchronously;
+     * asynchronous failures remain owned and are reported by the authority's drain/close fences.
+     */
+    void clear(ClearState requested);
+  }
+
   public interface Adapter<V> {
     /** Exact candidate codec identity, captured once for this authority. */
     String formatId();
@@ -52,9 +73,22 @@ public final class MutableGenerationRegistry<V> {
     V decode(SqliteCompletionStore store, Pin pin) throws Exception;
 
     /**
+     * Binds the exact capability before the decoded wrapper becomes readable. Called under only the
+     * cell monitor. This must be nonblocking and idempotent for the same wrapper/capability; retry
+     * may repeat a partially failed binding. Never expose the wrapper or invoke this access from
+     * inside the callback.
+     */
+    default void bind(V value, MutationAccess access) {}
+
+    /**
      * Nonblocking, idempotent physical field clearing; never perform I/O or invoke user callbacks.
      */
     void clear(V value, ClearState state);
+
+    /** Capability-aware physical bypass for native observers; never call access.clear here. */
+    default void clear(V value, ClearState state, MutationAccess access) {
+      clear(value, state);
+    }
   }
 
   private static final long TOKEN_BYTES = 128;
@@ -301,19 +335,7 @@ public final class MutableGenerationRegistry<V> {
       if (cell.failure != null) {
         return Futures.immediateFailedFuture(cell.failure);
       }
-      cell.current = stronger(cell.current, requested);
-      if (cell.clearReady.isDone() && cell.current != cell.durable) {
-        cell.clearReady = SettableFuture.create();
-      }
-      if (cell.failure == null && cell.value != null) {
-        try {
-          adapter.clear(cell.value, cell.current);
-        } catch (RuntimeException e) {
-          failure = new IOException("could not physically clear mutable generation", e);
-          cell.failure = failure;
-          cell.readable = false;
-        }
-      }
+      failure = applyClear(cell, requested, true);
       result = cell.failure != null ? Futures.immediateFailedFuture(cell.failure) : cell.clearReady;
     }
     if (failure != null) {
@@ -324,7 +346,28 @@ public final class MutableGenerationRegistry<V> {
     return observe(result, ObserverKind.REGULAR);
   }
 
-  private final class Cell {
+  /** Caller holds only the cell monitor; native void mutations do not allocate acknowledgement. */
+  @Nullable
+  private IOException applyClear(Cell cell, ClearState requested, boolean needsAcknowledgement) {
+    cell.current = stronger(cell.current, requested);
+    if (needsAcknowledgement && cell.clearReady.isDone() && cell.current != cell.durable) {
+      cell.clearReady = SettableFuture.create();
+    }
+    if (cell.value != null && cell.bound) {
+      try {
+        adapter.clear(cell.value, cell.current, cell);
+      } catch (RuntimeException e) {
+        IOException failure = new IOException("could not physically clear mutable generation", e);
+        cell.failure = failure;
+        cell.readable = false;
+        return failure;
+      }
+    }
+    return null;
+  }
+
+  // The admitted cell itself is its capability; binding allocates no separate owner/map entry.
+  private final class Cell implements MutationAccess {
     private final MutableGeneration identity;
     private final long declaredResidentBytes;
     private final ByteBudget.Lease charge;
@@ -345,11 +388,52 @@ public final class MutableGenerationRegistry<V> {
     private boolean validated;
     private boolean retiring;
     private boolean retirementReady;
+    private boolean bound;
 
     private Cell(MutableGeneration identity, long declaredResidentBytes, ByteBudget.Lease charge) {
       this.identity = identity;
       this.declaredResidentBytes = declaredResidentBytes;
       this.charge = charge;
+    }
+
+    @Override
+    public MutableGeneration identity() {
+      return identity;
+    }
+
+    @Override
+    public void checkReadable() {
+      synchronized (this) {
+        requireMutationOwner();
+        readableValue();
+      }
+    }
+
+    @Override
+    public void clear(ClearState requested) {
+      Objects.requireNonNull(requested);
+      IOException error;
+      synchronized (this) {
+        requireMutationOwner();
+        error = applyClear(this, requested, false);
+      }
+      if (error != null) {
+        fail(this, error);
+      } else {
+        schedule(this);
+      }
+      // Submission can reject synchronously. The same exact debt also remains at the drain fence.
+      synchronized (this) {
+        if (failure != null) {
+          throw new IllegalStateException("mutable generation mutation needs repair", failure);
+        }
+      }
+    }
+
+    private void requireMutationOwner() {
+      if (!bound || removed || retiring || owners == 0 || failure != null) {
+        throw new IllegalStateException("mutable generation capability is unavailable", failure);
+      }
     }
 
     private V readableValue() {
@@ -402,7 +486,12 @@ public final class MutableGenerationRegistry<V> {
           if (cell.failure != null) {
             break;
           }
-          adapter.clear(Objects.requireNonNull(cell.value), cell.current);
+          V value = Objects.requireNonNull(cell.value);
+          if (!cell.bound) {
+            adapter.bind(value, cell);
+            cell.bound = true;
+          }
+          adapter.clear(value, cell.current, cell);
           if (cell.current == cell.durable) {
             cell.readable = true;
             ready = cell.ready;
