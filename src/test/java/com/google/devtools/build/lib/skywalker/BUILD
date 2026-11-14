@@ -246,6 +246,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
         "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
         "//src/main/java/com/google/devtools/build/lib/skywalker:mutable_generation_registry",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_generation_adapter",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_value_codec",
         "//src/main/java/com/google/devtools/build/skyframe",
         "//src/test/java/com/google/devtools/build/lib/analysis/util",

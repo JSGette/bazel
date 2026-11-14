@@ -185,6 +185,31 @@ public final class MutableGenerationRegistryTest {
   }
 
   @Test
+  public void unsupportedMaterializedPublicationFailsClosedAndReleasesItsPrivateValue()
+      throws Exception {
+    try (var fixture = new Fixture(1, 8192)) {
+      var identity = fixture.publish("unsupported-original");
+      try (var scope = fixture.registry.admitMaterialized(identity, RESIDENT_BYTES, new Value())) {
+        fixture.executor.all();
+        assertThrows(ExecutionException.class, () -> await(scope.whenReady()));
+        assertThrows(IllegalStateException.class, scope::value);
+        assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+        assertThat(fixture.adapter.binds).isEqualTo(0);
+        assertThrows(ExecutionException.class, () -> await(fixture.registry.whenIdle()));
+      }
+      fixture.executor.all();
+      assertThat(fixture.registry.snapshot().cells()).isEqualTo(0);
+      assertThat(fixture.store.pinCountForTesting()).isEqualTo(0);
+      try (var scope = fixture.registry.admit(identity, RESIDENT_BYTES)) {
+        fixture.executor.all();
+        await(scope.whenReady());
+        assertThat(scope.value().target).isEqualTo("target");
+        assertThat(fixture.registry.snapshot().decodes()).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
   public void failedBindingIsNeverReadableAndRetriesTheSamePrivateWrapperAndCapability()
       throws Exception {
     try (var fixture = new Fixture(1, 8192)) {

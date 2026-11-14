@@ -69,6 +69,8 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
       WeakReference<RuleConfiguredTargetValue> wrapper,
       WeakReference<RuleConfiguredTarget> target) {}
 
+  private record Materialized(Prepared prepared, RuleConfiguredTargetValue value) {}
+
   private void sourceFiles() throws Exception {
     scratch.file("mutation/source.txt", "native");
     scratch.file(
@@ -78,6 +80,10 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
   }
 
   private Prepared prepare() throws Exception {
+    return materialize().prepared();
+  }
+
+  private Materialized materialize() throws Exception {
     sourceFiles();
     var target = (RuleConfiguredTarget) getConfiguredTarget("//mutation:files");
     var value =
@@ -91,7 +97,7 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
     var prepared =
         new Prepared(out.toByteArray(), new WeakReference<>(value), new WeakReference<>(target));
     skyframeExecutor.resetEvaluator();
-    return prepared;
+    return new Materialized(prepared, value);
   }
 
   private static final class ManualExecutor implements Executor {
@@ -116,10 +122,13 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
     final ManualExecutor executor = new ManualExecutor();
     final ByteBudget resident = new ByteBudget(4 << 20);
     final ByteBudget reads = new ByteBudget(4 << 20);
+    final NativeConfiguredTargetGenerationAdapter nativeAdapter =
+        new NativeConfiguredTargetGenerationAdapter(codec, reads);
     final SqliteCompletionStore store;
     final MutableGeneration identity;
     final MutableGenerationRegistry<RuleConfiguredTargetValue> registry;
     boolean failPhysical;
+    boolean clearAfterValidation;
     int binds;
     CountDownLatch physicalEntered;
 
@@ -157,22 +166,24 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
                 @Override
                 public RuleConfiguredTargetValue decode(
                     SqliteCompletionStore source, SqliteCompletionStore.Pin pin) throws Exception {
-                  try (var chunk = source.read(pin.candidate().value(), reads)) {
-                    var buffer = chunk.bytes();
-                    try (var copy = reads.tryAcquire(16L + buffer.remaining())) {
-                      if (copy == null) {
-                        throw new IOException("test decode copy admission exhausted");
-                      }
-                      byte[] bytes = new byte[buffer.remaining()];
-                      buffer.get(bytes);
-                      return codec.read(bytes);
-                    }
+                  return nativeAdapter.decode(source, pin);
+                }
+
+                @Override
+                public void validateMaterialized(
+                    RuleConfiguredTargetValue value,
+                    SqliteCompletionStore source,
+                    SqliteCompletionStore.Pin pin)
+                    throws Exception {
+                  nativeAdapter.validateMaterialized(value, source, pin);
+                  if (clearAfterValidation) {
+                    value.clear(false);
                   }
                 }
 
                 @Override
                 public void bind(RuleConfiguredTargetValue value, MutationAccess access) {
-                  ConfiguredTargetValueMutation.bind(value, access);
+                  nativeAdapter.bind(value, access);
                   binds++;
                 }
 
@@ -187,7 +198,7 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
                   if (physicalEntered != null) {
                     physicalEntered.countDown();
                   }
-                  ConfiguredTargetValueMutation.apply(value, access, state);
+                  nativeAdapter.clear(value, state, access);
                   if (failPhysical) {
                     throw new IllegalStateException("injected physical failure");
                   }
@@ -201,6 +212,7 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
     @Override
     public void close() throws Exception {
       failPhysical = false;
+      clearAfterValidation = false;
       store.setClearStateCommitHookForTesting(unused -> {});
       registry.retry();
       executor.all();
@@ -215,6 +227,104 @@ public final class NativeConfiguredTargetMutationIntegrationTest extends BuildVi
       assertThat(resident.snapshot().usedBytes()).isEqualTo(0);
       assertThat(reads.snapshot().usedBytes()).isEqualTo(0);
       store.close();
+    }
+  }
+
+  @Test
+  public void privateMaterializedPublicationPreservesTheOriginalWrapperAndProviderGraph()
+      throws Exception {
+    var original = materialize();
+    var target = original.value().getConfiguredTarget();
+    var provider = target.getProvider(FileProvider.class);
+    try (var fixture = new Fixture(original.prepared().bytes());
+        var scope =
+            fixture.registry.admitMaterialized(
+                fixture.identity, RESIDENT_BYTES, original.value())) {
+      assertThrows(IllegalStateException.class, scope::value);
+      fixture.executor.all();
+      await(scope.whenReady());
+      assertThat(scope.value()).isSameInstanceAs(original.value());
+      assertThat(scope.value().getConfiguredTarget()).isSameInstanceAs(target);
+      assertThat(scope.value().getConfiguredTarget().getProvider(FileProvider.class))
+          .isSameInstanceAs(provider);
+      assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+      assertThat(fixture.binds).isEqualTo(1);
+      assertThrows(
+          IOException.class,
+          () ->
+              fixture.registry.admitMaterialized(
+                  fixture.identity, RESIDENT_BYTES, original.value()));
+      try (var alias = fixture.registry.admit(fixture.identity, RESIDENT_BYTES)) {
+        await(alias.whenReady());
+        assertThat(alias.value()).isSameInstanceAs(original.value());
+        alias.value().clear(false);
+        assertThat(scope.value().getTransitivePackages()).isNull();
+        assertThat(scope.value().getConfiguredTarget()).isSameInstanceAs(target);
+      }
+      fixture.executor.all();
+      await(fixture.registry.whenIdle());
+      assertThat(fixture.store.readClearState(fixture.identity)).isEqualTo(ClearState.PACKAGES);
+    }
+  }
+
+  @Test
+  public void ownedClearRequestedBeforeMaterializedValidationIsDurableBeforePublication()
+      throws Exception {
+    var original = materialize();
+    try (var fixture = new Fixture(original.prepared().bytes());
+        var scope =
+            fixture.registry.admitMaterialized(
+                fixture.identity, RESIDENT_BYTES, original.value())) {
+      var cleared = scope.clear(ClearState.ALL);
+      assertThat(cleared.isDone()).isFalse();
+      assertThrows(IllegalStateException.class, scope::value);
+      fixture.executor.all();
+      await(cleared);
+      await(scope.whenReady());
+      assertThat(scope.value()).isSameInstanceAs(original.value());
+      assertThat(scope.value().isCleared()).isTrue();
+      assertThat(scope.value().getTransitivePackages()).isNull();
+      assertThat(fixture.store.readClearState(fixture.identity)).isEqualTo(ClearState.ALL);
+      assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void materializedRecordMismatchIsRejectedBeforeBindingWithoutDecoderFallback()
+      throws Exception {
+    var original = materialize();
+    original.value().clear(false);
+    try (var fixture = new Fixture(original.prepared().bytes());
+        var scope =
+            fixture.registry.admitMaterialized(
+                fixture.identity, RESIDENT_BYTES, original.value())) {
+      fixture.executor.all();
+      assertThrows(ExecutionException.class, () -> await(scope.whenReady()));
+      assertThrows(IllegalStateException.class, scope::value);
+      assertThat(fixture.binds).isEqualTo(0);
+      assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+      assertThat(fixture.reads.snapshot().usedBytes()).isEqualTo(0);
+      assertThat(fixture.store.readClearState(fixture.identity)).isEqualTo(ClearState.NONE);
+      assertThrows(ExecutionException.class, () -> await(fixture.registry.whenIdle()));
+    }
+  }
+
+  @Test
+  public void clearingBetweenMaterializedValidationAndBindingCannotPublishAnUnrecordedState()
+      throws Exception {
+    var original = materialize();
+    try (var fixture = new Fixture(original.prepared().bytes());
+        var scope =
+            fixture.registry.admitMaterialized(
+                fixture.identity, RESIDENT_BYTES, original.value())) {
+      fixture.clearAfterValidation = true;
+      fixture.executor.all();
+      assertThrows(ExecutionException.class, () -> await(scope.whenReady()));
+      assertThrows(IllegalStateException.class, scope::value);
+      assertThat(fixture.binds).isEqualTo(0);
+      assertThat(fixture.registry.snapshot().decodes()).isEqualTo(0);
+      assertThat(fixture.store.readClearState(fixture.identity)).isEqualTo(ClearState.NONE);
+      assertThrows(ExecutionException.class, () -> await(fixture.registry.whenIdle()));
     }
   }
 

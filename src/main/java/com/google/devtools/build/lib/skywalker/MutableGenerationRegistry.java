@@ -73,6 +73,16 @@ public final class MutableGenerationRegistry<V> {
     V decode(SqliteCompletionStore store, Pin pin) throws Exception;
 
     /**
+     * Proves a still-private materialized value matches the exact pinned immutable payload. Runs on
+     * the I/O executor, outside registry/cell monitors, before bind or publication. The producer
+     * must keep the value quiescent and owned until the returned scope is ready.
+     */
+    default void validateMaterialized(V value, SqliteCompletionStore store, Pin pin)
+        throws Exception {
+      throw new IOException("materialized publication is unsupported by this adapter");
+    }
+
+    /**
      * Binds the exact capability before the decoded wrapper becomes readable. Called under only the
      * cell monitor. This must be nonblocking and idempotent for the same wrapper/capability; retry
      * may repeat a partially failed binding. Never expose the wrapper or invoke this access from
@@ -154,6 +164,25 @@ public final class MutableGenerationRegistry<V> {
 
   /** Nonblocking admission. The returned scope is usable only after whenReady succeeds. */
   public Scope admit(MutableGeneration identity, long declaredResidentBytes) throws IOException {
+    return admit(identity, declaredResidentBytes, null);
+  }
+
+  /**
+   * Transfers a private, already materialized wrapper into a new exact-generation cell.
+   *
+   * <p>The producer's own admission must cover the value before this call; this method does not
+   * retroactively account for its construction or any prior escapes. The exact candidate must
+   * already be durable. Validation and native binding precede readiness, and no second wrapper is
+   * decoded. Existing cells reject this transfer; subsequent aliases use ordinary admit.
+   */
+  public Scope admitMaterialized(MutableGeneration identity, long declaredResidentBytes, V value)
+      throws IOException {
+    return admit(identity, declaredResidentBytes, Objects.requireNonNull(value));
+  }
+
+  private Scope admit(
+      MutableGeneration identity, long declaredResidentBytes, @Nullable V materialized)
+      throws IOException {
     Objects.requireNonNull(identity);
     if (declaredResidentBytes <= 0 || !identity.candidate().key().codec().equals(formatId)) {
       throw new IOException("mutable generation adapter identity or declared bound differs");
@@ -167,12 +196,16 @@ public final class MutableGenerationRegistry<V> {
           throw new IOException("mutable generation authority is retiring");
         }
         Cell cell = cells.get(identity);
+        if (cell != null && materialized != null) {
+          throw new IOException("mutable generation already has a canonical publication");
+        }
         if (cell == null) {
           if (cells.size() >= maximumCells) {
             throw new IOException("mutable generation cell capacity exhausted");
           }
           ByteBudget.Lease charge = reserve(cellCharge(identity, declaredResidentBytes));
           cell = new Cell(identity, declaredResidentBytes, charge);
+          cell.materialized = materialized;
           cells.put(identity, cell);
           peakCells = Math.max(peakCells, cells.size());
         }
@@ -375,6 +408,7 @@ public final class MutableGenerationRegistry<V> {
     private SettableFuture<Void> clearReady = completedSignal();
     @Nullable private Pin pin;
     @Nullable private V value;
+    @Nullable private V materialized;
     @Nullable private IOException failure;
     @Nullable private IOException unreportedFailure;
     private long failureSerial;
@@ -550,12 +584,23 @@ public final class MutableGenerationRegistry<V> {
       cell.durable = observed;
       cell.current = stronger(cell.current, observed);
     }
-    V decoded = Objects.requireNonNull(adapter.decode(store, pin));
-    synchronized (this) {
-      decodes++;
+    V decoded;
+    V materialized;
+    synchronized (cell) {
+      materialized = cell.materialized;
+    }
+    if (materialized == null) {
+      decoded = Objects.requireNonNull(adapter.decode(store, pin));
+      synchronized (this) {
+        decodes++;
+      }
+    } else {
+      adapter.validateMaterialized(materialized, store, pin);
+      decoded = materialized;
     }
     synchronized (cell) {
       cell.value = decoded;
+      cell.materialized = null;
       cell.durable = observed;
       cell.current = stronger(cell.current, observed);
     }
@@ -666,6 +711,7 @@ public final class MutableGenerationRegistry<V> {
     cell.failure = null;
     cell.readable = false;
     cell.value = null;
+    cell.materialized = null;
     retirements++;
   }
 

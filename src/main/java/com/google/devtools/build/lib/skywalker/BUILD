@@ -86,6 +86,18 @@ java_library(
 )
 
 java_library(
+    name = "native_configured_target_generation_adapter",
+    srcs = ["NativeConfiguredTargetGenerationAdapter.java"],
+    deps = [
+        ":byte_budget",
+        ":completion_store",
+        ":mutable_generation_registry",
+        ":native_configured_target_value_codec",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:rule_configured_target_value",
+    ],
+)
+
+java_library(
     name = "native_proto_configuration_codec",
     srcs = ["NativeProtoConfigurationCodec.java"],
     deps = [
