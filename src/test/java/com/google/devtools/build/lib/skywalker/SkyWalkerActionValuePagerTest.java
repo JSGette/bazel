@@ -1,0 +1,719 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+package com.google.devtools.build.lib.skywalker;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import com.google.common.collect.ImmutableMap;
+import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
+import com.google.devtools.build.lib.actions.ArtifactRoot;
+import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.actions.FileContentsProxy;
+import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
+import com.google.devtools.build.lib.testutil.Scratch;
+import com.google.devtools.build.skyframe.IntVersion;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+/**
+ * Actual native values/codecs and SQLite; these are focused tests, not a graph-eviction benchmark.
+ */
+@RunWith(JUnit4.class)
+public final class SkyWalkerActionValuePagerTest {
+  private static final int PAGE_LIMIT = 8192;
+  private static final long BUFFER_LIMIT = 2L * PAGE_LIMIT + 8192;
+  private static final ActionLookupData KEY =
+      ActionLookupData.create(
+          ConfiguredTargetKey.builder()
+              .setLabel(Label.parseCanonicalUnchecked("//page:target"))
+              .build(),
+          0);
+  @Rule public final TemporaryFolder temporary = new TemporaryFolder();
+  private final Scratch scratch = new Scratch();
+  private final ManualExecutor executor = new ManualExecutor();
+  private ArtifactRoot outputRoot;
+  private Path database;
+  private SqliteCompletionStore store;
+  private SkyWalkerActionValuePager pager;
+
+  @Before
+  public void setUp() throws Exception {
+    outputRoot = ArtifactRoot.asDerivedRoot(scratch.resolve("/execroot"), RootType.OUTPUT, "out");
+    database = temporary.getRoot().toPath().resolve("pages.db");
+    store = SqliteCompletionStore.open(database, 256 * 1024, 128);
+    pager =
+        new SkyWalkerActionValuePager(
+            store, scratch.getFileSystem(), executor, "test-command", PAGE_LIMIT, BUFFER_LIMIT);
+  }
+
+  @After
+  public void tearDown() throws Exception {
+    pager.close();
+    executor.runAll();
+    store.close();
+  }
+
+  @Test
+  public void nativeCodecPreservesSingleAndMultipleLocalFilesWithoutArtifactAliases()
+      throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    for (int outputs : new int[] {1, 2}) {
+      var original = value(KEY, outputs);
+      byte[] bytes = codec.encode(KEY, original, PAGE_LIMIT);
+      var decoded = codec.decode(KEY, bytes);
+      var second = codec.decode(KEY, bytes);
+      assertThat(decoded).isEqualTo(original);
+      assertThat(decoded.hashCode()).isEqualTo(original.hashCode());
+      assertThat(decoded).isNotSameInstanceAs(original);
+      for (var entry : original.getAllFileValues().entrySet()) {
+        assertThat(decoded.getExistingFileArtifactValue(entry.getKey()))
+            .isEqualTo(entry.getValue());
+        assertThat(decoded.getExistingFileArtifactValue(entry.getKey()).getContentsProxy())
+            .isEqualTo(entry.getValue().getContentsProxy());
+        Artifact decodedArtifact =
+            decoded.getAllFileValues().keySet().stream()
+                .filter(entry.getKey()::equals)
+                .findFirst()
+                .orElseThrow();
+        assertThat(decodedArtifact).isNotSameInstanceAs(entry.getKey());
+        assertThat(
+                second.getAllFileValues().keySet().stream()
+                    .filter(entry.getKey()::equals)
+                    .findFirst()
+                    .orElseThrow())
+            .isNotSameInstanceAs(decodedArtifact);
+      }
+    }
+  }
+
+  @Test
+  public void evictionRequiresDurabilityGraphPublicationAndReleasedLeases() throws Exception {
+    var original = value(KEY, 1);
+    var handle = pager.register(KEY, original);
+    assertThat(pager.register(KEY, original)).isSameInstanceAs(handle);
+    assertThat(executor.size()).isEqualTo(1);
+    assertThat(pager.snapshot().serializations()).isEqualTo(0);
+    assertThat(handle.tryEvict()).isFalse();
+    var lease = handle.acquireResident();
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    assertThat(handle.tryEvict()).isFalse();
+    handle.graphPublished(KEY, IntVersion.of(1));
+    assertThat(handle.tryEvict()).isFalse();
+    lease.close();
+    lease.close();
+    assertThrows(IllegalStateException.class, lease::value);
+    assertThat(handle.tryEvict()).isTrue();
+    assertThat(handle.isResident()).isFalse();
+    assertThat(pager.snapshot().encodedResidentBytes()).isEqualTo(0);
+    assertThat(handle.acquireResident()).isNull();
+  }
+
+  @Test
+  public void coldReadersCoalesceAndCancellationDoesNotCancelAnotherReader() throws Exception {
+    var original = value(KEY, 2);
+    var handle = published(original);
+    assertThat(handle.tryEvict()).isTrue();
+    var cancelled = handle.requestResident();
+    var surviving = handle.requestResident();
+    cancelled.cancel(true);
+    assertThat(executor.size()).isEqualTo(1);
+    executor.runAll();
+    surviving.get(1, TimeUnit.SECONDS);
+    assertThat(cancelled.isCancelled()).isTrue();
+    assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+    try (var first = handle.acquireResident();
+        var second = handle.acquireResident()) {
+      assertThat(first.value()).isSameInstanceAs(second.value());
+      assertThat(first.value()).isEqualTo(original);
+      assertThat(first.value()).isNotSameInstanceAs(original);
+    }
+    assertThat(handle.tryEvict()).isTrue();
+    assertThat(pager.snapshot().evictions()).isEqualTo(2);
+  }
+
+  @Test
+  public void detachedCommandAndReplacementGenerationLeaveOldGraphHandleUsable() throws Exception {
+    var original = value(KEY, 1);
+    var old = published(original);
+    pager.detachRegistrationIndex();
+    assertThat(pager.find(KEY)).isNull();
+    var replacement = pager.register(KEY, value(KEY, 2));
+    assertThat(replacement).isNotSameInstanceAs(old);
+    assertThat(replacement.generation()).isGreaterThan(old.generation());
+    executor.runAll();
+    assertThat(old.tryEvict()).isTrue();
+    var ready = old.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var restored = old.acquireResident()) {
+      assertThat(restored.value()).isEqualTo(original);
+    }
+    old.close();
+    try (var stillLive = replacement.acquireResident()) {
+      assertThat(stillLive.value().getAllFileValues()).hasSize(2);
+    }
+  }
+
+  @Test
+  public void unsupportedRemoteMetadataAndMismatchedOwnersStayOutsidePager() {
+    var remote =
+        ActionExecutionValue.create(
+            ImmutableMap.of(
+                output(KEY, "remote"), FileArtifactValue.createForRemoteFile(new byte[] {1}, 7, 2)),
+            ImmutableMap.of(),
+            null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    assertThat(pager.register(KEY, remote)).isNull();
+    assertThat(pager.register(otherKey(), value(KEY, 1))).isNull();
+    assertThat(pager.snapshot().unsupportedValues()).isEqualTo(2);
+    assertThat(pager.unsupportedReasons()).containsKey("nonlocal or nonregular output metadata");
+    assertThat(pager.unsupportedReasons()).containsKey("output belongs to another action key");
+    assertThat(executor.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void boundedNativeOutputStreamFailsBeforeOversizedPayloadCanBecomeEvictable()
+      throws Exception {
+    pager.setEncodedResidentTargetBytes(0);
+    var oversized =
+        ActionExecutionValue.create(
+            ImmutableMap.of(output(KEY, "x".repeat(PAGE_LIMIT * 2)), metadata(1)),
+            ImmutableMap.of(),
+            null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    var handle = pager.register(KEY, oversized);
+    handle.graphPublished(KEY, IntVersion.of(1));
+    executor.runAll();
+    assertThrows(ExecutionException.class, () -> handle.durableReady().get());
+    assertThat(handle.isResident()).isTrue();
+    assertThat(handle.tryEvict()).isFalse();
+    assertThat(pager.snapshot().publications()).isEqualTo(0);
+    assertThat(pager.snapshot().pendingSerializationHandles()).isEqualTo(0);
+    assertThat(pager.snapshot().unmeasuredResidentHandles()).isEqualTo(1);
+    assertThat(pager.snapshot().encodedResidentBytes()).isEqualTo(0);
+    assertThat(pager.snapshot().pressureSweeps()).isEqualTo(0);
+    assertThat(pager.snapshot().peakBufferBytes()).isAtMost(BUFFER_LIMIT);
+    try (var lease = handle.acquireResident()) {
+      assertThat(lease.value()).isSameInstanceAs(oversized);
+    }
+  }
+
+  @Test
+  public void corruptionFailsClosedWithoutReturningOldOrReexecutedValue() throws Exception {
+    var handle = published(value(KEY, 1));
+    assertThat(handle.tryEvict()).isTrue();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var update =
+            db.prepareStatement(
+                "UPDATE chunks SET data=? WHERE digest=(SELECT value FROM completed WHERE"
+                    + " semantic_key=?)")) {
+      update.setBytes(1, new byte[] {1, 2, 3});
+      update.setString(2, "action-page:" + handle.generation());
+      assertThat(update.executeUpdate()).isEqualTo(1);
+    }
+    var ready = handle.requestResident();
+    executor.runAll();
+    assertThrows(ExecutionException.class, () -> ready.get());
+    assertThrows(SkyValueReference.UnavailableException.class, handle::acquireResident);
+    assertThrows(ExecutionException.class, () -> handle.requestResident().get());
+    assertThat(handle.isResident()).isFalse();
+    assertThat(pager.snapshot().deserializations()).isEqualTo(0);
+    assertThat(pager.snapshot().serializations()).isEqualTo(1);
+  }
+
+  @Test
+  public void missingPayloadFailsClosed() throws Exception {
+    var handle = published(value(KEY, 1));
+    assertThat(handle.tryEvict()).isTrue();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var delete =
+            db.prepareStatement(
+                "DELETE FROM chunks WHERE digest=(SELECT value FROM completed WHERE"
+                    + " semantic_key=?)")) {
+      delete.setString(1, "action-page:" + handle.generation());
+      assertThat(delete.executeUpdate()).isEqualTo(1);
+    }
+    var ready = handle.requestResident();
+    executor.runAll();
+    assertThrows(ExecutionException.class, () -> ready.get());
+    assertThrows(SkyValueReference.UnavailableException.class, handle::readBlocking);
+    assertThat(handle.isResident()).isFalse();
+  }
+
+  @Test
+  public void bufferAdmissionDefersSecondEncoderWithoutBlockingRegistration() throws Exception {
+    var first = pager.register(KEY, value(KEY, 1));
+    var second = pager.register(otherKey(), value(otherKey(), 2));
+    assertThat(executor.size()).isEqualTo(1);
+    assertThat(first.durableReady().isDone()).isFalse();
+    assertThat(second.durableReady().isDone()).isFalse();
+    executor.runOne();
+    assertThat(first.durableReady().isDone()).isTrue();
+    assertThat(second.durableReady().isDone()).isFalse();
+    assertThat(executor.size()).isEqualTo(1);
+    executor.runAll();
+    second.durableReady().get(1, TimeUnit.SECONDS);
+    assertThat(pager.snapshot().peakBufferBytes()).isEqualTo(BUFFER_LIMIT);
+  }
+
+  @Test
+  public void wrongGraphKeyCannotAuthorizeEviction() throws Exception {
+    var handle = pager.register(KEY, value(KEY, 1));
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    assertThrows(
+        IllegalArgumentException.class, () -> handle.graphPublished(otherKey(), IntVersion.of(1)));
+    assertThat(handle.tryEvict()).isFalse();
+  }
+
+  @Test
+  public void compatibilityReadsCountColdEntryWithoutCountingWarmReads() throws Exception {
+    var original = value(KEY, 1);
+    var handle = published(original);
+    assertThat(handle.readBlocking()).isSameInstanceAs(original);
+    assertThat(pager.snapshot().synchronousColdReads()).isEqualTo(0);
+    assertThat(handle.tryEvict()).isTrue();
+    var read = CompletableFuture.supplyAsync(handle::readBlocking);
+    executor.awaitTask();
+    executor.runAll();
+    assertThat(read.get(5, TimeUnit.SECONDS)).isEqualTo(original);
+    assertThat(pager.snapshot().synchronousColdReads()).isEqualTo(1);
+    handle.readBlocking();
+    assertThat(pager.snapshot().synchronousColdReads()).isEqualTo(1);
+    assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+  }
+
+  @Test
+  public void zeroTargetWaitsForEncodingGraphPublicationAndLastLease() throws Exception {
+    pager.setEncodedResidentTargetBytes(0);
+    var handle = pager.register(KEY, value(KEY, 2));
+    var lease = handle.acquireResident();
+    assertThat(pager.snapshot().pendingSerializationHandles()).isEqualTo(1);
+    assertThat(pager.snapshot().unmeasuredResidentHandles()).isEqualTo(1);
+    assertThat(pager.snapshot().encodedResidentBytes()).isEqualTo(0);
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    long weight = pager.snapshot().encodedResidentBytes();
+    assertThat(weight).isGreaterThan(0);
+    assertThat(pager.snapshot().pendingSerializationHandles()).isEqualTo(0);
+    assertThat(pager.snapshot().unmeasuredResidentHandles()).isEqualTo(0);
+    assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(weight);
+    assertThat(pager.snapshot().leasedEncodedResidentBytes()).isEqualTo(weight);
+    assertThat(pager.snapshot().unpublishedEncodedResidentBytes()).isEqualTo(weight);
+    assertThat(executor.size()).isEqualTo(0);
+    handle.graphPublished(KEY, IntVersion.of(1));
+    assertThat(pager.snapshot().unpublishedEncodedResidentBytes()).isEqualTo(0);
+    assertThat(executor.size()).isEqualTo(0);
+    lease.close();
+    assertThat(handle.isResident()).isTrue();
+    assertThat(executor.size()).isEqualTo(1);
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+    assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(0);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(1);
+    assertThat(pager.snapshot().peakEncodedResidentBytes()).isEqualTo(weight);
+  }
+
+  @Test
+  public void pressureHydrationProtectsHandoffAndConcurrentLeasesAcrossRepeatedReloads()
+      throws Exception {
+    var original = value(KEY, 2);
+    var handle = published(original);
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runAll();
+    for (int round = 1; round <= 2; round++) {
+      assertThat(handle.isResident()).isFalse();
+      var cancelled = handle.requestResident();
+      var survivor = handle.requestResident();
+      cancelled.cancel(true);
+      executor.runAll();
+      survivor.get(1, TimeUnit.SECONDS);
+      long weight = pager.snapshot().encodedResidentBytes();
+      assertThat(weight).isGreaterThan(0);
+      assertThat(handle.isResident()).isTrue();
+      assertThat(pager.snapshot().handoffProtectedEncodedResidentBytes()).isEqualTo(weight);
+      assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(weight);
+      assertThat(executor.size()).isEqualTo(0);
+      var first = handle.acquireResident();
+      var second = handle.acquireResident();
+      assertThat(first.value()).isSameInstanceAs(second.value());
+      assertThat(first.value()).isEqualTo(original);
+      assertThat(pager.snapshot().handoffProtectedEncodedResidentBytes()).isEqualTo(0);
+      assertThat(pager.snapshot().leasedEncodedResidentBytes()).isEqualTo(weight);
+      first.close();
+      executor.runAll();
+      assertThat(handle.isResident()).isTrue();
+      second.close();
+      executor.runAll();
+      assertThat(handle.isResident()).isFalse();
+      assertThat(pager.snapshot().deserializations()).isEqualTo(round);
+    }
+    assertThat(pager.snapshot().serializations()).isEqualTo(1);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(3);
+    assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void abandonedReadinessIsVisibleProtectedDebtWithoutMaintenanceSpin() throws Exception {
+    var handle = published(value(KEY, 1));
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runAll();
+    var abandoned = handle.requestResident();
+    abandoned.cancel(true);
+    executor.runAll();
+    assertThat(handle.isResident()).isTrue();
+    assertThat(handle.tryEvict()).isFalse();
+    assertThat(pager.snapshot().handoffProtectedEncodedResidentBytes()).isGreaterThan(0);
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(0);
+    assertThat(executor.size()).isEqualTo(0);
+    long sweeps = pager.snapshot().pressureSweeps();
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runAll();
+    assertThat(pager.snapshot().pressureSweeps()).isEqualTo(sweeps);
+    pager.setEncodedResidentTargetBytes(Long.MAX_VALUE);
+    try (var lease = handle.acquireResident()) {
+      assertThat(lease.value()).isNotNull();
+    }
+    executor.runAll();
+    assertThat(handle.isResident()).isTrue();
+    assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(0);
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+  }
+
+  @Test
+  public void pressureSweepRechecksLeaseTakenAfterEnqueue() throws Exception {
+    var handle = published(value(KEY, 1));
+    pager.setEncodedResidentTargetBytes(0);
+    var lease = handle.acquireResident();
+    executor.runAll();
+    assertThat(handle.isResident()).isTrue();
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(0);
+    assertThat(pager.snapshot().pressureCandidatesExamined()).isEqualTo(1);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(0);
+    assertThat(executor.size()).isEqualTo(0);
+    lease.close();
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+    assertThat(pager.snapshot().pressureCandidatesExamined()).isEqualTo(2);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(1);
+  }
+
+  @Test
+  public void warmReadinessProtectsFailedAcquisitionRaceBeforeScheduledEviction() throws Exception {
+    var handle = published(value(KEY, 1));
+    pager.setEncodedResidentTargetBytes(0);
+    handle.requestResident().get(1, TimeUnit.SECONDS);
+    executor.runAll();
+    assertThat(handle.isResident()).isTrue();
+    assertThat(pager.snapshot().handoffProtectedEncodedResidentBytes()).isGreaterThan(0);
+    try (var lease = handle.acquireResident()) {
+      assertThat(lease.value()).isNotNull();
+    }
+    executor.runAll();
+    assertThat(handle.isResident()).isFalse();
+  }
+
+  @Test
+  public void pressureMaintenanceIsBoundedAndTargetCanChangeAfterCommandDetach() throws Exception {
+    var handles = new ArrayList<SkyWalkerActionValuePager.Handle>();
+    for (int i = 0; i < 65; i++) {
+      var key = ActionLookupData.create(KEY.getActionLookupKey(), i);
+      var handle = pager.register(key, value(key, 1));
+      handle.graphPublished(key, IntVersion.of(1));
+      executor.runAll();
+      handles.add(handle);
+    }
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(65);
+    pager.detachRegistrationIndex();
+    pager.setEncodedResidentTargetBytes(0);
+    assertThat(executor.size()).isEqualTo(1);
+    assertThat(pager.snapshot().pressureCandidatesExamined()).isEqualTo(0);
+    executor.runOne();
+    assertThat(pager.snapshot().pressureCandidatesExamined()).isEqualTo(32);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(32);
+    assertThat(executor.size()).isEqualTo(1);
+    pager.setEncodedResidentTargetBytes(Long.MAX_VALUE);
+    executor.runAll();
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(32);
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(33);
+    pager.setEncodedResidentTargetBytes(0);
+    executor.runOne();
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(64);
+    assertThat(executor.size()).isEqualTo(1);
+    executor.runAll();
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(65);
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(0);
+    assertThat(pager.snapshot().encodedResidentPressureDebtBytes()).isEqualTo(0);
+    for (var handle : handles) {
+      assertThat(handle.isResident()).isFalse();
+    }
+  }
+
+  @Test
+  public void eligibleQueueAndScheduledMaintenanceDoNotDuplicateHandles() throws Exception {
+    var handle = published(value(KEY, 1));
+    for (int i = 0; i < 100; i++) {
+      handle.graphPublished(KEY, IntVersion.of(1));
+      try (var lease = handle.acquireResident()) {
+        assertThat(lease.value()).isNotNull();
+      }
+    }
+    assertThat(pager.snapshot().queuedEvictionCandidates()).isEqualTo(1);
+    for (int i = 0; i < 100; i++) {
+      pager.setEncodedResidentTargetBytes(0);
+    }
+    assertThat(executor.size()).isEqualTo(1);
+    executor.runAll();
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(1);
+    assertThat(pager.snapshot().pressureCandidatesExamined()).isEqualTo(1);
+    assertThrows(IllegalArgumentException.class, () -> pager.setEncodedResidentTargetBytes(-1));
+  }
+
+  @Test
+  public void inlinePressureDispatchDoesNotRecurseAcrossBoundedSweeps() throws Exception {
+    for (int i = 0; i < 65; i++) {
+      var key = ActionLookupData.create(KEY.getActionLookupKey(), i);
+      var handle = pager.register(key, value(key, 1));
+      handle.graphPublished(key, IntVersion.of(1));
+      executor.runAll();
+    }
+    // Only maintenance is dispatched inline here; production I/O requires an async executor.
+    executor.dispatchInline = true;
+    pager.setEncodedResidentTargetBytes(0);
+    assertThat(pager.snapshot().pressureSweeps()).isEqualTo(3);
+    assertThat(pager.snapshot().pressureEvictions()).isEqualTo(65);
+    assertThat(pager.snapshot().encodedResidentBytes()).isEqualTo(0);
+    assertThat(executor.maximumDispatchDepth).isEqualTo(1);
+  }
+
+  @Test(timeout = 60000)
+  public void cleanupFloodUsesOneBoundedExecutorSlotAndDoesNotPoisonHydration() throws Exception {
+    var io = boundedExecutor();
+    var releaseWorker = new CountDownLatch(1);
+    try {
+      pager.close();
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "bounded-cleanup", PAGE_LIMIT, BUFFER_LIMIT);
+      var retired = new ArrayList<SkyWalkerActionValuePager.Handle>();
+      for (int i = 0; i < 96; i++) {
+        retired.add(publishOnAsyncExecutor(i));
+      }
+      var survivor = publishOnAsyncExecutor(96);
+      assertThat(survivor.tryEvict()).isTrue();
+      blockWorker(io, releaseWorker);
+      retired.forEach(SkyWalkerActionValuePager.Handle::close);
+      assertThat(pager.snapshot().pendingCleanupKeys()).isEqualTo(96);
+      assertThat(io.getQueue()).hasSize(1);
+      var ready = survivor.requestResident();
+      assertThat(io.getQueue()).hasSize(2);
+      assertThat(ready.isDone()).isFalse();
+      releaseWorker.countDown();
+      ready.get(30, TimeUnit.SECONDS);
+      try (var lease = survivor.acquireResident()) {
+        assertThat(lease.value()).isEqualTo(value(survivor.key(), 1));
+      }
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+      assertThat(pager.snapshot().pendingCleanupKeys()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupRemovals()).isEqualTo(97);
+      assertThat(pager.snapshot().cleanupDroppedKeys()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupSchedulingFailures()).isEqualTo(0);
+    } finally {
+      releaseWorker.countDown();
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test(timeout = 60000)
+  public void shutdownDrainsAcceptedCleanupWithoutRejectedContinuation() throws Exception {
+    var io = boundedExecutor();
+    var releaseWorker = new CountDownLatch(1);
+    try {
+      pager.close();
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "shutdown-cleanup", PAGE_LIMIT, BUFFER_LIMIT);
+      for (int i = 0; i < 96; i++) {
+        publishOnAsyncExecutor(i);
+      }
+      blockWorker(io, releaseWorker);
+      pager.close();
+      assertThat(pager.snapshot().pendingCleanupKeys()).isEqualTo(96);
+      assertThat(io.getQueue()).hasSize(1);
+      io.shutdown();
+      releaseWorker.countDown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(pager.snapshot().cleanupTasks()).isEqualTo(1);
+      assertThat(pager.snapshot().cleanupRemovals()).isEqualTo(96);
+      assertThat(pager.snapshot().pendingCleanupKeys()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupDroppedKeys()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupSchedulingFailures()).isEqualTo(0);
+    } finally {
+      releaseWorker.countDown();
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  private SkyWalkerActionValuePager.Handle publishOnAsyncExecutor(int index) throws Exception {
+    var key = ActionLookupData.create(KEY.getActionLookupKey(), index);
+    var handle = pager.register(key, value(key, 1));
+    handle.graphPublished(key, IntVersion.of(1));
+    handle.durableReady().get(30, TimeUnit.SECONDS);
+    return handle;
+  }
+
+  private static ThreadPoolExecutor boundedExecutor() {
+    return new ThreadPoolExecutor(
+        1,
+        1,
+        0,
+        TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(2),
+        Thread.ofPlatform().daemon(true).name("pager-test-io").factory(),
+        new ThreadPoolExecutor.AbortPolicy());
+  }
+
+  private static void blockWorker(ThreadPoolExecutor io, CountDownLatch release) throws Exception {
+    var started = new CountDownLatch(1);
+    io.execute(
+        () -> {
+          started.countDown();
+          try {
+            release.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+          }
+        });
+    assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+  }
+
+  private SkyWalkerActionValuePager.Handle published(ActionExecutionValue value) throws Exception {
+    var handle = pager.register(KEY, value);
+    handle.graphPublished(KEY, IntVersion.of(1));
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    return handle;
+  }
+
+  private static ActionLookupData otherKey() {
+    return ActionLookupData.create(KEY.getActionLookupKey(), 1);
+  }
+
+  private ActionExecutionValue value(ActionLookupData key, int count) {
+    var data = ImmutableMap.<Artifact, FileArtifactValue>builder();
+    for (int i = 0; i < count; i++) {
+      data.put(output(key, "file" + i), metadata(i));
+    }
+    return ActionExecutionValue.create(
+        data.buildOrThrow(),
+        ImmutableMap.of(),
+        null,
+        NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+  }
+
+  private static FileArtifactValue metadata(int value) {
+    return FileArtifactValue.createForNormalFile(
+        new byte[] {(byte) value, 2, 3},
+        new FileContentsProxy(11 + value, 22 + value, 33 + value),
+        123 + value);
+  }
+
+  private DerivedArtifact output(ActionLookupData key, String relative) {
+    var output =
+        DerivedArtifact.create(
+            outputRoot, outputRoot.getExecPath().getRelative(relative), key.getActionLookupKey());
+    output.setGeneratingActionKey(key);
+    return output;
+  }
+
+  private static final class ManualExecutor implements Executor {
+    private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+    private boolean dispatchInline;
+    private int dispatchDepth;
+    private int maximumDispatchDepth;
+
+    @Override
+    public void execute(Runnable task) {
+      synchronized (this) {
+        if (!dispatchInline) {
+          tasks.add(task);
+          notifyAll();
+          return;
+        }
+        dispatchDepth++;
+        maximumDispatchDepth = Math.max(maximumDispatchDepth, dispatchDepth);
+      }
+      try {
+        task.run();
+      } finally {
+        synchronized (this) {
+          dispatchDepth--;
+        }
+      }
+    }
+
+    synchronized int size() {
+      return tasks.size();
+    }
+
+    void runOne() {
+      Runnable task;
+      synchronized (this) {
+        task = tasks.remove();
+      }
+      task.run();
+    }
+
+    void runAll() {
+      while (size() != 0) {
+        runOne();
+      }
+    }
+
+    synchronized void awaitTask() throws InterruptedException {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (tasks.isEmpty()) {
+        long remaining = deadline - System.nanoTime();
+        assertThat(remaining).isGreaterThan(0);
+        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+      }
+    }
+  }
+}

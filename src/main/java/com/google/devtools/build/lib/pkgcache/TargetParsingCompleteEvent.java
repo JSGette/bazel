@@ -48,6 +48,11 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
       this.ruleClass = (target instanceof Rule) ? ((Rule) target).getRuleClass() : null;
     }
 
+    /** Captures event metadata without retaining the target or its owning package. */
+    public static ThinTarget fromTarget(Target target) {
+      return new ThinTarget(target);
+    }
+
     public boolean isRule() {
       return ruleClass != null;
     }
@@ -92,11 +97,52 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
       ImmutableList<String> failedTargetPatterns,
       ImmutableSetMultimap<String, Label> originalPatternsToLabels,
       ImmutableMap<Label, ImmutableSet<Label>> testSuiteExpansions) {
-    this.targets = asThinTargets(targets);
-    this.filteredTargets = asThinTargets(filteredTargets);
-    this.testFilteredTargets = asThinTargets(testFilteredTargets);
+    this(
+        asThinTargets(targets),
+        asThinTargets(filteredTargets),
+        asThinTargets(testFilteredTargets),
+        originalTargetPattern,
+        asThinTargets(expandedTargets),
+        failedTargetPatterns,
+        originalPatternsToLabels,
+        testSuiteExpansions);
+  }
+
+  /** Creates an event from metadata captured earlier, without requiring live packages. */
+  public static TargetParsingCompleteEvent fromThinTargets(
+      Collection<ThinTarget> targets,
+      Collection<ThinTarget> filteredTargets,
+      Collection<ThinTarget> testFilteredTargets,
+      ImmutableList<String> originalTargetPattern,
+      Collection<ThinTarget> expandedTargets,
+      ImmutableList<String> failedTargetPatterns,
+      ImmutableSetMultimap<String, Label> originalPatternsToLabels,
+      ImmutableMap<Label, ImmutableSet<Label>> testSuiteExpansions) {
+    return new TargetParsingCompleteEvent(
+        ImmutableSet.copyOf(targets),
+        ImmutableSet.copyOf(filteredTargets),
+        ImmutableSet.copyOf(testFilteredTargets),
+        originalTargetPattern,
+        ImmutableSet.copyOf(expandedTargets),
+        failedTargetPatterns,
+        originalPatternsToLabels,
+        testSuiteExpansions);
+  }
+
+  private TargetParsingCompleteEvent(
+      ImmutableSet<ThinTarget> targets,
+      ImmutableSet<ThinTarget> filteredTargets,
+      ImmutableSet<ThinTarget> testFilteredTargets,
+      ImmutableList<String> originalTargetPattern,
+      ImmutableSet<ThinTarget> expandedTargets,
+      ImmutableList<String> failedTargetPatterns,
+      ImmutableSetMultimap<String, Label> originalPatternsToLabels,
+      ImmutableMap<Label, ImmutableSet<Label>> testSuiteExpansions) {
+    this.targets = targets;
+    this.filteredTargets = filteredTargets;
+    this.testFilteredTargets = testFilteredTargets;
     this.originalTargetPattern = Preconditions.checkNotNull(originalTargetPattern);
-    this.expandedTargets = asThinTargets(expandedTargets);
+    this.expandedTargets = expandedTargets;
     this.failedTargetPatterns = Preconditions.checkNotNull(failedTargetPatterns);
     this.originalPatternsToLabels = Preconditions.checkNotNull(originalPatternsToLabels);
     this.testSuiteExpansions = Preconditions.checkNotNull(testSuiteExpansions);
@@ -110,7 +156,9 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
     return failedTargetPatterns;
   }
 
-  /** @return the parsed targets, which will subsequently be loaded */
+  /**
+   * @return the parsed targets, which will subsequently be loaded
+   */
   public ImmutableSet<ThinTarget> getTargets() {
     return targets;
   }
@@ -127,12 +175,16 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
     return Iterables.transform(testFilteredTargets, ThinTarget::getLabel);
   }
 
-  /** @return the filtered targets (i.e., using -//foo:bar on the command-line) */
+  /**
+   * @return the filtered targets (i.e., using -//foo:bar on the command-line)
+   */
   public ImmutableSet<ThinTarget> getFilteredTargets() {
     return filteredTargets;
   }
 
-  /** @return the test-filtered targets, if --build_test_only is in effect */
+  /**
+   * @return the test-filtered targets, if --build_test_only is in effect
+   */
   public ImmutableSet<ThinTarget> getTestFilteredTargets() {
     return testFilteredTargets;
   }
@@ -197,6 +249,6 @@ public final class TargetParsingCompleteEvent implements BuildEventWithOrderCons
   }
 
   private static ImmutableSet<ThinTarget> asThinTargets(Collection<Target> targets) {
-    return targets.stream().map(ThinTarget::new).collect(ImmutableSet.toImmutableSet());
+    return targets.stream().map(ThinTarget::fromTarget).collect(ImmutableSet.toImmutableSet());
   }
 }

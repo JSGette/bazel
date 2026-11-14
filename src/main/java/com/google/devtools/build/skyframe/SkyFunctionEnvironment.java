@@ -27,6 +27,8 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
@@ -47,13 +49,16 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -79,6 +84,8 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   private static final SkyValue MANUALLY_REGISTERED_MARKER = new SkyValue() {};
 
   private boolean building = true;
+  @Nullable private Map<SkyValueReference, SkyValueReference.Lease> valueLeases;
+  @Nullable private SkyValueReference.UnavailableException referenceFailure;
   private SkyKey depErrorKey = null;
 
   /**
@@ -258,7 +265,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
         continue;
       }
 
-      SkyValue valueMaybeWithMetadata = entry.getValueMaybeWithMetadata();
+      SkyValue valueMaybeWithMetadata = entry.getValueMaybeWithMetadataNonBlocking();
       boolean depDone = valueMaybeWithMetadata != null;
       if (throwIfPreviouslyRequestedDepsUndone && !depDone) {
         // A previously requested dep may have transitioned from done to dirty between when the node
@@ -533,7 +540,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     if (nodeEntry == null) {
       return NULL_MARKER;
     }
-    SkyValue valueMaybeWithMetadata = nodeEntry.getValueMaybeWithMetadata();
+    SkyValue valueMaybeWithMetadata = nodeEntry.getValueMaybeWithMetadataNonBlocking();
     if (valueMaybeWithMetadata == null) {
       return NULL_MARKER;
     }
@@ -706,11 +713,19 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       return false;
     }
     if (!(maybeWrappedValue instanceof ValueWithMetadata wrappedValue)) {
-      resultCallback.acceptValue(depKey, maybeWrappedValue);
+      SkyValue resolved = resolveReference(maybeWrappedValue);
+      if (resolved == null) {
+        return false;
+      }
+      resultCallback.acceptValue(depKey, resolved);
       return true;
     }
     if (!wrappedValue.hasError()) {
-      resultCallback.acceptValue(depKey, wrappedValue.getValue());
+      SkyValue resolved = resolveReference(wrappedValue.getValue());
+      if (resolved == null) {
+        return false;
+      }
+      resultCallback.acceptValue(depKey, resolved);
       return true;
     }
 
@@ -751,10 +766,10 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       return null;
     }
     if (!(maybeWrappedValue instanceof ValueWithMetadata wrappedValue)) {
-      return maybeWrappedValue;
+      return resolveReference(maybeWrappedValue);
     }
     if (!wrappedValue.hasError()) {
-      return wrappedValue.getValue();
+      return resolveReference(wrappedValue.getValue());
     }
 
     // Otherwise, there's an error.
@@ -785,7 +800,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       // In keepGoing mode, returns any computed value to the caller.
       SkyValue justValue = wrappedError.getValue();
       if (justValue != null) {
-        return justValue;
+        return resolveReference(justValue);
       }
     }
 
@@ -866,6 +881,81 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   void doneBuilding() {
     building = false;
+    if (valueLeases != null) {
+      valueLeases.values().forEach(SkyValueReference.Lease::close);
+      valueLeases.clear();
+    }
+  }
+
+  @Nullable
+  private SkyValue resolveReference(@Nullable SkyValue value) {
+    return value instanceof SkyValueReference reference ? getValueFromReference(reference) : value;
+  }
+
+  @Override
+  @Nullable
+  public SkyValue getValueFromReference(SkyValueReference reference) {
+    checkActive();
+    if (valueLeases == null) {
+      valueLeases = new IdentityHashMap<>();
+    }
+    SkyValueReference.Lease existing = valueLeases.get(reference);
+    if (existing != null) {
+      return existing.value();
+    }
+    try {
+      SkyValueReference.Lease lease = reference.acquireResident();
+      while (lease == null) {
+        ListenableFuture<Void> ready = reference.requestResident();
+        if (!ready.isDone()) {
+          dependOnFuture(ready);
+          // dependOnFuture may observe an already-completed future after the check above. In that
+          // case acquire the value now rather than returning null without a wakeup dependency.
+          if (externalDeps != null) {
+            valuesMissing = true;
+            return null;
+          }
+        }
+        Futures.getDone(ready);
+        lease = reference.acquireResident();
+      }
+      valueLeases.put(reference, lease);
+      return lease.value();
+    } catch (ExecutionException
+        | CancellationException
+        | SkyValueReference.UnavailableException e) {
+      referenceFailure =
+          e instanceof SkyValueReference.UnavailableException unavailable
+              ? unavailable
+              : new SkyValueReference.UnavailableException(
+                  "Cannot restore a retained Skyframe value",
+                  e instanceof ExecutionException ? e.getCause() : e);
+      valuesMissing = true;
+      return null;
+    }
+  }
+
+  /**
+   * Converts a storage failure into a normal checked evaluator failure, never a false cache hit.
+   */
+  void throwIfReferenceUnavailable() throws SkyFunctionException {
+    if (referenceFailure != null) {
+      throw new ReferenceReadException(referenceFailure);
+    }
+  }
+
+  static final class ReferenceReadException extends SkyFunctionException {
+    ReferenceReadException(SkyValueReference.UnavailableException cause) {
+      super(
+          new SkyValueReference.ReadFailureException(
+              "Cannot restore a retained Skyframe value: " + cause.getMessage(), cause),
+          Transience.PERSISTENT);
+    }
+
+    @Override
+    public boolean isCatastrophic() {
+      return true;
+    }
   }
 
   @Override
@@ -1309,7 +1399,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
           missingRequestedDeps.add(depKey);
           continue;
         }
-        SkyValue valueMaybeWithMetadata = entry.getValueMaybeWithMetadata();
+        SkyValue valueMaybeWithMetadata = entry.getValueMaybeWithMetadataNonBlocking();
         boolean depDone = valueMaybeWithMetadata != null;
         if (!depDone) {
           // A previously requested dep may have transitioned from done to dirty between when the

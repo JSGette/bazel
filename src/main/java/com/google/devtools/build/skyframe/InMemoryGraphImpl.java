@@ -270,7 +270,8 @@ public class InMemoryGraphImpl implements InMemoryGraph {
           e -> {
             weakInternSkyKey(e.getKey());
 
-            if (e.getValueMaybeWithMetadata() != IncrementalInMemoryNodeEntry.CLEARED_SKY_VALUE
+            if (e.getValueMaybeWithMetadataNonBlocking()
+                    != IncrementalInMemoryNodeEntry.CLEARED_SKY_VALUE
                 && e.isDone()) {
               weakInternPackageTargetsLabelsIfPackageoid(e.getKey(), e);
             }
@@ -290,7 +291,6 @@ public class InMemoryGraphImpl implements InMemoryGraph {
   public InMemoryNodeEntry getIfPresent(SkyKey key) {
     return nodeMap.get(key);
   }
-
 
   static final class EdgelessInMemoryGraphImpl extends InMemoryGraphImpl {
 

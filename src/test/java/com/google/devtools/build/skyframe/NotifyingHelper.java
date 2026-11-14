@@ -349,6 +349,12 @@ public class NotifyingHelper {
     }
 
     @Override
+    public SkyValue getValueMaybeWithMetadataNonBlocking() throws InterruptedException {
+      graphListener.accept(myKey, EventType.GET_VALUE_WITH_METADATA, Order.BEFORE, this);
+      return super.getValueMaybeWithMetadataNonBlocking();
+    }
+
+    @Override
     public DependencyState checkIfDoneForDirtyReverseDep(SkyKey reverseDep)
         throws InterruptedException {
       graphListener.accept(myKey, EventType.CHECK_IF_DONE, Order.BEFORE, reverseDep);

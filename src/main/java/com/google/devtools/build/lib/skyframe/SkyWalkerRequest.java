@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.pkgcache.FilteringPolicies;
 import com.google.devtools.build.lib.pkgcache.LoadingPhaseCompleteEvent;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
+import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent.ThinTarget;
 import com.google.devtools.build.lib.server.FailureDetails.TargetPatterns;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -82,6 +83,9 @@ public final class SkyWalkerRequest implements SkyKey {
 
   private record Visit(PackageIdentifier id, boolean recursive, @Nullable RootedPath rootedPath) {}
 
+  private record EventCandidate(
+      ThinTarget target, boolean included, ImmutableList<String> positivePatterns) {}
+
   /** Forwards command-scoped observations immediately, without waiting for action completion. */
   private record DiscoveryEvents(
       TargetParsingCompleteEvent parsing, LoadingPhaseCompleteEvent loading) implements Postable {
@@ -110,7 +114,9 @@ public final class SkyWalkerRequest implements SkyKey {
   private final Set<BuildDriverKey> pending = new LinkedHashSet<>();
   // Compatibility observers need the complete target set. This retained metadata is not bounded by
   // targetWindow and is part of the prototype's explicitly unbounded graph/metadata working set.
-  private List<Target> eventCandidates = new ArrayList<>();
+  // Thin snapshots avoid retaining every package through event construction. The current package's
+  // iterator below still retains that package until all of its targets have been visited.
+  private List<EventCandidate> eventCandidates = new ArrayList<>();
   private IgnoredSubdirectories ignoredSubdirectories = IgnoredSubdirectories.EMPTY;
   @Nullable private Iterator<Target> packageTargets;
   @Nullable private Visit currentVisit;
@@ -312,15 +318,7 @@ public final class SkyWalkerRequest implements SkyKey {
       if (packageTargets != null) {
         while (packageTargets.hasNext() && pending.size() < targetWindow) {
           Target target = packageTargets.next();
-          if (patterns.stream()
-              .anyMatch(
-                  p ->
-                      p.sign() == Sign.POSITIVE
-                          && matches(p.pattern(), target)
-                          && retainedByPositivePattern(p.pattern(), target))) {
-            eventCandidates.add(target);
-          }
-          if (!included(target)) {
+          if (!recordEventCandidate(target)) {
             continue;
           }
           if (target instanceof Rule rule && rule.getRuleClass().equals("test_suite")) {
@@ -476,17 +474,25 @@ public final class SkyWalkerRequest implements SkyKey {
     }
   }
 
-  private boolean included(Target target) {
+  private boolean recordEventCandidate(Target target) {
     boolean included = false;
-    for (SignedTargetPattern signed : patterns) {
+    ImmutableList.Builder<String> positivePatterns = ImmutableList.builder();
+    for (int i = 0; i < patterns.size(); i++) {
+      SignedTargetPattern signed = patterns.get(i);
       TargetPattern pattern = signed.pattern();
       if (matches(pattern, target)) {
         if (signed.sign() == Sign.NEGATIVE) {
           included = false;
         } else if (retainedByPositivePattern(pattern, target)) {
           included = true;
+          positivePatterns.add(rawPatterns.get(i));
         }
       }
+    }
+    ImmutableList<String> retainedPatterns = positivePatterns.build();
+    if (!retainedPatterns.isEmpty()) {
+      eventCandidates.add(
+          new EventCandidate(ThinTarget.fromTarget(target), included, retainedPatterns));
     }
     return included;
   }
@@ -510,33 +516,28 @@ public final class SkyWalkerRequest implements SkyKey {
   }
 
   private void postDiscoveryEvents(SkyFunction.Environment env, RepositoryMappingValue mapping) {
-    ImmutableList.Builder<Target> selected = ImmutableList.builder();
-    ImmutableList.Builder<Target> filtered = ImmutableList.builder();
+    ImmutableList.Builder<ThinTarget> selected = ImmutableList.builder();
+    ImmutableList.Builder<ThinTarget> filtered = ImmutableList.builder();
     ImmutableSetMultimap.Builder<String, Label> originalPatternsToLabels =
         ImmutableSetMultimap.builder();
-    for (Target target : eventCandidates) {
-      if (!included(target)) {
-        filtered.add(target);
+    for (EventCandidate candidate : eventCandidates) {
+      if (!candidate.included()) {
+        filtered.add(candidate.target());
         continue;
       }
-      selected.add(target);
-      for (int i = 0; i < patterns.size(); i++) {
-        SignedTargetPattern signed = patterns.get(i);
-        if (signed.sign() == Sign.POSITIVE
-            && matches(signed.pattern(), target)
-            && retainedByPositivePattern(signed.pattern(), target)) {
-          originalPatternsToLabels.put(rawPatterns.get(i), target.getLabel());
-        }
+      selected.add(candidate.target());
+      for (String positivePattern : candidate.positivePatterns()) {
+        originalPatternsToLabels.put(positivePattern, candidate.target().getLabel());
       }
     }
-    ImmutableList<Target> selectedTargets = selected.build();
+    ImmutableList<ThinTarget> selectedTargets = selected.build();
     // The standard events opt into replay, which would buffer them until this root completes.
     // This root is unique to the command: forward the actual event types once, as soon as discovery
     // finishes, even if admitted actions are still running. No loading barrier is introduced.
     env.getListener()
         .post(
             new DiscoveryEvents(
-                new TargetParsingCompleteEvent(
+                TargetParsingCompleteEvent.fromThinTargets(
                     selectedTargets,
                     filtered.build(),
                     ImmutableList.of(),
@@ -547,7 +548,7 @@ public final class SkyWalkerRequest implements SkyKey {
                     ImmutableMap.of()),
                 new LoadingPhaseCompleteEvent(
                     selectedTargets.stream()
-                        .map(Target::getLabel)
+                        .map(ThinTarget::getLabel)
                         .collect(ImmutableSet.toImmutableSet()),
                     ImmutableSet.of(),
                     mapping.repositoryMapping())));

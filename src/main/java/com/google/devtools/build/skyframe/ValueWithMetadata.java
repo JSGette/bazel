@@ -229,6 +229,19 @@ public abstract class ValueWithMetadata implements SkyValue {
     return value;
   }
 
+  /** Resolves a stored payload for synchronous graph inspection while preserving event metadata. */
+  @Nullable
+  public static SkyValue resolveReferences(@Nullable SkyValue value) {
+    SkyValue payload = justValue(value);
+    if (!(payload instanceof SkyValueReference reference)) {
+      return value;
+    }
+    SkyValue resolved = reference.readBlocking();
+    return value instanceof ValueWithMetadata
+        ? normal(resolved, getMaybeErrorInfo(value), getEvents(value))
+        : resolved;
+  }
+
   public static ValueWithMetadata wrapWithMetadata(SkyValue value) {
     if (value instanceof ValueWithMetadata valueWithMetadata) {
       return valueWithMetadata;

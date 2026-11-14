@@ -326,6 +326,34 @@ public abstract class RuleOrMacroInstance implements DependencyFilter.AttributeI
     return attrMetadata.index != null;
   }
 
+  /** Exact frozen representation for package-aware codecs; contains no rule or package owner. */
+  record FrozenAttributes(int[] indices, Object[] values, long[] explicitWords) {}
+
+  final FrozenAttributes snapshotFrozenAttributes() {
+    checkState(isFrozen(), "Cannot serialize mutable attributes");
+    return new FrozenAttributes(
+        attrMetadata.index.clone(), attrValues.clone(), attrMetadata.explicit.toLongArray());
+  }
+
+  /** Installs captured state without reading defaults, computing values, or compacting again. */
+  final void restoreFrozenAttributes(FrozenAttributes captured) {
+    checkState(!isFrozen(), "Attributes already frozen");
+    int count = getAttributeProvider().getAttributeCount();
+    checkState(captured.indices().length == captured.values().length, "Attribute length mismatch");
+    int previous = -1;
+    for (int index : captured.indices()) {
+      checkState(index > previous && index < count, "Invalid stored attribute index: %s", index);
+      previous = index;
+    }
+    for (Object value : captured.values()) {
+      checkNotNull(value, "Stored attribute value must not be null");
+    }
+    BitSet explicit = BitSet.valueOf(captured.explicitWords());
+    checkState(explicit.length() <= count, "Explicit attribute index exceeds schema");
+    attrValues = captured.values().clone();
+    attrMetadata = AttributeMetadata.frozen(captured.indices().clone(), explicit);
+  }
+
   /** Makes this rule or macro's attributes immutable and compacts their representation. */
   void freeze() {
     if (isFrozen()) {

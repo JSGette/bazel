@@ -23,6 +23,7 @@ import com.google.protobuf.CodedInputStream;
 import com.google.protobuf.CodedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
@@ -173,6 +174,24 @@ public class ObjectCodecs {
         outputCapacity,
         bufferSize,
         profileCollector);
+  }
+
+  /**
+   * Serializes with fresh per-call memoization to a caller-owned stream, which may enforce a hard
+   * encoded-byte limit. Does not close the stream or retain the serialized object after returning.
+   */
+  public void serializeMemoizedToStream(Object subject, OutputStream output, int bufferSize)
+      throws SerializationException {
+    if (bufferSize <= 0) {
+      throw new IllegalArgumentException("serialization buffer size must be positive");
+    }
+    MemoizingSerializationContext.serializeToStream(
+        getCodecRegistry(),
+        getDependencies(),
+        subject,
+        output,
+        bufferSize,
+        /* profileCollector= */ null);
   }
 
   /** Serializes {@code subject} using a {@link SharedValueSerializationContext}. */

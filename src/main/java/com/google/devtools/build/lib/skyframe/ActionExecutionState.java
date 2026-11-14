@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.skyframe.ActionExecutionValue.ActionTransfo
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyKey;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.DoNotCall;
 import java.util.concurrent.ConcurrentMap;
@@ -87,6 +88,26 @@ final class ActionExecutionState {
     return state.isDone();
   }
 
+  /** Exchanges only this primary action's exact completed generation; never changes doneness. */
+  synchronized boolean referenceCompletedValue(
+      ActionLookupData owner, ActionExecutionValue expected, SkyValueReference reference) {
+    if (!actionLookupData.equals(owner)) {
+      return false;
+    }
+    if (state instanceof Finished finished && finished.value == expected) {
+      state = new ReferencedFinished(reference);
+      return true;
+    }
+    return state instanceof ReferencedFinished finished && finished.reference == reference;
+  }
+
+  synchronized boolean referencesCompletedValue(
+      ActionLookupData owner, SkyValueReference reference) {
+    return actionLookupData.equals(owner)
+        && state instanceof ReferencedFinished finished
+        && finished.reference == reference;
+  }
+
   @Nullable
   ActionExecutionValue getResultOrDependOnFuture(
       SkyFunction.Environment env,
@@ -104,7 +125,7 @@ final class ActionExecutionState {
     // primary action is done, we simply return the done value. If this state is obsolete (e.g.
     // because the other node is rewinding), we restart. Otherwise we register a dependency on the
     // completionFuture and return null.
-    ActionExecutionValue result;
+    ActionStepOrResult completed;
     synchronized (this) {
       if (state == Obsolete.INSTANCE) {
         scheduleRestart(env);
@@ -130,7 +151,19 @@ final class ActionExecutionState {
         }
         return null;
       }
-      result = state.get();
+      completed = state;
+    }
+    // Resolving a stored result can register a future or a computation-scoped resident lease.
+    // Neither I/O nor environment callbacks run under the shared-action state monitor.
+    ActionExecutionValue result = completed.get(env);
+    if (result == null) {
+      return null;
+    }
+    synchronized (this) {
+      if (state == Obsolete.INSTANCE) {
+        scheduleRestart(env);
+        return null;
+      }
     }
     sharedActionCallback.actionCompleted();
 
@@ -178,7 +211,7 @@ final class ActionExecutionState {
             // This can happen if there was an error in a dep, but another dep was missing. The
             // Skyframe contract is that this SkyFunction should eagerly process that exception, so
             // that errors can be transformed in --nokeep_going mode.
-            ActionExecutionValue value = current.get();
+            ActionExecutionValue value = current.get(env);
             BugReport.sendBugReport(
                 new IllegalStateException(
                     actionLookupData + " returned " + value + " with values missing"));
@@ -199,7 +232,7 @@ final class ActionExecutionState {
       }
     }
     // We're done, return the value to the caller (or throw an exception).
-    return current.get();
+    return current.get(env);
   }
 
   /**
@@ -275,7 +308,8 @@ final class ActionExecutionState {
    * {@link ActionStep}, and implement {@link #run}. In order to represent a result, use {@link
    * #of}.
    */
-  sealed interface ActionStepOrResult permits ActionStep, Finished, Exceptional, Obsolete {
+  sealed interface ActionStepOrResult
+      permits ActionStep, Finished, ReferencedFinished, Exceptional, Obsolete {
     static ActionStepOrResult of(ActionExecutionValue value) {
       return new Finished(value);
     }
@@ -303,8 +337,9 @@ final class ActionExecutionState {
 
     /**
      * Returns true if and only if the underlying action is complete, i.e., it is legal to call
-     * {@link #get}. The return value of a single object must not change over time. Instead, call
-     * {@link ActionStepOrResult#of} to return a final result (or exception).
+     * {@link #get}. A completed result can be nonresident without becoming an unfinished action.
+     * The return value of a single object must not change over time. Instead, call {@link
+     * ActionStepOrResult#of} to return a final result (or exception).
      */
     boolean isDone();
 
@@ -317,10 +352,12 @@ final class ActionExecutionState {
         throws LostInputsActionExecutionException, InterruptedException;
 
     /**
-     * Returns the final value of the action or an exception to indicate that the action failed (or
-     * the process was interrupted). This must only be called if {@link #isDone} returns true.
+     * Returns the final value, or null after registering a hydration wait with {@code env}, or an
+     * exception indicating that the action failed (or the process was interrupted). This must only
+     * be called if {@link #isDone} returns true.
      */
-    ActionExecutionValue get() throws ActionExecutionException, InterruptedException;
+    @Nullable
+    ActionExecutionValue get(Environment env) throws ActionExecutionException, InterruptedException;
   }
 
   /**
@@ -338,7 +375,7 @@ final class ActionExecutionState {
     }
 
     @Override
-    public final ActionExecutionValue get() {
+    public final ActionExecutionValue get(Environment env) {
       throw new IllegalStateException();
     }
   }
@@ -365,8 +402,33 @@ final class ActionExecutionState {
     }
 
     @Override
-    public ActionExecutionValue get() {
+    public ActionExecutionValue get(Environment env) {
       return value;
+    }
+  }
+
+  /** A logically completed action sharing its value reference with the native graph node. */
+  private static final class ReferencedFinished implements ActionStepOrResult {
+    private final SkyValueReference reference;
+
+    ReferencedFinished(SkyValueReference reference) {
+      this.reference = Preconditions.checkNotNull(reference);
+    }
+
+    @Override
+    public boolean isDone() {
+      return true;
+    }
+
+    @Override
+    public ActionStepOrResult run(Environment env) {
+      throw new IllegalStateException();
+    }
+
+    @Override
+    @Nullable
+    public ActionExecutionValue get(Environment env) {
+      return (ActionExecutionValue) env.getValueFromReference(reference);
     }
   }
 
@@ -396,7 +458,8 @@ final class ActionExecutionState {
     }
 
     @Override
-    public ActionExecutionValue get() throws ActionExecutionException, InterruptedException {
+    public ActionExecutionValue get(Environment env)
+        throws ActionExecutionException, InterruptedException {
       if (e instanceof InterruptedException interruptedException) {
         throw interruptedException;
       }
@@ -422,7 +485,7 @@ final class ActionExecutionState {
     }
 
     @Override
-    public ActionExecutionValue get() {
+    public ActionExecutionValue get(Environment env) {
       throw new IllegalStateException();
     }
   }

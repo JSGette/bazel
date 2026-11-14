@@ -1,0 +1,92 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package com.google.devtools.build.skyframe;
+
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.io.IOException;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import javax.annotation.Nullable;
+
+/**
+ * A logically completed value whose immutable payload may reside outside the Java heap.
+ *
+ * <p>The native dependency graph remains the authority for invalidation. A reference is not an
+ * independently valid semantic cache hit. SkyFunctions must resolve references through their
+ * environment so that I/O waits suspend evaluation and resident leases cover the computation.
+ */
+public interface SkyValueReference extends SkyValue {
+  /** A pin on one decoded generation. Closing a lease must be idempotent. */
+  interface Lease extends AutoCloseable {
+    SkyValue value();
+
+    @Override
+    void close();
+  }
+
+  /** Returns a pin immediately, or null if hydration is required; never performs I/O. */
+  @Nullable
+  Lease acquireResident();
+
+  /**
+   * Starts or joins hydration. The future carries readiness only, not the decoded value, and
+   * cancellation of this view must not cancel I/O needed by another reader.
+   */
+  ListenableFuture<Void> requestResident();
+
+  /** Acknowledges publication into the native graph; this does not persist the graph's edges. */
+  void graphPublished(SkyKey key, Version version);
+
+  /**
+   * Compatibility path for synchronous graph inspection, outside a SkyFunction activation.
+   *
+   * <p>The returned immutable object is owned by the caller. The caller's retention is not covered
+   * by the reference's resident-byte accounting. Native dependency reads use the async path
+   * instead.
+   */
+  default SkyValue readBlocking() {
+    while (true) {
+      Lease lease = acquireResident();
+      if (lease != null) {
+        try (lease) {
+          return lease.value();
+        }
+      }
+      try {
+        Uninterruptibles.getUninterruptibly(requestResident());
+      } catch (ExecutionException e) {
+        throw new UnavailableException("Cannot restore a retained Skyframe value", e.getCause());
+      } catch (CancellationException e) {
+        throw new UnavailableException("Restoring a retained Skyframe value was cancelled", e);
+      }
+    }
+  }
+
+  /**
+   * A retained result could not be restored. Callers must never turn this into a false cache hit.
+   */
+  final class UnavailableException extends RuntimeException {
+    public UnavailableException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  /** Checked failure propagated through native evaluation when a retained result cannot be read. */
+  final class ReadFailureException extends IOException {
+    public ReadFailureException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+}

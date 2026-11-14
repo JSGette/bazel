@@ -193,7 +193,11 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
       version = graphVersion;
       this.value = value;
     }
-    return setStateFinishedAndReturnReverseDepsToSignal();
+    Set<SkyKey> reverseDepsToSignal = setStateFinishedAndReturnReverseDepsToSignal();
+    if (ValueWithMetadata.justValue(this.value) instanceof SkyValueReference reference) {
+      reference.graphPublished(getKey(), getVersion());
+    }
+    return reverseDepsToSignal;
   }
 
   @Override
@@ -358,7 +362,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
 
     if (isDone()) {
       if (dirtyType == DirtyType.REWIND && getErrorInfo() != null) {
-        if (getValue() != null) {
+        if (ValueWithMetadata.justValue(value) != null) {
           BugReport.sendNonFatalBugReport(
               new IllegalStateException(
                   "Skipped rewinding node that has both a value and an error: " + getKey()));
@@ -526,6 +530,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
     checkState(isDone(), this);
     this.directDeps = GroupedDeps.EMPTY_COMPRESSED;
   }
+
   /** Flushes pending reverse dep operations, which potentially saves memory. */
   public final synchronized void consolidateReverseDeps() {
 

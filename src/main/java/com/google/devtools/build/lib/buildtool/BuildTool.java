@@ -262,6 +262,21 @@ public class BuildTool {
       env.throwPendingException();
 
       initializeOutputFilter(request);
+      env.getSkyframeExecutor().suspendSkyWalkerActionValuePaging();
+
+      if (request.getBuildOptions().getSkyWalkerPageActionValues()
+          && !request.getBuildOptions().getSkyWalker()) {
+        throw new OptionsParsingException(
+            "--experimental_skywalker_page_action_values requires --experimental_skywalker");
+      }
+      long actionPayloadTarget = request.getBuildOptions().getSkyWalkerActionPayloadTargetBytes();
+      if (actionPayloadTarget < 0
+          || (actionPayloadTarget != Long.MAX_VALUE
+              && !request.getBuildOptions().getSkyWalkerPageActionValues())) {
+        throw new OptionsParsingException(
+            "--experimental_skywalker_action_payload_target_bytes must be nonnegative and"
+                + " requires --experimental_skywalker_page_action_values");
+      }
 
       TargetPatternPhaseValue targetPatternPhaseValue;
       if (request.getBuildOptions().getSkyWalker()) {
@@ -303,6 +318,24 @@ public class BuildTool {
                   request.getBuildOptions().getSkyWalkerTrace(),
                   request.getLoadingOptions().getBuildManualTests());
           env.getSkyframeExecutor().setSkyWalkerRequest(skyWalkerRequest);
+          try {
+            env.getSkyframeExecutor()
+                .configureSkyWalkerActionValuePaging(
+                    request.getBuildOptions().getSkyWalkerPageActionValues(),
+                    env.getCommandId().toString(),
+                    actionPayloadTarget);
+          } catch (IOException e) {
+            String message = "Cannot open the SkyWalker action payload store: " + e.getMessage();
+            throw new BuildFailedException(
+                message,
+                DetailedExitCode.of(
+                    FailureDetail.newBuilder()
+                        .setMessage(message)
+                        .setExecution(
+                            FailureDetails.Execution.newBuilder()
+                                .setCode(FailureDetails.Execution.Code.FILE_WRITE_IO_EXCEPTION))
+                        .build()));
+          }
           targetPatternPhaseValue = skyWalkerRequest.loadingResult();
         } catch (IllegalArgumentException e) {
           throw new OptionsParsingException(e.getMessage(), e);
@@ -466,6 +499,7 @@ public class BuildTool {
       catastrophe = true;
       throw e;
     } finally {
+      env.getSkyframeExecutor().finishSkyWalkerActionValuePaging(env.getReporter());
       // The command root carries a traversal cursor and must never be reused by another command.
       SkyWalkerRequest skyWalkerRequest = env.getSkyframeExecutor().getSkyWalkerRequest();
       env.getSkyframeExecutor().setSkyWalkerRequest(null);

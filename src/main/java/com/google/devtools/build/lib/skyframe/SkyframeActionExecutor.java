@@ -123,6 +123,8 @@ import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.XattrProvider;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyKey;
+import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.common.options.OptionsProvider;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -135,6 +137,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -218,6 +221,10 @@ public final class SkyframeActionExecutor {
   // In both cases, we store the already-computed ActionExecutionValue to avoid having to compute it
   // again.
   private ConcurrentMap<OwnerlessArtifactWrapper, ActionExecutionState> buildActionMap;
+
+  @Nullable
+  private volatile BiFunction<ActionLookupData, ActionExecutionValue, SkyValueReference>
+      completedActionValueFactory;
 
   // We also keep track of actions which were rewound this build, possibly from a
   // previously-completed state. When re-evaluated, these actions should not emit progress events,
@@ -410,6 +417,42 @@ public final class SkyframeActionExecutor {
     this.actionLogBufferPathGenerator = actionLogBufferPathGenerator;
   }
 
+  /** Installs a nonblocking, command-scoped factory; null preserves ordinary result ownership. */
+  public void setCompletedActionValueFactory(
+      @Nullable BiFunction<ActionLookupData, ActionExecutionValue, SkyValueReference> factory) {
+    completedActionValueFactory = factory;
+  }
+
+  SkyValue referenceCompletedActionValue(
+      ActionLookupData key, Action action, ActionExecutionValue value) {
+    var factory = completedActionValueFactory;
+    if (factory == null) {
+      return value;
+    }
+    SkyValueReference reference = factory.apply(key, value);
+    if (reference == null) {
+      return value;
+    }
+    // The shared-action state owns the primary action's result. A different shared owner's
+    // transformed result must never replace it. Local action-cache hits may have no state at all.
+    ActionExecutionState execution = probeActionExecution(action);
+    if (execution != null) {
+      execution.referenceCompletedValue(key, value, reference);
+    }
+    // Return the same reference to native node publication. The factory must not allow eviction
+    // before that publication is acknowledged; preparing a reference does not finish a graph node.
+    return reference;
+  }
+
+  /** Test-only ownership check while execution is active; never used for admission or eviction. */
+  public boolean referencesCompletedActionValueForTesting(
+      ActionLookupData owner, SkyValueReference reference) {
+    var states = buildActionMap;
+    return states != null
+        && states.values().stream()
+            .anyMatch(state -> state.referencesCompletedValue(owner, reference));
+  }
+
   public void setClientEnv(Map<String, String> clientEnv) {
     // Copy once here, instead of on every construction of ActionExecutionContext.
     this.clientEnv = ImmutableMap.copyOf(clientEnv);
@@ -528,6 +571,7 @@ public final class SkyframeActionExecutor {
     this.progressSuppressingEventHandler = null;
     this.outputService = null;
     this.buildActionMap = null;
+    this.completedActionValueFactory = null;
     this.rewoundActions = null;
     this.actionsWithLostOutputs = null;
     this.actionCacheChecker = null;

@@ -981,7 +981,17 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
         module.blazeShutdown();
       }
     } finally {
-      DebugLoggerConfigurator.flushServerLog();
+      try {
+        if (workspace != null) {
+          try {
+            workspace.getSkyframeExecutor().closeSkyWalkerActionValuePaging();
+          } catch (IOException e) {
+            logger.atWarning().withCause(e).log("Could not close SkyWalker action payload storage");
+          }
+        }
+      } finally {
+        DebugLoggerConfigurator.flushServerLog();
+      }
     }
   }
 
@@ -2141,9 +2151,7 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
     Path workspaceDir = workspace.getWorkspace();
     if (symlinkPrefix != null && workspaceDir != null) {
       OutputDirectoryLinksUtils.removeOutputDirectoryLinks(
-          workspaceDir,
-          event -> logger.atWarning().log("%s", event.getMessage()),
-          symlinkPrefix);
+          workspaceDir, event -> logger.atWarning().log("%s", event.getMessage()), symlinkPrefix);
     }
 
     boolean isWindows = OS.getCurrent() == OS.WINDOWS;

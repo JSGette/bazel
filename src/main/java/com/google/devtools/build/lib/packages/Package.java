@@ -200,6 +200,48 @@ public class Package extends Packageoid {
     super(metadata, declarations);
   }
 
+  /**
+   * Incomplete owner used only by the strict native package codec to close target backreferences.
+   */
+  static Package newForNativeDeserialization(Metadata metadata, Declarations declarations) {
+    return new Package(metadata, declarations);
+  }
+
+  /**
+   * Publishes an already reconstructed, macro-free closure without running builder finish logic.
+   */
+  void finishNativeDeserialization(
+      ImmutableList<Target> restoredTargets,
+      long steps,
+      long overhead,
+      boolean fullMacroInformation) {
+    checkState(targets == null, "Package already initialized");
+    checkArgument(steps >= 0 && overhead >= PACKAGE_OVERHEAD_UNSET, "Invalid package accounting");
+    String previous = null;
+    for (Target target : restoredTargets) {
+      checkArgument(target.getPackageoid() == this, "Target belongs to another package");
+      checkArgument(
+          previous == null || previous.compareTo(target.getName()) < 0,
+          "Target names must be unique and sorted");
+      previous = target.getName();
+    }
+    targets = restoredTargets;
+    Target restoredBuildFile = getTargetOrNull(metadata.buildFileLabel().getName());
+    checkArgument(restoredBuildFile instanceof InputFile, "Missing BUILD input target");
+    buildFile = (InputFile) restoredBuildFile;
+    computationSteps = steps;
+    packageOverhead = overhead;
+    macros = ImmutableSortedMap.of();
+    macroNamespaceViolatingTargets = ImmutableMap.of();
+    // Preserve the loaded package's API availability even though this envelope excludes macros.
+    targetsToDeclaringMacro = fullMacroInformation ? ImmutableMap.of() : null;
+    targetsToDeclaringPackage = fullMacroInformation ? null : ImmutableMap.of();
+  }
+
+  boolean hasFullMacroInformationForSerialization() {
+    return targetsToDeclaringMacro != null;
+  }
+
   // ==== General package metadata accessors ====
 
   /**

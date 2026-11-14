@@ -62,6 +62,9 @@ public class NonIncrementalInMemoryNodeEntry
     this.value = value;
     ImmutableSet<SkyKey> reverseDepsToSignal = dirtyBuildingState.getReverseDeps(this);
     dirtyBuildingState = null;
+    if (ValueWithMetadata.justValue(value) instanceof SkyValueReference reference) {
+      reference.graphPublished(getKey(), getVersion());
+    }
     return reverseDepsToSignal;
   }
 
@@ -149,7 +152,7 @@ public class NonIncrementalInMemoryNodeEntry
       return null; // Tolerate concurrent requests to rewind.
     }
     if (getErrorInfo() != null) {
-      if (getValue() != null) {
+      if (ValueWithMetadata.justValue(value) != null) {
         BugReport.sendNonFatalBugReport(
             new IllegalStateException(
                 "Skipped rewinding node that has both a value and an error: " + getKey()));

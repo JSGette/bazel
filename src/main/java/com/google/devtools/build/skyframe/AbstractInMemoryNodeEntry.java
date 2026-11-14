@@ -121,14 +121,25 @@ abstract class AbstractInMemoryNodeEntry<D extends DirtyBuildingState>
 
   @Override
   @Nullable
-  public final synchronized SkyValue getValue() {
-    checkState(isDone(), "no value until done. ValueEntry: %s", this);
-    return ValueWithMetadata.justValue(value);
+  public final SkyValue getValue() {
+    SkyValue completed;
+    synchronized (this) {
+      checkState(isDone(), "no value until done. ValueEntry: %s", this);
+      completed = value;
+    }
+    // Compatibility readers may wait for storage, but must not hold the graph entry monitor.
+    return ValueWithMetadata.justValue(ValueWithMetadata.resolveReferences(completed));
   }
 
   @Override
   @Nullable
   public final SkyValue getValueMaybeWithMetadata() {
+    return ValueWithMetadata.resolveReferences(value);
+  }
+
+  @Override
+  @Nullable
+  public final SkyValue getValueMaybeWithMetadataNonBlocking() {
     return value;
   }
 
@@ -152,7 +163,9 @@ abstract class AbstractInMemoryNodeEntry<D extends DirtyBuildingState>
       }
     }
 
-    return lastBuildValue != null ? ValueWithMetadata.justValue(lastBuildValue) : null;
+    return lastBuildValue != null
+        ? ValueWithMetadata.justValue(ValueWithMetadata.resolveReferences(lastBuildValue))
+        : null;
   }
 
   @Override

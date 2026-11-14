@@ -18,6 +18,7 @@ import com.google.devtools.build.skyframe.GroupedDeps;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import com.google.devtools.build.skyframe.Version;
 import java.util.Set;
@@ -132,6 +133,12 @@ final class ProgressEventSuppressingEnvironment implements SkyFunction.Environme
   @Override
   public void dependOnFuture(ListenableFuture<?> future) {
     delegate.dependOnFuture(future);
+  }
+
+  @Override
+  @Nullable
+  public SkyValue getValueFromReference(SkyValueReference reference) {
+    return delegate.getValueFromReference(reference);
   }
 
   @Override

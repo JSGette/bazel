@@ -46,6 +46,10 @@ public interface InMemoryNodeEntry extends NodeEntry {
 
   @Override // Remove InterruptedException.
   @Nullable
+  SkyValue getValueMaybeWithMetadataNonBlocking();
+
+  @Override // Remove InterruptedException.
+  @Nullable
   SkyValue toValue();
 
   @Override // Remove InterruptedException.

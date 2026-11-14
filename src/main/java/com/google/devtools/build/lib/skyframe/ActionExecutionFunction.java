@@ -208,6 +208,10 @@ public class ActionExecutionFunction implements SkyFunction {
         SkyValueRetrieverUtils.tryUploadAsync(
             remoteCachingDependencies, actionLookupData, result, env);
       }
+      if (result instanceof ActionExecutionValue actionValue) {
+        return skyframeActionExecutor.referenceCompletedActionValue(
+            actionLookupData, action, actionValue);
+      }
       return result;
     } catch (ActionExecutionFunctionException e) {
       skyframeActionExecutor.recordExecutionError();

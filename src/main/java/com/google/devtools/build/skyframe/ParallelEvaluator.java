@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.concurrent.QuiescingExecutor;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadCompatible;
@@ -44,6 +45,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
@@ -101,7 +104,8 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       return;
     }
     Preconditions.checkState(entry.isDone(), entry);
-    SkyValue value = entry.getValue();
+    SkyValue valueMaybeWithMetadata = getRootValueMaybeWithMetadata(entry);
+    SkyValue value = ValueWithMetadata.justValue(valueMaybeWithMetadata);
     Version valueVersion = entry.getVersion();
     Preconditions.checkState(
         valueVersion.atMost(evaluatorContext.getGraphVersion()),
@@ -110,7 +114,6 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         evaluatorContext.getGraphVersion());
 
     ErrorInfo error = null;
-    SkyValue valueMaybeWithMetadata = entry.getValueMaybeWithMetadata();
     if (valueMaybeWithMetadata != null) {
       replay(ValueWithMetadata.getEvents(valueMaybeWithMetadata));
       error = ValueWithMetadata.getMaybeErrorInfo(valueMaybeWithMetadata);
@@ -338,7 +341,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
             "Current key %s has to be a top-level key: %s",
             errorKey,
             rootValues);
-        SkyValue valueMaybeWithMetadata = errorEntry.getValueMaybeWithMetadata();
+        SkyValue valueMaybeWithMetadata = errorEntry.getValueMaybeWithMetadataNonBlocking();
         if (valueMaybeWithMetadata != null) {
           replay(ValueWithMetadata.getEvents(valueMaybeWithMetadata));
         }
@@ -403,7 +406,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
             // If this value's child was bubbled up to, it did not signal this value, and so we must
             // manually make it ready to build.
             parentEntry.signalDep(evaluatorContext.getGraphVersion(), errorKey);
-            // Fall through to NEEDS_REBUILDING, since state is now NEEDS_REBUILDING.
+          // Fall through to NEEDS_REBUILDING, since state is now NEEDS_REBUILDING.
           case NEEDS_REBUILDING:
             maybeMarkRebuilding(parentEntry);
             break;
@@ -428,6 +431,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         // This build is only to check if the parent node can give us a better error. We don't
         // care about a return value.
         skyFunction.compute(parent, env);
+        env.throwIfReferenceUnavailable();
         completedRun = true;
       } catch (InterruptedException interruptedException) {
         logger.atInfo().withCause(interruptedException).log("Interrupted during %s eval", parent);
@@ -441,9 +445,9 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         ReifiedSkyFunctionException reifiedBuilderException =
             new ReifiedSkyFunctionException(builderException);
         error =
-            ErrorInfo.fromException(reifiedBuilderException, /*isTransitivelyTransient=*/ false);
+            ErrorInfo.fromException(reifiedBuilderException, /* isTransitivelyTransient= */ false);
         NestedSet<Reportable> events =
-            env.reportEventsAndGetEventsToStore(parentEntry, /*expectDoneDeps=*/ false);
+            env.reportEventsAndGetEventsToStore(parentEntry, /* expectDoneDeps= */ false);
         ValueWithMetadata valueWithMetadata =
             ValueWithMetadata.error(
                 ErrorInfo.fromChildErrors(errorKey, ImmutableSet.of(error)), events);
@@ -459,6 +463,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         }
         throw e;
       } finally {
+        env.doneBuilding();
         // Clear interrupted status. We're not listening to interrupts here.
         Thread.interrupted();
       }
@@ -483,7 +488,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       }
       // Builder didn't throw its own exception, so just propagate this one up.
       NestedSet<Reportable> events =
-          env.reportEventsAndGetEventsToStore(parentEntry, /*expectDoneDeps=*/ false);
+          env.reportEventsAndGetEventsToStore(parentEntry, /* expectDoneDeps= */ false);
       ValueWithMetadata valueWithMetadata =
           ValueWithMetadata.error(
               ErrorInfo.fromChildErrors(errorKey, ImmutableSet.of(error)), events);
@@ -598,7 +603,59 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
     if (value != null) {
       return value;
     }
-    return isDoneForBuild(entry) ? entry.getValueMaybeWithMetadata() : null;
+    return isDoneForBuild(entry) ? getRootValueMaybeWithMetadata(entry) : null;
+  }
+
+  /**
+   * Reads an already-done root on the evaluator's calling thread. Unlike dependency reads, this
+   * path does not have a SkyFunction activation to suspend; waiting must remain interruptible. A
+   * storage failure belongs in the returned evaluation result without changing native doneness.
+   */
+  @Nullable
+  private static SkyValue getRootValueMaybeWithMetadata(NodeEntry entry)
+      throws InterruptedException {
+    SkyValue value = entry.getValueMaybeWithMetadataNonBlocking();
+    if (!(ValueWithMetadata.justValue(value) instanceof SkyValueReference reference)) {
+      return value;
+    }
+    try {
+      while (true) {
+        SkyValueReference.Lease lease = reference.acquireResident();
+        if (lease != null) {
+          try (lease) {
+            return value instanceof ValueWithMetadata
+                ? ValueWithMetadata.normal(
+                    lease.value(),
+                    ValueWithMetadata.getMaybeErrorInfo(value),
+                    ValueWithMetadata.getEvents(value))
+                : lease.value();
+          }
+        }
+        ListenableFuture<Void> ready = reference.requestResident();
+        try {
+          ready.get();
+        } catch (InterruptedException e) {
+          // This is only the caller's view. Other readers must retain their shared I/O operation.
+          ready.cancel(false);
+          throw e;
+        }
+      }
+    } catch (ExecutionException
+        | CancellationException
+        | SkyValueReference.UnavailableException e) {
+      SkyValueReference.UnavailableException unavailable =
+          e instanceof SkyValueReference.UnavailableException failure
+              ? failure
+              : new SkyValueReference.UnavailableException(
+                  "Cannot restore a retained Skyframe value",
+                  e instanceof ExecutionException ? e.getCause() : e);
+      ErrorInfo error =
+          ErrorInfo.fromException(
+              new ReifiedSkyFunctionException(
+                  new SkyFunctionEnvironment.ReferenceReadException(unavailable)),
+              /* isTransitivelyTransient= */ false);
+      return ValueWithMetadata.error(error, ValueWithMetadata.getEvents(value));
+    }
   }
 
   static void injectValues(
@@ -667,11 +724,11 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       }
       // Note that the 'catastrophe' parameter doesn't really matter here (it's only used for
       // checking).
-      return constructResult(skyKeySet, null, /*catastrophe=*/ false);
+      return constructResult(skyKeySet, null, /* catastrophe= */ false);
     }
 
     Set<SkyKey> cachedErrorKeys = new HashSet<>();
-      for (SkyKey skyKey : skyKeySet) {
+    for (SkyKey skyKey : skyKeySet) {
       if (!evaluatorContext.keepGoing(skyKey)) {
 
         NodeEntry entry = graph.get(null, Reason.PRE_OR_POST_EVALUATION, skyKey);
@@ -685,12 +742,12 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       }
     }
 
-      // Errors, even cached ones, should halt evaluations not in keepGoing mode.
-      if (!cachedErrorKeys.isEmpty()) {
-        // Note that the 'catastrophe' parameter doesn't really matter here (it's only used for
-        // checking).
-        return constructResult(cachedErrorKeys, null, /*catastrophe=*/ false);
-      }
+    // Errors, even cached ones, should halt evaluations not in keepGoing mode.
+    if (!cachedErrorKeys.isEmpty()) {
+      // Note that the 'catastrophe' parameter doesn't really matter here (it's only used for
+      // checking).
+      return constructResult(cachedErrorKeys, null, /* catastrophe= */ false);
+    }
 
     unnecessaryTemporaryStateDropperReceiver.onEvaluationStarted(
         () -> evaluatorContext.stateCache().invalidateAll());
@@ -701,6 +758,4 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       unnecessaryTemporaryStateDropperReceiver.onEvaluationFinished();
     }
   }
-
-
 }

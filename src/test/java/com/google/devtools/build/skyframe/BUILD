@@ -106,6 +106,13 @@ java_test(
 )
 
 java_test(
+    name = "SkyValueReferenceTest",
+    size = "small",
+    test_class = "com.google.devtools.build.skyframe.SkyValueReferenceTest",
+    runtime_deps = [":skyframe_tests"],
+)
+
+java_test(
     name = "SkyframeEvictionTest",
     size = "small",
     tags = ["cpu:4"],  # Have some real CPUs to better suss out concurrency bugs

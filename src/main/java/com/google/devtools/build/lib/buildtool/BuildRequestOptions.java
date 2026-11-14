@@ -581,6 +581,30 @@ public abstract class BuildRequestOptions extends OptionsBase {
       help = "Emit SkyWalker causal progress events as JSON info messages.")
   public abstract boolean getSkyWalkerTrace();
 
+  @Option(
+      name = "experimental_skywalker_page_action_values",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Persist supported local action-result payloads for eviction and reload."
+              + " Requires SkyWalker; does not bound or persist the whole native graph.")
+  public abstract boolean getSkyWalkerPageActionValues();
+
+  @Option(
+      name = "experimental_skywalker_action_payload_target_bytes",
+      defaultValue = "9223372036854775807",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Soft target for the encoded weight of resident supported action payloads."
+              + " Requires action-value paging. Active readers, hydration handoff and pending"
+              + " publication may exceed it; decoded heap and graph state are not measured."
+              + " Zero evicts every eligible payload; the default disables automatic eviction.")
+  public abstract long getSkyWalkerActionPayloadTargetBytes();
+
   /** Converter for filesystem value checker threads. */
   public static class ThreadConverter extends ResourceConverter.IntegerConverter {
     public ThreadConverter() {

@@ -21,6 +21,7 @@ SKYFRAME_OBJECT_SRCS = [
     "SkyFunctionName.java",
     "SkyKey.java",
     "SkyValue.java",
+    "SkyValueReference.java",
 ]
 
 VERSION_SRCS = [

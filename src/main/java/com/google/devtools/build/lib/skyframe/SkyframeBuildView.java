@@ -924,6 +924,10 @@ public final class SkyframeBuildView {
         // The streaming root is not one of the fixed root kinds accepted by the legacy error
         // processor. Preserve a dependency's detailed failure where available.
         Exception cause = mainEvaluationResult.getError().getException();
+        if (cause
+            instanceof com.google.devtools.build.skyframe.SkyValueReference.ReadFailureException) {
+          SkyframeErrorProcessor.rethrow(cause, bugReporter, mainEvaluationResult);
+        }
         if (cause instanceof DetailedException detailed) {
           throw new BuildFailedException(cause.getMessage(), detailed.getDetailedExitCode());
         }

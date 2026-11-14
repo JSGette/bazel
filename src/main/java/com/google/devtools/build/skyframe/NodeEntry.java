@@ -286,6 +286,17 @@ public interface NodeEntry {
   SkyValue getValueMaybeWithMetadata() throws InterruptedException;
 
   /**
+   * Returns the completed representation without hydrating a {@link SkyValueReference} payload.
+   * Native dependency readers use this method and resolve references through their environment.
+   * Metadata remains available even when the payload is not resident.
+   */
+  @ThreadSafe
+  @Nullable
+  default SkyValue getValueMaybeWithMetadataNonBlocking() throws InterruptedException {
+    return getValueMaybeWithMetadata();
+  }
+
+  /**
    * Returns the last known value of this node, even if it was {@linkplain #markDirty marked dirty}.
    *
    * <p>If this node {@link #isDone}, this is equivalent to {@link #getValue}. Unlike {@link

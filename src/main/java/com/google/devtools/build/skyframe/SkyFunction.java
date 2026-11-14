@@ -438,6 +438,16 @@ public interface SkyFunction {
     void dependOnFuture(ListenableFuture<?> future);
 
     /**
+     * Resolves a completed value reference, suspending on hydration and pinning a resident value
+     * through this computation. Non-native environment implementations retain the synchronous
+     * compatibility behavior; forwarding environments should delegate to their underlying owner.
+     */
+    @Nullable
+    default SkyValue getValueFromReference(SkyValueReference reference) {
+      return reference.readBlocking();
+    }
+
+    /**
      * Returns a {@link QuiescingExecutor} object so that {@link SkyFunction#compute} can dispatch
      * some work to other parallel threads.
      *

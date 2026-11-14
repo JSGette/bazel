@@ -213,14 +213,24 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   }
 
   @Override
+  public final void delete(Predicate<SkyKey> deletePredicate) {
+    // Key-only cleanup must also work when a retained payload is cold or unreadable.
+    markForDeletion(e -> e.isDirty() || deletePredicate.test(e.getKey()));
+  }
+
+  @Override
   public final void delete(BiPredicate<SkyKey, SkyValue> deletePredicate) {
+    markForDeletion(e -> e.isDirty() || deletePredicate.test(e.getKey(), e.getValue()));
+  }
+
+  private void markForDeletion(Predicate<InMemoryNodeEntry> deletePredicate) {
     try (AutoProfiler ignored =
         GoogleAutoProfilerUtils.logged("deletion marking", MIN_TIME_TO_LOG_DELETION)) {
       Set<SkyKey> toDelete = Sets.newConcurrentHashSet();
       getInMemoryGraph()
           .parallelForEach(
               e -> {
-                if (e.isDirty() || deletePredicate.test(e.getKey(), e.getValue())) {
+                if (deletePredicate.test(e)) {
                   toDelete.add(e.getKey());
                 }
               });

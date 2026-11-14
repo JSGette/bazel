@@ -345,7 +345,8 @@ abstract class AbstractParallelEvaluator {
           entriesToCheck = graph.getBatch(skyKey, Reason.OTHER, directDepsToCheck);
           for (SkyKey keyToCheck : directDepsToCheck) {
             NodeEntry nodeEntryToCheck = entriesToCheck.get(keyToCheck);
-            SkyValue valueMaybeWithMetadata = nodeEntryToCheck.getValueMaybeWithMetadata();
+            SkyValue valueMaybeWithMetadata =
+                nodeEntryToCheck.getValueMaybeWithMetadataNonBlocking();
             if (valueMaybeWithMetadata == null) {
               continue;
             }
@@ -546,6 +547,7 @@ abstract class AbstractParallelEvaluator {
           try {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMPUTE);
             value = skyFunction.compute(skyKey, env);
+            env.throwIfReferenceUnavailable();
           } finally {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMPUTE);
           }
@@ -561,7 +563,9 @@ abstract class AbstractParallelEvaluator {
           // SkyFunction, so we can have a definitive error and definitive graph structure, thus
           // avoiding non-determinism. It's completely reasonable for SkyFunctions to throw eagerly
           // because they do not know if they are in keep-going mode.
-          if (!evaluatorContext.keepGoing(skyKey) || !env.valuesMissing()) {
+          if (!evaluatorContext.keepGoing(skyKey)
+              || !env.valuesMissing()
+              || builderException instanceof SkyFunctionEnvironment.ReferenceReadException) {
             if (nodeEntry.hasUnsignaledDeps()) {
               // This is a partial reevaluation. It is not safe to set the error because a dep may
               // yet signal this node. We return (without preventing new evaluations) so that any

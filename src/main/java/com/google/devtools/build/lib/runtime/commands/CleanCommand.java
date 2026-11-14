@@ -210,6 +210,16 @@ public final class CleanCommand implements BlazeCommand {
 
     DigestUtils.clearCache();
 
+    if (expunge) {
+      try {
+        // Discard native graph references before closing SQLite, and close before deleting its
+        // directory. If retirement fails, leave the output base intact with an empty live graph.
+        env.getSkyframeExecutor().closeSkyWalkerActionValuePaging();
+      } catch (IOException e) {
+        throw new CleanException(Code.ACTION_CACHE_CLEAN_FAILURE, e);
+      }
+    }
+
     if (expunge && !async) {
       logger.atInfo().log("Expunging...");
       runtime.prepareForAbruptShutdown();
@@ -273,9 +283,7 @@ public final class CleanCommand implements BlazeCommand {
     }
     // remove convenience links
     OutputDirectoryLinksUtils.removeOutputDirectoryLinks(
-        env.getWorkspace(),
-        env.getReporter(),
-        symlinkPrefix);
+        env.getWorkspace(), env.getReporter(), symlinkPrefix);
 
     // shutdown on expunge cleans
     if (expunge) {

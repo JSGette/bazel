@@ -74,6 +74,7 @@ import com.google.devtools.build.skyframe.ErrorInfo;
 import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference.ReadFailureException;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -682,6 +683,10 @@ public final class SkyframeErrorProcessor {
 
   private static DetailedExitCode getExecutionDetailedExitCodeFromCause(
       EvaluationResult<? extends SkyValue> result, Exception cause, BugReporter bugReporter) {
+    if (cause instanceof ReadFailureException) {
+      return createDetailedExecutionExitCode(
+          cause.getMessage(), Execution.Code.ACTION_INPUT_READ_IO_EXCEPTION);
+    }
     DetailedExitCode executionDetailedExitCode = DetailedException.getDetailedExitCode(cause);
     if (executionDetailedExitCode == null) {
       executionDetailedExitCode =
@@ -895,6 +900,7 @@ public final class SkyframeErrorProcessor {
 
   private static boolean isExecutionException(@Nullable Throwable cause) {
     return cause instanceof ActionExecutionException
+        || cause instanceof ReadFailureException
         || cause instanceof InputFileErrorException
         || cause instanceof TestExecException
         // Refer to UnusedInputsFailureIntegrationTest#incrementalFailureOnUnusedInput.
@@ -911,6 +917,14 @@ public final class SkyframeErrorProcessor {
       Throwable cause, BugReporter bugReporter, EvaluationResult<?> resultForDebugging)
       throws BuildFailedException, TestExecException {
     Throwables.throwIfUnchecked(cause);
+    if (cause instanceof ReadFailureException) {
+      throw new BuildFailedException(
+          cause.getMessage(),
+          /* catastrophic= */ true,
+          /* errorAlreadyShown= */ false,
+          createDetailedExecutionExitCode(
+              cause.getMessage(), Execution.Code.ACTION_INPUT_READ_IO_EXCEPTION));
+    }
     Throwable innerCause = cause.getCause();
     if (innerCause instanceof TestExecException testExecException) {
       throw testExecException;

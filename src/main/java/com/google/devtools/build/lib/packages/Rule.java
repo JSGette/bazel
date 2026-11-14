@@ -119,6 +119,21 @@ public class Rule extends RuleOrMacroInstance implements Target {
     this.interiorCallStack = interiorCallStack;
   }
 
+  /** Restores captured output objects without invoking an implicit-output function or mapper. */
+  void restoreOutputFiles(ImmutableList<OutputFile> outputs) {
+    checkState(outputFiles == null, "Outputs already initialized");
+    for (OutputFile output : outputs) {
+      checkState(output.getGeneratingRule() == this, "Output belongs to another rule");
+    }
+    outputFiles =
+        switch (outputs.size()) {
+          case 0 -> NO_OUTPUTS;
+          case 1 -> outputs.get(0);
+          case 2 -> new OutputFilePair(outputs.get(0), outputs.get(1));
+          default -> outputs.toArray(OutputFile[]::new);
+        };
+  }
+
   @Override
   public Packageoid getPackageoid() {
     return pkg;
@@ -216,7 +231,6 @@ public class Rule extends RuleOrMacroInstance implements Target {
     // to this instance!
     return AbstractAttributeMapper.isConfigurable(this, attributeName);
   }
-
 
   /**
    * Constructs and returns an immutable list containing all the declared output files of this rule.

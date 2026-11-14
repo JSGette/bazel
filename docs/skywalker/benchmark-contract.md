@@ -59,6 +59,25 @@ The final primary memory gate uses a dedicated build-control cgroup including an
 
 Performance mode returns HOLD without executing commands if foreign Bazel servers exist, host memory/disk are below guard, binary pins/sample registration are missing, or the current process is not alone in the explicitly configured dedicated cgroup. Idle foreign servers are conservatively treated as contention. It does not obtain cgroup privileges automatically. Functional mode permits a contended host and retains every reason performance remains ineligible.
 
+### Explicit-launch cgroup component
+
+`scripts/skywalker/cgroup_accounting.py` and `cgroup_launch.c` provide a separate Linux component runner. They are not integrated into `benchmark.py` and do not qualify its existing process-polling metrics. The caller supplies an already delegated parent with CPU and memory enabled. The runner creates one unique `skywalker-cg-<nonce>` child containing `control` and `actions` siblings, enables only available controllers inside that new child, and never changes the parent or global controller settings. Cleanup verifies the created directory identities, refuses unexpected subtrees or populated removal, and confines timeout termination to the owned cohort's `cgroup.kill`.
+
+The native launcher uses `clone3(CLONE_INTO_CGROUP)` so the payload starts in its selected leaf and descendants inherit membership. There is no post-launch PID migration fallback. The parent launcher and Python observer are outside the cohort; their resource cost is explicitly excluded from these **component** counters. A controller payload can invoke the launcher to create an action directly in its sibling, keeping that inner launcher's overhead in control. Neither mechanism establishes that every real Bazel action uses this boundary.
+
+Cross-subtree placement also requires permission at the common ancestor. On the current WSL host, an unprivileged observer in `/init.scope` cannot launch into the delegated subtree: the recorded run fails with EACCES before payload execution. The approved component qualification used privileged outer orchestration while restricting mutations to unique descendants of `/sys/fs/cgroup/skywalker-20261114`. This does not justify broadening root cgroup permissions or running actual build workloads privileged. A future unprivileged protocol must start its observer inside the delegated hierarchy or use a narrowly scoped launcher service.
+
+The standalone command records before/after snapshots and cumulative CPU/PSI deltas for each leaf and the whole cohort. It also retains `memory.current`, lifetime `memory.peak`, `memory.stat`, memory events/swap, limits, controller availability and I/O counters when exposed. Capture timestamps bracket each set of file reads; these are not atomic cross-file or cross-group snapshots. Do not subtract memory peaks, sum sibling peaks, treat an endpoint `memory.stat` breakdown as the breakdown at peak, or add PSS to charged memory. Shared file/page-cache charges follow kernel attribution and still require a matched preconditioning policy. Missing counters are explicit; the present delegated parent has no I/O controller enabled.
+
+The opt-in component tests compile the small launcher with `cc` and test short-lived fork CPU against `RUSAGE_CHILDREN`, direct sibling placement plus grandchild inheritance, and timeout cleanup. Enable them only with an explicitly owned parent:
+
+```sh
+SKYWALKER_TEST_CGROUP_PARENT=/path/to/already-delegated-parent \
+  python3 -B -m unittest discover -s scripts/skywalker -p test_cgroup_accounting.py -v
+```
+
+The recorded November 14 qualification has seven passing tests under the stated privileged orchestration; the failed unprivileged run is preserved separately. This proves the component launch/accounting contract only. Actual Bazel control/action partition, persistent-worker placement, remote CPU, observer cost, instrumentation overhead, shared-cache attribution, complete lifecycle charging and A/A economics remain **HOLD**. All existing M0 and later gates remain unchanged.
+
 ## Acceptance and progression
 
 The census reads the owned output base's server/server.pid.txt, validates the live /proc command line against the exact --output_base argument and rechecks the process start time. It seeds detached Bazel servers independently of the client ancestry, then follows their workers. Samples occur before client launch, during execution and after client return. Records include PID/start ticks, parent PID, PID namespace/NSpid, binary SHA256 and output base as instance identity. A detached-server-with-worker test and a mismatched PID-file test exercise those paths. An omitted observed helper row fails the accounting oracle. Missing short-lived observations and missing control/action attribution still prevent economic qualification.

@@ -36,6 +36,11 @@ public abstract class DelegatingNodeEntry implements NodeEntry {
   }
 
   @Override
+  public SkyValue getValueMaybeWithMetadataNonBlocking() throws InterruptedException {
+    return getDelegate().getValueMaybeWithMetadataNonBlocking();
+  }
+
+  @Override
   @Nullable
   public SkyValue toValue() throws InterruptedException {
     return getDelegate().toValue();
