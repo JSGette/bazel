@@ -49,6 +49,7 @@ import com.google.devtools.build.skyframe.NodeEntry.DependencyState;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.devtools.build.skyframe.NodeEntry.LifecycleState;
 import com.google.devtools.build.skyframe.NodeEntry.NodeValueAndRdepsToSignal;
+import com.google.devtools.build.skyframe.ParallelEvaluatorContext.PendingCompletedValueRead;
 import com.google.devtools.build.skyframe.ParallelEvaluatorContext.PendingValuePublication;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
@@ -518,6 +519,13 @@ abstract class AbstractParallelEvaluator {
           resumeValuePublication(publication, nodeEntry);
           return;
         }
+        PendingCompletedValueRead completedRead =
+            publicationOwner == null ? null : publicationOwner.completedValueRead();
+        if (completedRead != null) {
+          env = completedRead.environment;
+          resumeCompletedValueRead(completedRead, nodeEntry);
+          return;
+        }
         try {
           evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.CHECK_DIRTY);
           if (maybeHandleDirtyNode(nodeEntry) == DirtyOutcome.ALREADY_PROCESSED) {
@@ -567,12 +575,6 @@ abstract class AbstractParallelEvaluator {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMPUTE);
             value = skyFunction.compute(skyKey, env);
             env.processInvocationCompletions(nodeEntry, value);
-            if (value instanceof SkyValueReference reference
-                && env.getValueFromReference(reference) == null) {
-              // Publication enables eviction. Pin the typed result before publishing the graph
-              // reference, and suspend through the normal external-dependency path if cold.
-              value = null;
-            }
             env.throwIfReferenceUnavailable();
           } finally {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMPUTE);
@@ -730,8 +732,9 @@ abstract class AbstractParallelEvaluator {
               newDeps,
               nodeEntry);
 
-          stateCache.invalidate(skyKey);
-          publication = null;
+          if (!(value instanceof SkyValueReference)) {
+            stateCache.invalidate(skyKey);
+          }
           try {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
             if (maybeHandleRegisteringNewlyDiscoveredDepsForDoneEntry(
@@ -740,33 +743,15 @@ abstract class AbstractParallelEvaluator {
               // This node will be signalled again, and so we should return.
               return;
             }
-            if (value instanceof SkyValueReference reference) {
-              var ready = graph.prepareValueForPublication(skyKey, reference);
-              if (ready != null) {
-                publication = env.prepareValuePublication(nodeEntry, reference, ready);
-              }
-            }
-            if (publication == null) {
+            if (!(value instanceof SkyValueReference)) {
               env.setValue(value);
               commitValue(env, nodeEntry);
             }
           } finally {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
           }
-          if (publication != null) {
-            if (publication.ready.isDone()) {
-              resumeValuePublication(publication, nodeEntry);
-            } else {
-              // Preserve the completed environment instead of repeating SkyFunction.compute.
-              // End this COMMIT activity before a ready callback can start the continuation.
-              nodeEntry.addExternalDep();
-              var owner = checkNotNull(evaluatorContext.existingValueLeases(skyKey));
-              evaluatorContext
-                  .getVisitor()
-                  .registerValuePublication(
-                      publication.ready,
-                      () -> evaluatorContext.signalValuePublication(skyKey, nodeEntry, owner));
-            }
+          if (value instanceof SkyValueReference reference) {
+            completeReferenceValue(env, nodeEntry, reference);
           }
           return;
         }
@@ -975,6 +960,84 @@ abstract class AbstractParallelEvaluator {
       evaluatorContext.clearNodeDepth(skyKey);
     }
 
+    /** Finishes a successful producer without reopening its SkyFunction activation. */
+    private void completeReferenceValue(
+        SkyFunctionEnvironment env, NodeEntry entry, SkyValueReference reference)
+        throws InterruptedException {
+      PendingCompletedValueRead pendingRead = null;
+      PendingValuePublication publication = null;
+      try {
+        evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
+        var ready = env.acquireCompletedValue(reference);
+        if (ready != null) {
+          pendingRead = env.prepareCompletedValueRead(entry, reference, ready);
+        } else {
+          // Preserve the existing pin-before-compute-state-close ordering. The continuation itself
+          // lives in the lease owner and remains valid if optional state was already dropped.
+          stateCache.invalidate(skyKey);
+          var prepared = graph.prepareValueForPublication(skyKey, reference);
+          if (prepared != null) {
+            publication = env.prepareValuePublication(entry, reference, prepared);
+          } else {
+            // Scoped references already have an owned lease. Do not reacquire through the
+            // borrowed API merely because the ordinary graph does not replace the wrapper.
+            env.setValue(reference);
+            commitReferenceValue(env, entry);
+          }
+        }
+      } catch (SkyValueReference.UnavailableException failure) {
+        abortCompletedValue(env, entry, new SkyFunctionEnvironment.ReferenceReadException(failure));
+        return;
+      } finally {
+        evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
+      }
+      if (pendingRead != null) {
+        // End COMMIT before a completed future can enqueue another activation. Even an already
+        // ready read uses this wake path, avoiding a recursive chain if residency changes again.
+        entry.addExternalDep();
+        var owner = checkNotNull(evaluatorContext.existingValueLeases(skyKey));
+        evaluatorContext
+            .getVisitor()
+            .registerValuePublication(
+                pendingRead.ready,
+                () -> evaluatorContext.signalValuePublication(skyKey, entry, owner));
+      } else if (publication != null) {
+        if (publication.ready.isDone()) {
+          resumeValuePublication(publication, entry);
+        } else {
+          entry.addExternalDep();
+          var owner = checkNotNull(evaluatorContext.existingValueLeases(skyKey));
+          evaluatorContext
+              .getVisitor()
+              .registerValuePublication(
+                  publication.ready,
+                  () -> evaluatorContext.signalValuePublication(skyKey, entry, owner));
+        }
+      }
+    }
+
+    private void resumeCompletedValueRead(PendingCompletedValueRead pending, NodeEntry entry)
+        throws InterruptedException {
+      checkState(entry == pending.entry, "Completed result entry changed for %s", skyKey);
+      if (!pending.ready.isDone()) {
+        return;
+      }
+      try {
+        Futures.getDone(pending.ready);
+      } catch (ExecutionException | CancellationException failure) {
+        abortCompletedValue(
+            pending.environment,
+            entry,
+            new SkyFunctionEnvironment.ReferenceReadException(
+                new SkyValueReference.UnavailableException(
+                    "Cannot restore a completed Skyframe result",
+                    failure instanceof ExecutionException ? failure.getCause() : failure)));
+        return;
+      }
+      checkNotNull(evaluatorContext.existingValueLeases(skyKey)).finishCompletedValueRead(pending);
+      completeReferenceValue(pending.environment, entry, pending.reference);
+    }
+
     private void resumeValuePublication(PendingValuePublication publication, NodeEntry entry)
         throws InterruptedException {
       if (!publication.ready.isDone()) {
@@ -998,6 +1061,16 @@ abstract class AbstractParallelEvaluator {
         abortValuePublication(publication, e);
         return;
       }
+      try {
+        evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
+        commitReferenceValue(publication.environment, entry);
+      } finally {
+        evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
+      }
+    }
+
+    private void commitReferenceValue(SkyFunctionEnvironment env, NodeEntry entry)
+        throws InterruptedException {
       var guard =
           new SkyFunctionEnvironment.CommitGuard() {
             private boolean acquired;
@@ -1006,7 +1079,7 @@ abstract class AbstractParallelEvaluator {
             public boolean acquire() throws InterruptedException {
               // A child can be rewound and finish again at the same graph version during this wait.
               // The mutation gate validates the epoch atomically with publication admission.
-              if (!publication.environment.lockPublicationAfterRewinding()) {
+              if (!env.lockPublicationAfterRewinding()) {
                 return false;
               }
               acquired = true;
@@ -1032,9 +1105,7 @@ abstract class AbstractParallelEvaluator {
             }
           };
       try {
-        evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMMIT);
-        Set<SkyKey> reverseDeps =
-            publication.environment.commitAndGetParents(entry, /* expectDoneDeps= */ true, guard);
+        Set<SkyKey> reverseDeps = env.commitAndGetParents(entry, /* expectDoneDeps= */ true, guard);
         if (reverseDeps == null) {
           handleUndonePreviouslyRequestedDep(entry);
           return;
@@ -1043,22 +1114,26 @@ abstract class AbstractParallelEvaluator {
         evaluatorContext.clearNodeDepth(skyKey);
       } finally {
         guard.close();
-        evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMMIT);
       }
     }
 
     private void abortValuePublication(PendingValuePublication publication, Throwable cause)
+        throws InterruptedException {
+      abortCompletedValue(
+          publication.environment, publication.entry, new ValuePublicationException(cause));
+    }
+
+    private void abortCompletedValue(
+        SkyFunctionEnvironment env, NodeEntry entry, SkyFunctionException failure)
         throws InterruptedException {
       if (!evaluatorContext.getVisitor().preventNewEvaluations()) {
         return;
       }
       ErrorInfo error =
           ErrorInfo.fromException(
-              new ReifiedSkyFunctionException(new ValuePublicationException(cause)),
-              /* isTransitivelyTransient= */ true);
+              new ReifiedSkyFunctionException(failure), /* isTransitivelyTransient= */ true);
       NestedSet<Reportable> events =
-          publication.environment.reportEventsAndGetEventsToStore(
-              publication.entry, /* expectDoneDeps= */ false);
+          env.reportEventsAndGetEventsToStore(entry, /* expectDoneDeps= */ false);
       if (evaluatorContext.hasInvocationController()) {
         SkyKey root = evaluatorContext.abortInvocationController(error);
         throw SchedulerException.ofError(error, root, ImmutableSet.of());
@@ -1067,7 +1142,7 @@ abstract class AbstractParallelEvaluator {
       // specifically tagged unfinished leaf only after evaluator workers have quiesced.
       evaluatorContext.abortValuePublication(skyKey, ValueWithMetadata.error(error, events));
       throw SchedulerException.ofError(
-          error, skyKey, ImmutableSet.copyOf(publication.entry.getInProgressReverseDeps()));
+          error, skyKey, ImmutableSet.copyOf(entry.getInProgressReverseDeps()));
     }
 
     private void handleUndonePreviouslyRequestedDep(NodeEntry nodeEntry) {

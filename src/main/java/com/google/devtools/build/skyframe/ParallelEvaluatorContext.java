@@ -339,6 +339,7 @@ class ParallelEvaluatorContext {
     private final Map<SkyValueReference, ReadScopeOwner> readScopes = new IdentityHashMap<>();
     private final Map<ReadScopeOwner, Boolean> closingScopes = new IdentityHashMap<>();
     @Nullable private PendingValuePublication publication;
+    @Nullable private PendingCompletedValueRead completedValueRead;
     private boolean closing;
     private boolean closingLeaseCallbacks;
     private int activeCloseAttempts;
@@ -352,9 +353,27 @@ class ParallelEvaluatorContext {
       return publication;
     }
 
+    @Nullable
+    synchronized PendingCompletedValueRead completedValueRead() {
+      return completedValueRead;
+    }
+
+    synchronized void setCompletedValueRead(PendingCompletedValueRead pending) {
+      checkState(!closing && publication == null && completedValueRead == null);
+      completedValueRead = pending;
+      pending.cleanupChanged = () -> retirement.publicationChanged(this);
+    }
+
+    synchronized void finishCompletedValueRead(PendingCompletedValueRead pending) {
+      checkState(!closing && completedValueRead == pending && pending.ready.isDone());
+      completedValueRead = null;
+    }
+
     synchronized void setPublication(PendingValuePublication publication) {
       checkState(!closing, "Lease generation is retiring");
-      checkState(this.publication == null, "Publication already pending");
+      checkState(
+          this.publication == null && completedValueRead == null,
+          "Completed result continuation already pending");
       this.publication = publication;
       publication.cleanupChanged = () -> retirement.publicationChanged(this);
     }
@@ -429,10 +448,12 @@ class ParallelEvaluatorContext {
     @Override
     public void close() {
       PendingValuePublication pending;
+      PendingCompletedValueRead pendingRead;
       synchronized (this) {
         closing = true;
         activeCloseAttempts++;
         pending = publication;
+        pendingRead = completedValueRead;
         leases.values().forEach(lease -> closingLeases.put(lease, Boolean.TRUE));
         leases.clear();
         readScopes.values().forEach(scope -> closingScopes.put(scope, Boolean.TRUE));
@@ -440,6 +461,20 @@ class ParallelEvaluatorContext {
       }
       try {
         RuntimeException failure = null;
+        if (pendingRead != null) {
+          failure = appendCleanupFailure(failure, pendingRead.takeCleanupFailure());
+          try {
+            pendingRead.close();
+          } catch (RuntimeException | Error e) {
+            failure = appendCleanupFailure(failure, e);
+          }
+          failure = appendCleanupFailure(failure, pendingRead.takeCleanupFailure());
+          synchronized (this) {
+            if (pendingRead.isTerminal() && pendingRead.cleanupFailure() == null) {
+              completedValueRead = null;
+            }
+          }
+        }
         if (pending != null) {
           failure = appendCleanupFailure(failure, pending.takeCleanupFailure());
           try {
@@ -532,12 +567,19 @@ class ParallelEvaluatorContext {
           && closingScopes.isEmpty()
           && !closingLeaseCallbacks
           && activeCloseAttempts == 0
+          && (completedValueRead == null
+              || (completedValueRead.isTerminal() && completedValueRead.cleanupFailure() == null))
           && (publication == null
               || (publication.isTerminal() && publication.cleanupFailure() == null));
     }
 
     @Nullable
     synchronized Throwable publicationCleanupFailure() {
+      Throwable readFailure =
+          completedValueRead == null ? null : completedValueRead.cleanupFailure();
+      if (readFailure != null) {
+        return readFailure;
+      }
       Throwable failure = publication == null ? null : publication.cleanupFailure();
       if (failure != null) {
         return failure;
@@ -548,6 +590,71 @@ class ParallelEvaluatorContext {
         }
       }
       return null;
+    }
+  }
+
+  /** A finished computation waiting for its typed result; it never owns the backend's I/O. */
+  static final class PendingCompletedValueRead implements AutoCloseable {
+    final SkyFunctionEnvironment environment;
+    final NodeEntry entry;
+    final SkyValueReference reference;
+    final ListenableFuture<Void> ready;
+    private boolean closed;
+    private boolean cancelling;
+    @Nullable private Throwable cleanupFailure;
+    private volatile Runnable cleanupChanged = () -> {};
+
+    PendingCompletedValueRead(
+        SkyFunctionEnvironment environment,
+        NodeEntry entry,
+        SkyValueReference reference,
+        ListenableFuture<Void> ready) {
+      this.environment = environment;
+      this.entry = entry;
+      this.reference = reference;
+      this.ready = ready;
+      ready.addListener(() -> cleanupChanged.run(), MoreExecutors.directExecutor());
+    }
+
+    @Override
+    public void close() {
+      synchronized (this) {
+        closed = true;
+        if (cancelling || ready.isDone()) {
+          return;
+        }
+        cancelling = true;
+      }
+      try {
+        // Only the consumer's readiness view is cancelled. ReadScopeOwner retains physical
+        // cleanup, including a backend which completes after this view has been cancelled.
+        ready.cancel(/* mayInterruptIfRunning= */ true);
+      } catch (RuntimeException | Error failure) {
+        synchronized (this) {
+          cleanupFailure = failure;
+        }
+        throw failure;
+      } finally {
+        synchronized (this) {
+          cancelling = false;
+        }
+      }
+    }
+
+    synchronized boolean isTerminal() {
+      return closed && !cancelling && ready.isDone();
+    }
+
+    @Nullable
+    synchronized Throwable cleanupFailure() {
+      return cleanupFailure;
+    }
+
+    @Nullable
+    synchronized Throwable takeCleanupFailure() {
+      Throwable result = cleanupFailure;
+      cleanupFailure = null;
+      return result;
     }
   }
 

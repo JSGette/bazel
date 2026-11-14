@@ -1009,6 +1009,49 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     return publication;
   }
 
+  ParallelEvaluatorContext.PendingCompletedValueRead prepareCompletedValueRead(
+      NodeEntry entry, SkyValueReference reference, ListenableFuture<Void> ready) {
+    checkState(!building, "Completed result read starts only after compute finishes");
+    var pending =
+        new ParallelEvaluatorContext.PendingCompletedValueRead(this, entry, reference, ready);
+    checkNotNull(valueLeases, skyKey).setCompletedValueRead(pending);
+    return pending;
+  }
+
+  /** Returns readiness only when the finished computation's result still needs hydration. */
+  @Nullable
+  ListenableFuture<Void> acquireCompletedValue(SkyValueReference reference) {
+    checkState(!building, "Completed result read cannot reopen a SkyFunction environment");
+    checkInvocationValueRead(null);
+    if (valueLeases == null) {
+      valueLeases = evaluatorContext.valueLeases(skyKey);
+    }
+    if (valueLeases.get(reference) != null) {
+      return null;
+    }
+    SkyValueReference.ReadScope scope = valueLeases.readScope(reference);
+    try {
+      while (true) {
+        SkyValueReference.Lease lease =
+            scope == null ? reference.acquireResident() : scope.acquireResident();
+        if (lease != null) {
+          valueLeases.put(reference, lease);
+          return null;
+        }
+        ListenableFuture<Void> ready =
+            scope == null ? reference.requestResident() : scope.requestResident();
+        if (!ready.isDone()) {
+          return ready;
+        }
+        Futures.getDone(ready);
+      }
+    } catch (ExecutionException | CancellationException failure) {
+      throw new SkyValueReference.UnavailableException(
+          "Cannot restore a completed Skyframe result",
+          failure instanceof ExecutionException ? failure.getCause() : failure);
+    }
+  }
+
   boolean lockPublicationAfterRewinding() throws InterruptedException {
     return evaluatorContext.lockPublicationAfterRewinding(publicationRewindEpoch);
   }
@@ -1018,6 +1061,12 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     checkState(!building, "Prepared publication cannot run inside compute");
     var owner = checkNotNull(valueLeases, skyKey);
     var originalLease = checkNotNull(owner.get(original), skyKey);
+    if (prepared == original) {
+      // An identity publication already has the exact owned lease, including its read scope.
+      // Scoped references deliberately reject borrowing another lease through the handle itself.
+      setValue(original);
+      return;
+    }
     SkyValueReference.Lease lease = prepared.acquireResident();
     if (lease == null) {
       throw new IOException("Prepared graph value lost its pinned original payload");
@@ -1306,7 +1355,8 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       Version previousVersion = primaryEntry.getVersion();
       SkyValue progressValue = value;
       if (value instanceof SkyValueReference reference) {
-        // The evaluator acquires this lease before publication, while the environment is active.
+        // The evaluator acquires this lease before publication, retaining the completed
+        // environment.
         // Observers receive the native typed value; only the graph stores its paging reference.
         progressValue =
             checkNotNull(checkNotNull(valueLeases, skyKey).get(reference), skyKey).value();

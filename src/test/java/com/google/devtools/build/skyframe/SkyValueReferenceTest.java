@@ -15,13 +15,19 @@ package com.google.devtools.build.skyframe;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ForwardingListenableFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
+import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.skyframe.EvaluationContext.UnnecessaryTemporaryStateDropperReceiver;
@@ -29,6 +35,7 @@ import com.google.devtools.build.skyframe.GraphTester.StringValue;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,7 +59,7 @@ public final class SkyValueReferenceTest {
   @TestParameter private ReadPath readPath;
   @TestParameter private boolean skipBatchPrefetch;
 
-  private final InMemoryGraph graph = new InMemoryGraphImpl();
+  private InMemoryGraph graph = new InMemoryGraphImpl();
   private final GraphTester tester = new GraphTester();
   private int version;
 
@@ -510,7 +517,7 @@ public final class SkyValueReferenceTest {
 
     assertThat(result.get(root)).isEqualTo(new StringValue("root"));
     assertThat(result.hasError()).isFalse();
-    assertThat(computations.get()).isEqualTo(cold ? 2 : 1);
+    assertThat(computations.get()).isEqualTo(1);
     assertThat(callbacks.get()).isEqualTo(1);
     assertThat(reference.readers()).isEqualTo(0);
     assertThat(
@@ -519,6 +526,417 @@ public final class SkyValueReferenceTest {
                     .get(null, QueryableGraph.Reason.OTHER, leaf)
                     .getValueMaybeWithMetadataNonBlocking()))
         .isSameInstanceAs(reference);
+  }
+
+  @Test
+  public void coldScopedCompletedResultPreservesEventsAndRunsProducerOnce() throws Exception {
+    SkyKey producer = key("producer");
+    var reference = new ScopedReference(new StringValue("scoped result"));
+    var calls = new AtomicInteger();
+    var callbacks = new AtomicInteger();
+    var post = new ResultPost("producer event");
+    var events = new StoredEventHandler();
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              env.getListener().post(post);
+              return reference;
+            });
+    var evaluator =
+        evaluator(
+            false,
+            GraphInconsistencyReceiver.THROWING,
+            new EvaluationProgressReceiver() {
+              @Override
+              public void evaluated(
+                  SkyKey key,
+                  EvaluationState state,
+                  SkyValue value,
+                  ErrorInfo error,
+                  GroupedDeps deps) {
+                if (key.equals(producer) && value != null) {
+                  assertThat(value).isSameInstanceAs(reference.delegate.payload);
+                  assertThat(reference.delegate.readers()).isEqualTo(1);
+                  callbacks.incrementAndGet();
+                }
+              }
+            },
+            events);
+    AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
+    TestThread reader =
+        new TestThread(() -> result.set(evaluator.eval(ImmutableList.of(producer))));
+    reader.start();
+    try {
+      reference.delegate.awaitRequest();
+      assertThat(calls.get()).isEqualTo(1);
+      assertThat(events.getPosts()).isEmpty();
+      assertThat(reference.delegate.publications()).isEqualTo(0);
+      // The completed environment is mandatory state, independent of optional compute caches.
+      evaluator.stateCache.invalidateAll();
+    } finally {
+      reference.delegate.restore();
+      reader.joinAndAssertState(30_000);
+    }
+    assertThat(result.get().get(producer)).isSameInstanceAs(reference.delegate.payload);
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(callbacks.get()).isEqualTo(1);
+    assertThat(events.getPosts()).containsExactly(post);
+    assertThat(reference.delegate.readers()).isEqualTo(0);
+    assertThat(reference.opened.get()).isGreaterThan(0);
+    assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
+  }
+
+  @Test
+  public void coldResultThenDelayedGraphPublicationRunsProducerOnce(@TestParameter boolean scoped)
+      throws Exception {
+    SkyKey producer = key("producer");
+    var scopedReference = new ScopedReference(new StringValue("prepared result"));
+    var reference = scopedReference.delegate;
+    SkyValueReference original = scoped ? scopedReference : reference;
+    var calls = new AtomicInteger();
+    var preparations = new AtomicInteger();
+    var closed = new AtomicInteger();
+    var preparing = new CountDownLatch(1);
+    var prepared = SettableFuture.<ProcessableGraph.ValuePublication>create();
+    graph =
+        new InMemoryGraphImpl() {
+          @Override
+          public ListenableFuture<? extends ProcessableGraph.ValuePublication>
+              prepareValueForPublication(SkyKey key, SkyValueReference value) {
+            assertThat(key).isEqualTo(producer);
+            assertThat(value).isSameInstanceAs(original);
+            assertThat(reference.readers()).isEqualTo(1);
+            preparations.incrementAndGet();
+            preparing.countDown();
+            return prepared;
+          }
+        };
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              return original;
+            });
+    AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
+    TestThread reader =
+        new TestThread(() -> result.set(evaluator(false).eval(ImmutableList.of(producer))));
+    reader.start();
+    try {
+      reference.awaitRequest();
+      assertThat(preparations.get()).isEqualTo(0);
+      reference.restore();
+      assertThat(preparing.await(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(reference.publications()).isEqualTo(0);
+      assertThat(calls.get()).isEqualTo(1);
+    } finally {
+      reference.restore();
+      prepared.set(
+          new ProcessableGraph.ValuePublication() {
+            @Override
+            public SkyValueReference value() {
+              return original;
+            }
+
+            @Override
+            public void close() {
+              closed.incrementAndGet();
+            }
+          });
+      reader.joinAndAssertState(30_000);
+    }
+    assertThat(result.get().get(producer)).isSameInstanceAs(reference.payload);
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(preparations.get()).isEqualTo(1);
+    assertThat(closed.get()).isEqualTo(1);
+    assertThat(reference.readers()).isEqualTo(0);
+    assertThat(scopedReference.closed.get()).isEqualTo(scopedReference.opened.get());
+  }
+
+  private enum ResultFailure {
+    MISSING,
+    CORRUPT,
+    CANCELLED
+  }
+
+  @Test
+  public void failedCompletedResultNeverPublishesOrRerunsProducer(
+      @TestParameter ResultFailure failureKind, @TestParameter boolean keepGoing) throws Exception {
+    SkyKey producer = key("producer");
+    var reference = new ScopedReference(new StringValue("unavailable result"));
+    var calls = new AtomicInteger();
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              return reference;
+            });
+    AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
+    TestThread reader =
+        new TestThread(() -> result.set(evaluator(keepGoing).eval(ImmutableList.of(producer))));
+    reader.start();
+    try {
+      reference.delegate.awaitRequest();
+    } finally {
+      switch (failureKind) {
+        case MISSING -> reference.delegate.fail(new FileNotFoundException("missing result"));
+        case CORRUPT -> reference.delegate.fail(new IOException("corrupt result"));
+        case CANCELLED -> reference.delegate.ready.cancel(false);
+      }
+      reader.joinAndAssertState(30_000);
+    }
+    assertThat(result.get().get(producer)).isNull();
+    assertThat(result.get().getError(producer).getException())
+        .isInstanceOf(SkyValueReference.ReadFailureException.class);
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(reference.delegate.publications()).isEqualTo(0);
+    assertThat(reference.delegate.readers()).isEqualTo(0);
+    assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
+    NodeEntry entry = graph.get(null, QueryableGraph.Reason.OTHER, producer);
+    assertThat(entry == null || !entry.isDone()).isTrue();
+  }
+
+  @Test
+  public void interruptedCompletedResultClosesScopeWithoutCancellingBackend() throws Exception {
+    SkyKey producer = key("producer");
+    var reference = new ScopedReference(new StringValue("interrupted result"));
+    var calls = new AtomicInteger();
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              return reference;
+            });
+    TestThread reader =
+        new TestThread(
+            () ->
+                assertThrows(
+                    InterruptedException.class,
+                    () -> evaluator(false).eval(ImmutableList.of(producer))));
+    reader.start();
+    try {
+      reference.delegate.awaitRequest();
+      reader.interrupt();
+      reader.joinAndAssertState(30_000);
+      assertThat(reference.delegate.hydrationCancelled()).isFalse();
+      assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
+    } finally {
+      reference.delegate.restore();
+      if (reader.isAlive()) {
+        reader.interrupt();
+        reader.join(30_000);
+      }
+    }
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(reference.delegate.publications()).isEqualTo(0);
+    assertThat(reference.delegate.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void coldCompletedResultRejectsChildRewoundAtTheSameVersion() throws Exception {
+    SkyKey child = key("child");
+    SkyKey producer = key("producer");
+    SkyKey rewinder = key("rewinder");
+    SkyKey root = key("root");
+    var stale = new ScopedReference(new StringValue("stale result"));
+    var fresh = new ScopedReference(new StringValue("fresh result"));
+    fresh.delegate.restore();
+    var childCalls = new AtomicInteger();
+    var producerCalls = new AtomicInteger();
+    var rewindCalls = new AtomicInteger();
+    var firstVersion = new AtomicReference<Version>();
+    var events = new StoredEventHandler();
+    tester
+        .getOrCreate(child)
+        .setBuilder((unused, env) -> new StringValue("child " + childCalls.incrementAndGet()));
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              SkyValue dependency = env.getValue(child);
+              if (dependency == null) {
+                return null;
+              }
+              int call = producerCalls.incrementAndGet();
+              assertThat(call).isAtMost(2);
+              env.getListener().post(new ResultPost("generation " + call));
+              if (call == 1) {
+                assertThat(dependency).isEqualTo(new StringValue("child 1"));
+                firstVersion.set(graph.get(null, QueryableGraph.Reason.OTHER, child).getVersion());
+                return stale;
+              }
+              assertThat(dependency).isEqualTo(new StringValue("child 2"));
+              assertThat(stale.closed.get()).isEqualTo(stale.opened.get());
+              return fresh;
+            });
+    tester
+        .getOrCreate(rewinder)
+        .setBuilder(
+            (unused, env) -> {
+              env.dependOnFuture(stale.delegate.whenRequested());
+              if (env.valuesMissing() || env.getValue(child) == null) {
+                return null;
+              }
+              if (rewindCalls.incrementAndGet() == 1) {
+                var rewind = SkyFunction.Reset.newRewindGraphFor(rewinder);
+                rewind.putEdge(rewinder, child);
+                return SkyFunction.Reset.of(rewind);
+              }
+              assertThat(env.getValue(child)).isEqualTo(new StringValue("child 2"));
+              assertThat(graph.get(null, QueryableGraph.Reason.OTHER, child).getVersion())
+                  .isEqualTo(firstVersion.get());
+              // The child is DONE again with the same graph version before hydration wakes the
+              // producer.
+              stale.delegate.restore();
+              return new StringValue("rewound");
+            });
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              env.getValuesAndExceptions(ImmutableList.of(producer, rewinder));
+              SkyValue value = env.getValue(producer);
+              if (value == null || env.getValue(rewinder) == null) {
+                return null;
+              }
+              assertThat(value).isSameInstanceAs(fresh.delegate.payload);
+              return new StringValue("root");
+            });
+    var evaluator =
+        evaluator(
+            false,
+            (key, others, inconsistency) -> {
+              assertThat(key).isAnyOf(rewinder, producer);
+              assertThat(inconsistency.name())
+                  .isAnyOf("RESET_REQUESTED", "PARENT_FORCE_REBUILD_OF_CHILD");
+            },
+            EvaluationProgressReceiver.NULL,
+            events);
+    EvaluationResult<SkyValue> result = evalWithDeadline(root, evaluator);
+    assertThat(result.hasError()).isFalse();
+    assertThat(producerCalls.get()).isEqualTo(2);
+    assertThat(childCalls.get()).isEqualTo(2);
+    assertThat(stale.delegate.publications()).isEqualTo(0);
+    assertThat(fresh.delegate.publications()).isEqualTo(1);
+    assertThat(events.getPosts()).containsExactly(new ResultPost("generation 2"));
+    assertThat(stale.closed.get()).isEqualTo(stale.opened.get());
+    assertThat(fresh.closed.get()).isEqualTo(fresh.opened.get());
+    assertThat(stale.delegate.readers()).isEqualTo(0);
+    assertThat(fresh.delegate.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void oldCompletedResultWakeCannotSignalReplacementGeneration() {
+    SkyKey producer = key("producer");
+    var context = evaluator(false).evaluatorContext;
+    var oldOwner = context.valueLeases(producer);
+    var ready = SettableFuture.<Void>create();
+    var uncancellable =
+        new ForwardingListenableFuture.SimpleForwardingListenableFuture<Void>(ready) {
+          @Override
+          public boolean cancel(boolean interrupt) {
+            return false;
+          }
+        };
+    var entry = mock(NodeEntry.class);
+    var pending =
+        new ParallelEvaluatorContext.PendingCompletedValueRead(
+            mock(SkyFunctionEnvironment.class),
+            entry,
+            new ScopedReference(new StringValue("abandoned")),
+            uncancellable);
+    oldOwner.setCompletedValueRead(pending);
+    ready.addListener(
+        () -> context.signalValuePublication(producer, entry, oldOwner),
+        MoreExecutors.directExecutor());
+    context.releaseValueLeases(producer, oldOwner);
+    assertThat(oldOwner.isTerminal()).isFalse();
+    var replacement = context.valueLeases(producer);
+    assertThat(replacement).isNotSameInstanceAs(oldOwner);
+    ready.set(null);
+    verifyNoInteractions(entry);
+    assertThat(context.existingValueLeases(producer)).isSameInstanceAs(replacement);
+    assertThat(oldOwner.isTerminal()).isTrue();
+    context.releaseValueLeases(producer, replacement);
+  }
+
+  @Test
+  public void completedReadCancellationFailureSurvivesSuccessfulRetryUntilOwnerObservesIt() {
+    var retirement = new ParallelEvaluatorContext.ValueLeaseRetirement();
+    var owner = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
+    var ready = SettableFuture.<Void>create();
+    var attempts = new AtomicInteger();
+    var failure = new IllegalStateException("readiness cancellation failed");
+    var failsOnce =
+        new ForwardingListenableFuture.SimpleForwardingListenableFuture<Void>(ready) {
+          @Override
+          public boolean cancel(boolean interrupt) {
+            if (attempts.incrementAndGet() == 1) {
+              throw failure;
+            }
+            return super.cancel(interrupt);
+          }
+        };
+    var pending =
+        new ParallelEvaluatorContext.PendingCompletedValueRead(
+            mock(SkyFunctionEnvironment.class),
+            mock(NodeEntry.class),
+            new ScopedReference(new StringValue("cancelled")),
+            failsOnce);
+    owner.setCompletedValueRead(pending);
+    assertThat(assertThrows(IllegalStateException.class, pending::close)).isSameInstanceAs(failure);
+    assertThat(pending.isTerminal()).isFalse();
+    // A later successful cancellation cannot erase the failure before the owning fence sees it.
+    pending.close();
+    assertThat(pending.isTerminal()).isTrue();
+    assertThat(pending.cleanupFailure()).isSameInstanceAs(failure);
+    assertThat(
+            Throwables.getRootCause(
+                assertThrows(IllegalStateException.class, () -> retirement.closeOwner(owner))))
+        .isSameInstanceAs(failure);
+    assertThat(attempts.get()).isEqualTo(2);
+    assertThat(owner.isTerminal()).isTrue();
+    assertThat(retirement.pendingOwnersForTesting()).isEqualTo(0);
+    retirement.retryAll();
+  }
+
+  @Test
+  public void completedResultReadyBeforeWakeRegistrationDoesNotLoseSignal() throws Exception {
+    SkyKey producer = key("producer");
+    var reference = new ScopedReference(new StringValue("ready before registration"));
+    var calls = new AtomicInteger();
+    var restored = new AtomicInteger();
+    var active = new AtomicReference<ParallelEvaluator>();
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              return reference;
+            });
+    var receiver =
+        new EvaluationProgressReceiver() {
+          @Override
+          public void stateEnding(SkyKey key, NodeState state) {
+            if (key.equals(producer) && state == NodeState.COMMIT) {
+              var owner = active.get().evaluatorContext.existingValueLeases(producer);
+              if (owner != null && owner.completedValueRead() != null) {
+                assertThat(restored.incrementAndGet()).isEqualTo(1);
+                reference.delegate.restore();
+              }
+            }
+          }
+        };
+    active.set(evaluator(false, GraphInconsistencyReceiver.THROWING, receiver));
+    var result = evalWithDeadline(producer, active.get());
+    assertThat(result.get(producer)).isSameInstanceAs(reference.delegate.payload);
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(restored.get()).isEqualTo(1);
+    assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
   }
 
   @Test
@@ -1195,12 +1613,20 @@ public final class SkyValueReferenceTest {
       boolean keepGoing,
       GraphInconsistencyReceiver inconsistencyReceiver,
       EvaluationProgressReceiver progressReceiver) {
+    return evaluator(keepGoing, inconsistencyReceiver, progressReceiver, new StoredEventHandler());
+  }
+
+  private ParallelEvaluator evaluator(
+      boolean keepGoing,
+      GraphInconsistencyReceiver inconsistencyReceiver,
+      EvaluationProgressReceiver progressReceiver,
+      StoredEventHandler events) {
     return new ParallelEvaluator(
         graph,
         IntVersion.of(version++),
         Version.minimal(),
         tester.getSkyFunctionMap(),
-        new StoredEventHandler(),
+        events,
         new EmittedEventState(),
         EventFilter.FULL_STORAGE,
         ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
@@ -1242,6 +1668,74 @@ public final class SkyValueReferenceTest {
 
   private static final class CachedValueState implements Environment.SkyKeyComputeState {
     @Nullable SkyValue value;
+  }
+
+  private record ResultPost(String message) implements Postable {
+    @Override
+    public boolean storeForReplay() {
+      return true;
+    }
+  }
+
+  /** Read-scope-only handle: any borrowed access makes these result tests fail immediately. */
+  private static final class ScopedReference implements SkyValueReference {
+    final StoredReference delegate;
+    final AtomicInteger opened = new AtomicInteger();
+    final AtomicInteger closed = new AtomicInteger();
+
+    ScopedReference(SkyValue value) {
+      delegate = new StoredReference(value);
+      delegate.makeColdBeforePublication();
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return true;
+    }
+
+    @Override
+    public ReadScope openReadScope() {
+      opened.incrementAndGet();
+      return new ReadScope() {
+        private boolean closing;
+
+        @Override
+        public synchronized Lease acquireResident() {
+          assertThat(closing).isFalse();
+          return delegate.acquireResident();
+        }
+
+        @Override
+        public synchronized ListenableFuture<Void> requestResident() {
+          assertThat(closing).isFalse();
+          return delegate.requestResident();
+        }
+
+        @Override
+        public synchronized ListenableFuture<Void> closeAsync() {
+          if (!closing) {
+            closing = true;
+            closed.incrementAndGet();
+          }
+          return Futures.immediateVoidFuture();
+        }
+      };
+    }
+
+    @Override
+    public Lease acquireResident() {
+      throw new AssertionError("Borrowed completed-result read");
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      throw new AssertionError("Borrowed completed-result hydration");
+    }
+
+    @Override
+    public void graphPublished(SkyKey key, Version version) {
+      delegate.graphPublished(key, version);
+    }
   }
 
   private static final class StoredReference implements SkyValueReference {
