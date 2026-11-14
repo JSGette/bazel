@@ -390,25 +390,34 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
   public static final class ResultTargets implements AutoCloseable {
     private final List<SkyValueReference.Lease> leases = new ArrayList<>();
     @Nullable private ImmutableMap<Label, Target> targets;
+    private boolean loading;
     private boolean closing;
     private boolean closed;
+    private boolean cleanupInProgress;
+    private boolean storeClosed;
     @Nullable private SkyWalkerRequestStore store;
 
-    private synchronized void ownStore(SkyWalkerRequestStore store) {
-      if (closing || this.store != null) {
-        store.close();
-        throw new IllegalStateException("Result owner cannot acquire invocation receipts");
+    private void ownStore(SkyWalkerRequestStore store) {
+      synchronized (this) {
+        if (!closing && this.store == null) {
+          this.store = store;
+          return;
+        }
       }
-      this.store = store;
+      store.close();
+      throw new IllegalStateException("Result owner cannot acquire invocation receipts");
     }
 
-    private synchronized ImmutableMap<Label, Target> load(
+    private ImmutableMap<Label, Target> load(
         Iterable<BuildDriverKey> requested, WalkableGraph graph) throws InterruptedException {
-      if (closing) {
-        throw new IllegalStateException("SkyWalker result targets outlived their command");
-      }
-      if (targets != null) {
-        return targets;
+      synchronized (this) {
+        if (closing || loading) {
+          throw new IllegalStateException("SkyWalker result target handoff is not available");
+        }
+        if (targets != null) {
+          return targets;
+        }
+        loading = true;
       }
       var packages = new LinkedHashMap<PackageIdentifier, PackageValue>();
       ImmutableMap.Builder<Label, Target> result = ImmutableMap.builder();
@@ -423,7 +432,15 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
             if (lease == null) {
               packages.put(packageId, null);
             } else {
-              leases.add(lease);
+              synchronized (this) {
+                // Transfer even a late acquisition to this owner before rejecting a closing
+                // handoff. The load's finally block or a later lifecycle retry will retire it.
+                leases.add(lease);
+                if (closing) {
+                  throw new IllegalStateException(
+                      "SkyWalker result targets outlived their command");
+                }
+              }
               packages.put(packageId, (PackageValue) lease.value());
             }
           }
@@ -437,16 +454,28 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
             }
           }
         }
-        targets = result.buildOrThrow();
-        complete = true;
-        return targets;
+        ImmutableMap<Label, Target> loaded = result.buildOrThrow();
+        synchronized (this) {
+          if (closing) {
+            throw new IllegalStateException("SkyWalker result targets outlived their command");
+          }
+          targets = loaded;
+          complete = true;
+        }
+        return loaded;
       } catch (InterruptedException | RuntimeException | Error failure) {
         primaryFailure = failure;
         throw failure;
       } finally {
-        if (!complete) {
+        boolean retire;
+        synchronized (this) {
+          loading = false;
+          closing |= !complete;
+          retire = closing;
+        }
+        if (retire) {
           try {
-            releaseLeases();
+            close();
           } catch (RuntimeException | Error cleanupFailure) {
             if (primaryFailure == null) {
               throw cleanupFailure;
@@ -467,35 +496,67 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       return closed;
     }
 
+    synchronized boolean isClosing() {
+      return closing;
+    }
+
     public boolean isClosedForTesting() {
       return isClosed();
     }
 
     @Override
-    public synchronized void close() {
-      if (closed) {
-        return;
+    public void close() {
+      List<SkyValueReference.Lease> owned;
+      SkyWalkerRequestStore ownedStore;
+      synchronized (this) {
+        if (closed || cleanupInProgress) {
+          return;
+        }
+        closing = true;
+        targets = null;
+        if (loading) {
+          // The handoff may still be reading a pinned package or acquiring its next pin. Its
+          // finally block retires everything after that use ends, including late acquisitions.
+          return;
+        }
+        cleanupInProgress = true;
+        owned = List.copyOf(leases);
+        ownedStore = storeClosed ? null : store;
       }
-      closing = true;
-      targets = null;
       Throwable failure = null;
       try {
-        releaseLeases();
-      } catch (RuntimeException | Error e) {
-        failure = e;
-      }
-      try {
-        if (store != null) {
-          store.close();
+        for (int i = 0; i < owned.size(); i++) {
+          SkyValueReference.Lease lease = owned.get(i);
+          try {
+            // No arbitrary lease callback runs under this owner's monitor. A reentrant or
+            // concurrent close cannot close the same pin while this attempt is still active.
+            lease.close();
+            synchronized (this) {
+              // Loading has ended and cannot restart. Compact successful slots once at the end,
+              // avoiding quadratic shifts for commands with many result packages.
+              leases.set(i, null);
+            }
+          } catch (RuntimeException | Error e) {
+            failure = appendCleanupFailure(failure, e);
+          }
         }
-        // releaseLeases drains ownership even when a lease reports a close failure. Once the
-        // store is retired there is nothing to retry, but that earlier failure must still escape.
-        closed = true;
-      } catch (RuntimeException | Error e) {
-        if (failure == null) {
-          failure = e;
-        } else if (failure != e) {
-          failure.addSuppressed(e);
+        if (ownedStore != null) {
+          try {
+            ownedStore.close();
+            synchronized (this) {
+              storeClosed = true;
+            }
+          } catch (RuntimeException | Error e) {
+            failure = appendCleanupFailure(failure, e);
+          }
+        }
+      } finally {
+        synchronized (this) {
+          leases.removeIf(java.util.Objects::isNull);
+          cleanupInProgress = false;
+          // A throwing close cannot prove that a pin was released. Keep only those ambiguous
+          // leases for a later idempotent retry, even if receipt storage already retired.
+          closed = !loading && leases.isEmpty() && (store == null || storeClosed);
         }
       }
       if (failure instanceof RuntimeException e) {
@@ -506,27 +567,14 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       }
     }
 
-    private void releaseLeases() {
-      List<SkyValueReference.Lease> owned = List.copyOf(leases);
-      leases.clear();
-      Throwable failure = null;
-      for (SkyValueReference.Lease lease : owned) {
-        try {
-          lease.close();
-        } catch (RuntimeException | Error e) {
-          if (failure == null) {
-            failure = e;
-          } else if (failure != e) {
-            failure.addSuppressed(e);
-          }
-        }
+    private static Throwable appendCleanupFailure(@Nullable Throwable failure, Throwable next) {
+      if (failure == null) {
+        return next;
       }
-      if (failure instanceof RuntimeException runtimeFailure) {
-        throw runtimeFailure;
+      if (failure != next) {
+        failure.addSuppressed(next);
       }
-      if (failure instanceof Error error) {
-        throw error;
-      }
+      return failure;
     }
   }
 

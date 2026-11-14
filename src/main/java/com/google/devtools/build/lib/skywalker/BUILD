@@ -11,6 +11,25 @@ filegroup(
 )
 
 java_library(
+    name = "native_traversal_graph_codec",
+    srcs = ["NativeTraversalGraphCodec.java"],
+    deps = [
+        ":native_artifact_graph_codec",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
+        "//src/main/java/com/google/devtools/build/lib/actions:has_digest",
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:artifact_function",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:recursive_filesystem_traversal",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+    ],
+)
+
+java_library(
     name = "native_graph_metadata_codec",
     srcs = ["NativeGraphMetadataCodec.java"],
     deps = [

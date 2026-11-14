@@ -65,8 +65,8 @@ public final class RecursiveFilesystemTraversalValue implements SkyValue {
     this.resolvedPaths = checkNotNull(resolvedPaths);
   }
 
-  static RecursiveFilesystemTraversalValue of(ResolvedFile resolvedRoot,
-      NestedSet<ResolvedFile> resolvedPaths) {
+  static RecursiveFilesystemTraversalValue of(
+      ResolvedFile resolvedRoot, NestedSet<ResolvedFile> resolvedPaths) {
     if (resolvedPaths.isEmpty()) {
       return EMPTY;
     } else {
@@ -88,8 +88,8 @@ public final class RecursiveFilesystemTraversalValue implements SkyValue {
    * Retrieves the set of {@link ResolvedFile}s that were found by this traversal.
    *
    * <p>The returned set may be empty if no files were found, or the ones found were to be
-   * considered non-existent. Unless it's empty, the returned set always includes the
-   * {@link #getResolvedRoot() resolved root}.
+   * considered non-existent. Unless it's empty, the returned set always includes the {@link
+   * #getResolvedRoot() resolved root}.
    *
    * <p>The returned set also includes symlinks. If a symlink points to a directory, its contents
    * are also included in this set, and their path will start with the symlink's path, just like on
@@ -99,8 +99,91 @@ public final class RecursiveFilesystemTraversalValue implements SkyValue {
     return resolvedPaths;
   }
 
+  /** Reconstitutes the native value without flattening its already validated nested-set DAG. */
+  public static RecursiveFilesystemTraversalValue forGraph(
+      Optional<ResolvedFile> root, NestedSet<ResolvedFile> paths) {
+    if (root.isEmpty() != paths.isEmpty() || paths.getOrder() != Order.STABLE_ORDER) {
+      throw new IllegalArgumentException("Invalid source traversal root or nested-set order");
+    }
+    return root.isEmpty() ? EMPTY : new RecursiveFilesystemTraversalValue(root, paths);
+  }
+
+  /** Exact immutable leaf fields, including symlink fields hidden from normal traversal callers. */
+  public record GraphFile(
+      FileType type,
+      RootedPath path,
+      @Nullable RootedPath target,
+      @Nullable PathFragment linkValue,
+      HasDigest metadata) {}
+
+  /** Only the native immutable leaf implementations are accepted by the graph codec. */
+  public static GraphFile graphFile(ResolvedFile file) {
+    return switch (file) {
+      case RegularFile regular ->
+          new GraphFile(FileType.FILE, regular.path, null, null, regular.metadata);
+      case Directory directory ->
+          new GraphFile(FileType.DIRECTORY, directory.path, null, null, HasDigest.EMPTY);
+      case DanglingSymlink link ->
+          new GraphFile(
+              FileType.DANGLING_SYMLINK,
+              link.symlink.linkName,
+              null,
+              link.symlink.unresolvedLinkTarget,
+              link.metadata);
+      case SymlinkToFile link ->
+          new GraphFile(
+              FileType.SYMLINK_TO_FILE,
+              link.symlink.linkName,
+              link.path,
+              link.symlink.unresolvedLinkTarget,
+              link.metadata);
+      case SymlinkToDirectory link ->
+          new GraphFile(
+              FileType.SYMLINK_TO_DIRECTORY,
+              link.symlink.linkName,
+              link.path,
+              link.symlink.unresolvedLinkTarget,
+              link.metadata);
+      default -> throw new IllegalArgumentException("Unsupported traversal leaf implementation");
+    };
+  }
+
+  /** Reconstructs exactly the corresponding native leaf; no filesystem observations are made. */
+  public static ResolvedFile graphFile(GraphFile file) {
+    checkNotNull(file.path());
+    checkNotNull(file.metadata());
+    boolean symlink = file.type().isSymlink();
+    boolean resolvedLink = symlink && file.type() != FileType.DANGLING_SYMLINK;
+    if ((file.linkValue() != null) != symlink || (file.target() != null) != resolvedLink) {
+      throw new IllegalArgumentException("Invalid traversal symlink fields");
+    }
+    return switch (file.type()) {
+      case FILE -> ResolvedFileFactory.regularFile(file.path(), file.metadata());
+      case DIRECTORY -> {
+        if (!file.metadata().equals(HasDigest.EMPTY)) {
+          throw new IllegalArgumentException("Invalid directory traversal metadata");
+        }
+        yield ResolvedFileFactory.directory(file.path());
+      }
+      case SYMLINK_TO_FILE ->
+          ResolvedFileFactory.symlinkToFile(
+              file.target(), file.path(), file.linkValue(), file.metadata());
+      case SYMLINK_TO_DIRECTORY ->
+          ResolvedFileFactory.symlinkToDirectory(
+              file.target(), file.path(), file.linkValue(), file.metadata());
+      case DANGLING_SYMLINK -> {
+        ResolvedFile result = ResolvedFileFactory.danglingSymlink(file.path(), file.linkValue());
+        if (!result.getMetadata().equals(file.metadata())) {
+          throw new IllegalArgumentException("Invalid dangling-symlink traversal metadata");
+        }
+        yield result;
+      }
+      case NONEXISTENT -> throw new IllegalArgumentException("Nonexistent traversal has no leaf");
+    };
+  }
+
   /** Type information about the filesystem entry residing at a path. */
-  enum FileType {
+  public enum FileType {
     /** A regular file. */
     FILE {
       @Override
@@ -242,6 +325,7 @@ public final class RecursiveFilesystemTraversalValue implements SkyValue {
   private static final class Symlink {
     private final RootedPath linkName;
     private final PathFragment unresolvedLinkTarget;
+
     // The resolved link target is returned by ResolvedFile.getPath()
 
     private Symlink(RootedPath linkName, PathFragment unresolvedLinkTarget) {
@@ -271,8 +355,8 @@ public final class RecursiveFilesystemTraversalValue implements SkyValue {
 
     @Override
     public String toString() {
-      return String.format("Symlink(link_name=%s, unresolved_target=%s)",
-          linkName, unresolvedLinkTarget);
+      return String.format(
+          "Symlink(link_name=%s, unresolved_target=%s)", linkName, unresolvedLinkTarget);
     }
   }
 

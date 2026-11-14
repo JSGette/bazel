@@ -878,6 +878,14 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
       assertThat(stored.hydrations.get()).isEqualTo(1);
       assertThat(stored.synchronousColdReads.get()).isEqualTo(0);
       assertThat(stored.residentReaders()).isEqualTo(0);
+      if (failCleanup) {
+        // A thrown close cannot certify release. The fixture throws after releasing its pin;
+        // retain the ambiguous owner until an idempotent lifecycle retry confirms retirement.
+        assertThat(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting())
+            .isSameInstanceAs(handoffObserver.owner);
+        assertThat(checkNotNull(handoffObserver.owner).isClosedForTesting()).isFalse();
+        getSkyframeExecutor().finishSkyWalkerResultTargets();
+      }
       assertThat(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting()).isNull();
       assertThat(checkNotNull(handoffObserver.owner).isClosedForTesting()).isTrue();
       // A redundant lifecycle cleanup is harmless and cannot decrement the released lease twice.

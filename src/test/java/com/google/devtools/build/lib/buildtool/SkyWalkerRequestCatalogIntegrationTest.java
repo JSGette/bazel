@@ -12,6 +12,8 @@ import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.CatalogResidency;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
+import com.google.testing.junit.testparameterinjector.TestParameter;
+import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,10 +25,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 
 /** Catalog page residency only; one native directory/package and final observers remain eager. */
-@RunWith(JUnit4.class)
+@RunWith(TestParameterInjector.class)
 public final class SkyWalkerRequestCatalogIntegrationTest extends BuildIntegrationTestCase {
   private final AtomicReference<SkyWalkerRequest> request = new AtomicReference<>();
 
@@ -48,15 +49,15 @@ public final class SkyWalkerRequestCatalogIntegrationTest extends BuildIntegrati
   }
 
   @Test(timeout = 180000)
-  public void thousandTargetsAndDirectoriesKeepCatalogPagesBoundedAndExecuteBeforeChildren()
-      throws Exception {
+  public void targetsAndDirectoriesKeepCatalogPagesBoundedAndExecuteBeforeChildren(
+      @TestParameter({"64", "1024", "4096", "16384"}) int entries) throws Exception {
     var lines = new ArrayList<String>();
     lines.add("genrule(name='early', outs=['early.out'], cmd='echo ready > $@')");
-    for (int i = 0; i < 1023; i++) {
+    for (int i = 0; i < entries - 1; i++) {
       lines.add("filegroup(name='t" + i + "')");
     }
     write("catalog/BUILD", lines.toArray(String[]::new));
-    for (int i = 0; i < 1024; i++) {
+    for (int i = 0; i < entries; i++) {
       write("catalog/d" + String.format("%04d", i) + "/keep.txt", "directory without a package");
     }
     CountDownLatch actionStarted = new CountDownLatch(1);
@@ -81,8 +82,8 @@ public final class SkyWalkerRequestCatalogIntegrationTest extends BuildIntegrati
           public void parsing(TargetParsingCompleteEvent event) {
             try {
               parsingCount.incrementAndGet();
-              assertThat(event.getLabels()).hasSize(1024);
-              assertThat(event.getOriginalPatternsToLabels().get("//catalog/...")).hasSize(1024);
+              assertThat(event.getLabels()).hasSize(entries);
+              assertThat(event.getOriginalPatternsToLabels().get("//catalog/...")).hasSize(entries);
               assertThat(event.getOriginalPatternsToLabels().get("//catalog:early")).hasSize(1);
             } catch (Throwable failure) {
               observations.add(failure);
@@ -125,10 +126,10 @@ public final class SkyWalkerRequestCatalogIntegrationTest extends BuildIntegrati
     assertThat(buildTarget("//catalog/...", "//catalog:early", "//catalog/...").getSuccess())
         .isTrue();
     assertThat(observations).isEmpty();
-    assertThat(directoryCount.get()).isEqualTo(1024);
-    assertThat(targetCount.get()).isEqualTo(1024);
+    assertThat(directoryCount.get()).isEqualTo(entries);
+    assertThat(targetCount.get()).isEqualTo(entries);
     assertThat(parsingCount.get()).isEqualTo(1);
-    assertThat(nativeListingPeak.get()).isEqualTo(1024);
+    assertThat(nativeListingPeak.get()).isEqualTo(entries);
     CatalogResidency finalResident = completed.get();
     assertThat(finalResident).isNotNull();
     assertThat(finalResident.peakPageRows()).isEqualTo(32);
@@ -140,6 +141,14 @@ public final class SkyWalkerRequestCatalogIntegrationTest extends BuildIntegrati
     assertThat(finalResident.deferredEvents()).isEqualTo(0);
     assertThat(finalResident.nativeDirectoryChildren()).isEqualTo(0);
     assertThat(request.get().receiptStoreClosedForTesting()).isTrue();
+    System.out.printf(
+        "SKYWALKER_CATALOG_SCALE {\"entries\":%d,\"target_window\":2,\"peak_page_rows\":%d,"
+            + "\"peak_page_bytes\":%d,\"native_listing_peak\":%d,\"parsing_events\":%d}%n",
+        entries,
+        finalResident.peakPageRows(),
+        finalResident.peakPageBytes(),
+        nativeListingPeak.get(),
+        parsingCount.get());
   }
 
   @Test(timeout = 180000)

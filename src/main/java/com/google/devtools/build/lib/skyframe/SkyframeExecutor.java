@@ -1202,6 +1202,14 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
   public void setSkyWalkerRequest(@Nullable SkyWalkerRequest request) {
     if (request != null) {
+      if (skyWalkerResultTargets != null && skyWalkerResultTargets != request.resultTargets()) {
+        checkState(
+            skyWalkerResultTargets.isClosing(),
+            "Previous SkyWalker command still owns active result targets");
+        // Failed retirement stays in this executor across commands. Finish it before admitting
+        // another command's result ownership; a permanent failure must not grow that set.
+        finishSkyWalkerResultTargets();
+      }
       checkState(
           skyWalkerResultTargets == null || skyWalkerResultTargets == request.resultTargets(),
           "Previous SkyWalker command still owns result targets");
@@ -1219,9 +1227,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       try {
         owned.close();
       } finally {
-        // A drained lease can report a failure after giving up its ownership. Retain only an
-        // unfinished store cleanup so shutdown or an explicit retry can finish retirement.
-        if (owned.isClosed()) {
+        // Failed lease or store cleanup remains owned for the next command/shutdown retry.
+        if (owned.isClosed() && skyWalkerResultTargets == owned) {
           skyWalkerResultTargets = null;
         }
       }

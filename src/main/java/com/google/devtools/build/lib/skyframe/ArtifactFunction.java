@@ -629,6 +629,30 @@ public final class ArtifactFunction implements SkyFunction {
       this.artifact = artifact;
     }
 
+    /** Exact diagnostic representative for a cold graph record; deliberately does not intern. */
+    public static DirectoryArtifactTraversalRequest forGraph(
+        RootedPath root, boolean skipTestingForSubpackage, Artifact artifact) {
+      return new DirectoryArtifactTraversalRequest(
+          DirectTraversalRoot.forRootedPath(root), skipTestingForSubpackage, artifact);
+    }
+
+    /** Root identity for the source-directory graph codec, without exposing traversal internals. */
+    public RootedPath graphRoot() {
+      if (root.getOutputArtifact() != null) {
+        throw new IllegalStateException("Generated traversal roots are not source observations");
+      }
+      return root.asRootedPath();
+    }
+
+    public boolean graphSkipsTestingForSubpackage() {
+      return skipTestingForSubpackage;
+    }
+
+    /** This artifact supplies diagnostics and is intentionally excluded from key equality. */
+    public Artifact graphDiagnosticArtifact() {
+      return artifact;
+    }
+
     @Override
     public DirectTraversalRoot root() {
       return root;
