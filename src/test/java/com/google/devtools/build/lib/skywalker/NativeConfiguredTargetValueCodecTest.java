@@ -17,6 +17,8 @@ import com.google.devtools.build.lib.analysis.RunfilesProvider;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProvider;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProviderMap;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProviderMapBuilder;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.analysis.constraints.EnvironmentCollection;
 import com.google.devtools.build.lib.analysis.constraints.SupportedEnvironments;
@@ -27,15 +29,20 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.packages.Info;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
+import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.ByteArrayOutputStream;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.LinkedList;
+import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -91,6 +98,84 @@ public final class NativeConfiguredTargetValueCodecTest extends BuildViewTestCas
     var out = new ByteArrayOutputStream();
     codec().write(value, out);
     return out.toByteArray();
+  }
+
+  private RuleConfiguredTargetValue withOptionLists(List<String> list) throws Exception {
+    var original = nativeValue("//probe:empty");
+    var target = original.getConfiguredTarget();
+    var options =
+        BuildOptions.of(
+            ImmutableList.of(CoreOptions.class), "--cpu=ct-snapshot-" + UUID.randomUUID());
+    var core = options.get(CoreOptions.class);
+    // Set the quiescent option snapshot before any key/checksum observes it.
+    core.setDefaultFeatures(list);
+    core.setHostFeatures(list);
+    var key =
+        ConfiguredTargetKey.builder()
+            .setLabel(target.getLabel())
+            .setConfigurationKey(BuildConfigurationKey.create(options))
+            .build();
+    return new RuleConfiguredTargetValue(
+        RuleConfiguredTarget.fromSerialization(
+            key,
+            target.getVisibility(),
+            target.getProvidersForSerialization(),
+            target.getConfigConditions(),
+            target.getImplicitDeps(),
+            target.getRuleClassId(),
+            target.getActions()),
+        original.getTransitivePackages());
+  }
+
+  private record OptionSnapshot(
+      byte[] bytes,
+      WeakReference<BuildOptions> options,
+      WeakReference<ConfiguredTargetKey> key,
+      WeakReference<List<String>> list) {}
+
+  private OptionSnapshot forgetOptionSnapshot(boolean immutable) throws Exception {
+    List<String> list = immutable ? ImmutableList.of("shared") : new ArrayList<>(List.of("shared"));
+    var value = withOptionLists(list);
+    var key = (ConfiguredTargetKey) value.getConfiguredTarget().getLookupKey();
+    return new OptionSnapshot(
+        encode(value),
+        new WeakReference<>(key.getConfigurationKey().getOptions()),
+        new WeakReference<>(key),
+        new WeakReference<>(list));
+  }
+
+  @Test
+  public void coldConfigurationSnapshotsPreserveSharedMutableAndImmutableListOccurrences()
+      throws Exception {
+    fixture();
+    for (boolean immutable : new boolean[] {false, true}) {
+      var record = forgetOptionSnapshot(immutable);
+      GcFinalization.awaitClear(record.key());
+      GcFinalization.awaitClear(record.options());
+      GcFinalization.awaitClear(record.list());
+      var restored = codec().read(record.bytes());
+      var options =
+          restored
+              .getConfiguredTarget()
+              .getLookupKey()
+              .getConfigurationKey()
+              .getOptions()
+              .get(CoreOptions.class);
+      assertThat(options.getDefaultFeatures()).containsExactly("shared");
+      assertThat(options.getDefaultFeatures()).isSameInstanceAs(options.getHostFeatures());
+      assertThat(options.getDefaultFeatures())
+          .isInstanceOf(immutable ? ImmutableList.class : ArrayList.class);
+    }
+  }
+
+  @Test
+  public void unsupportedOptionContainersRejectWithoutPoisoningTheNextOperation() throws Exception {
+    fixture();
+    var value = withOptionLists(new LinkedList<>(List.of("shared")));
+    assertThrows(SerializationException.class, () -> encode(value));
+    var supported = withOptionLists(new ArrayList<>(List.of("shared")));
+    assertThat(codec().read(encode(supported)).getConfiguredTarget().getLabel())
+        .isEqualTo(supported.getConfiguredTarget().getLabel());
   }
 
   @Test
@@ -311,7 +396,7 @@ public final class NativeConfiguredTargetValueCodecTest extends BuildViewTestCas
       assertThrows(SerializationException.class, () -> codec().read(truncated));
     }
     byte[] wrongFormat = bytes.clone();
-    wrongFormat[4]++;
+    wrongFormat[4] = 2; // Previous envelope omitted exact raw option snapshot occurrences.
     assertThrows(SerializationException.class, () -> codec().read(wrongFormat));
     var wrongRuntime =
         new NativeConfiguredTargetValueCodec(

@@ -68,11 +68,15 @@ import net.starlark.java.eval.Tuple;
  * enable a pager; mutable configured-target clearing and cross-value ownership remain separate
  * integration gates. The caller must serialize a quiescent local value and authenticate stored
  * bytes; the header binds the codec schema and runtime, not payload integrity.
+ *
+ * <p>Configuration representatives use the finite raw-options snapshot mode and a fresh admitted
+ * identity domain per operation. Native key interners retain their normal representative selection;
+ * this is not a cross-page identity guarantee or support for arbitrary option container classes.
  */
 public final class NativeConfiguredTargetValueCodec {
-  private static final byte[] MAGIC = {'S', 'W', 'C', 'T', 2};
+  private static final byte[] MAGIC = {'S', 'W', 'C', 'T', 3};
   private static final int HEADER_BYTES = MAGIC.length + 32;
-  private static final String FORMAT = "strict-native-filegroup-envelope-v2";
+  private static final String FORMAT = "strict-native-filegroup-envelope-v3";
   private static final int MAX_PROVIDERS = 6;
   private static final int MAX_GROUPS = 4096;
   private static final SupportedEnvironments EMPTY_SUPPORTED_ENVIRONMENTS = emptyEnvironments();
@@ -94,7 +98,8 @@ public final class NativeConfiguredTargetValueCodec {
       throw new IllegalArgumentException("Invalid local configured-target record limit");
     }
     this.maximumRecordBytes = maximumRecordBytes;
-    NativeBuildOptionsCodec options = new NativeBuildOptionsCodec(optionClasses, runtimeIdentity);
+    NativeBuildOptionsCodec options =
+        NativeBuildOptionsCodec.forSnapshots(optionClasses, runtimeIdentity);
     var builder =
         ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false).computeChecksum(true);
     NativeAnalysisObjectCodecs.addTo(builder, options);
@@ -150,7 +155,7 @@ public final class NativeConfiguredTargetValueCodec {
     var output = new LimitedOutput(destination, maximumRecordBytes);
     output.write(MAGIC);
     output.write(identity);
-    var operation = NativeAnalysisObjectCodecs.operation(registry, fileSystem, limits);
+    var operation = NativeAnalysisObjectCodecs.operation(registry, fileSystem, limits, true);
     operation.serializeMemoizedToStream(value, output, 256);
   }
 
@@ -169,7 +174,7 @@ public final class NativeConfiguredTargetValueCodec {
         throw invalid("Configured-target schema/runtime identity differs");
       }
     }
-    var operation = NativeAnalysisObjectCodecs.operation(registry, fileSystem, limits);
+    var operation = NativeAnalysisObjectCodecs.operation(registry, fileSystem, limits, true);
     byte[] body = operation.copyInput(record, HEADER_BYTES);
     Object value = operation.deserializeMemoized(body);
     if (!(value instanceof RuleConfiguredTargetValue target)) {
