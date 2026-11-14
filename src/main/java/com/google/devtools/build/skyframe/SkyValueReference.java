@@ -34,7 +34,9 @@ public interface SkyValueReference extends SkyValue {
    * fences new reads immediately and never blocks a worker; its future completes only after the pin
    * is actually retired. Existing leases remain valid until closed. Implementations retain
    * unfinished or failed cleanup independently of this Java object's reachability, and repeated
-   * close calls retry failure without releasing another generation's ownership.
+   * close calls retry failure without releasing another generation's ownership. Backend cleanup
+   * fences must report retained asynchronous failures even if the consumer drops the close future
+   * and a later retry succeeds.
    */
   interface ReadScope {
     @Nullable
@@ -103,22 +105,36 @@ public interface SkyValueReference extends SkyValue {
    *
    * <p>The returned immutable object is owned by the caller. The caller's retention is not covered
    * by the reference's resident-byte accounting. Native dependency reads use the async path
-   * instead.
+   * instead. For scoped references this closes the decoded lease and waits up to 30 seconds for
+   * actual read-pin retirement before returning. Failed reads start cleanup without waiting behind
+   * a failed decoded-lease close; the backend keeps ownership and reports unfinished cleanup.
    */
   default SkyValue readBlocking() {
-    while (true) {
-      Lease lease = acquireResident();
-      if (lease != null) {
-        try (lease) {
-          return lease.value();
+    ReadScope scope = SkyValueReadScopes.open(this);
+    Throwable failure = null;
+    try {
+      while (true) {
+        Lease lease = scope == null ? acquireResident() : scope.acquireResident();
+        if (lease != null) {
+          try (lease) {
+            return lease.value();
+          }
+        }
+        try {
+          Uninterruptibles.getUninterruptibly(
+              scope == null ? requestResident() : scope.requestResident());
+        } catch (ExecutionException e) {
+          throw new UnavailableException("Cannot restore a retained Skyframe value", e.getCause());
+        } catch (CancellationException e) {
+          throw new UnavailableException("Restoring a retained Skyframe value was cancelled", e);
         }
       }
-      try {
-        Uninterruptibles.getUninterruptibly(requestResident());
-      } catch (ExecutionException e) {
-        throw new UnavailableException("Cannot restore a retained Skyframe value", e.getCause());
-      } catch (CancellationException e) {
-        throw new UnavailableException("Restoring a retained Skyframe value was cancelled", e);
+    } catch (RuntimeException | Error e) {
+      failure = e;
+      throw e;
+    } finally {
+      if (scope != null) {
+        SkyValueReadScopes.close(scope, failure, failure == null);
       }
     }
   }

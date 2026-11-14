@@ -23,6 +23,7 @@ SKYFRAME_OBJECT_SRCS = [
     "SkyFunctionName.java",
     "SkyKey.java",
     "SkyValue.java",
+    "SkyValueReadScopes.java",
     "SkyValueReference.java",
 ]
 

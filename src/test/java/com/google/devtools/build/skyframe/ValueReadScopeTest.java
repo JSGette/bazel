@@ -30,6 +30,212 @@ public final class ValueReadScopeTest {
   private record Value(int number) implements SkyValue {}
 
   @Test
+  public void compatibilityReadWaitsForItsOwnScopeAndPreservesInterrupt() throws Exception {
+    var reference = new Reference();
+    var worker = Executors.newSingleThreadExecutor();
+    try {
+      var result =
+          worker.submit(
+              () -> {
+                Thread.currentThread().interrupt();
+                try {
+                  SkyValue value = reference.readBlocking();
+                  assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                  return value;
+                } finally {
+                  Thread.interrupted();
+                }
+              });
+      assertThat(reference.opened.await(5, TimeUnit.SECONDS)).isTrue();
+      Scope scope = reference.scopes.getFirst();
+      scope.resident = true;
+      scope.ready.set(null);
+      assertThat(scope.closing.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(result.isDone()).isFalse();
+      assertThat(scope.readers.get()).isEqualTo(0);
+      scope.retired.set(null);
+      assertThat(result.get(5, TimeUnit.SECONDS)).isSameInstanceAs(scope.payload);
+      assertThat(reference.scopes).hasSize(1);
+      assertThat(scope.closeCalls.get()).isEqualTo(1);
+    } finally {
+      for (Scope scope : reference.scopes) {
+        scope.ready.set(null);
+        scope.retired.set(null);
+      }
+      worker.shutdownNow();
+      assertThat(worker.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  public void compatibilityFailureStartsCleanupWithoutWaitingBehindFailedLease() throws Exception {
+    var reference =
+        new Reference() {
+          @Override
+          public ReadScope openReadScope() {
+            Scope scope = (Scope) super.openReadScope();
+            scope.resident = true;
+            scope.failLease = true;
+            return scope;
+          }
+        };
+    var worker = Executors.newSingleThreadExecutor();
+    try {
+      var result =
+          worker.submit(() -> assertThrows(IllegalStateException.class, reference::readBlocking));
+      assertThat(result.get(5, TimeUnit.SECONDS)).hasMessageThat().contains("decoded lease close");
+      Scope scope = reference.scopes.getFirst();
+      assertThat(scope.closeRequested).isTrue();
+      assertThat(scope.readers.get()).isEqualTo(1);
+      assertThat(scope.retired.isDone()).isFalse();
+      assertThat(scope.ready.isCancelled()).isFalse();
+    } finally {
+      worker.shutdownNow();
+      assertThat(worker.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  public void compatibilityReadKeepsPrimaryAndTerminalCleanupFailure() {
+    var reference =
+        new Reference() {
+          @Override
+          public ReadScope openReadScope() {
+            Scope scope = (Scope) super.openReadScope();
+            scope.ready.setException(new IOException("Missing retained page"));
+            scope.failClose = true;
+            return scope;
+          }
+        };
+    var failure =
+        assertThrows(SkyValueReference.UnavailableException.class, reference::readBlocking);
+    assertThat(failure).hasCauseThat().hasMessageThat().contains("Missing retained page");
+    assertThat(failure.getSuppressed()).hasLength(1);
+    assertThat(failure.getSuppressed()[0]).hasCauseThat().hasMessageThat().contains("scope close");
+    assertThat(reference.scopes.getFirst().closeCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void walkableConsumersOwnIndependentScopesAndCloseWithoutWaiting() throws Exception {
+    var reference = new Reference();
+    reference.newScopesResident = true;
+    WalkableGraph walkable = walkable(reference);
+    SkyValueReference.Lease first =
+        walkable.acquireValue(GraphTester.skyKey("compatibility-scope"));
+    SkyValueReference.Lease second =
+        walkable.acquireValue(GraphTester.skyKey("compatibility-scope"));
+    Scope firstScope = reference.scopes.getFirst();
+    Scope secondScope = reference.scopes.getLast();
+    first.close();
+    assertThat(firstScope.closeRequested).isTrue();
+    assertThat(firstScope.readers.get()).isEqualTo(0);
+    assertThat(firstScope.retired.isDone()).isFalse();
+    assertThat(secondScope.closeRequested).isFalse();
+    assertThat(second.value()).isSameInstanceAs(secondScope.payload);
+    second.close();
+    assertThat(secondScope.readers.get()).isEqualTo(0);
+    firstScope.retired.set(null);
+    secondScope.retired.set(null);
+    first.close();
+    second.close();
+    assertThat(reference.scopes).hasSize(2);
+  }
+
+  @Test
+  public void walkableFailedLeaseAndScopeClosePreserveBothFailuresAndRetryExactLease()
+      throws Exception {
+    var reference = new Reference();
+    reference.newScopesResident = true;
+    reference.newScopesAutoRetire = true;
+    var lease = walkable(reference).acquireValue(GraphTester.skyKey("compatibility-scope"));
+    Scope scope = reference.scopes.getFirst();
+    scope.failLease = true;
+    scope.failClose = true;
+    var failure = assertThrows(IllegalStateException.class, lease::close);
+    assertThat(failure.getSuppressed()).hasLength(1);
+    assertThat(scope.readers.get()).isEqualTo(1);
+    scope.failLease = false;
+    scope.failClose = false;
+    lease.close();
+    assertThat(scope.readers.get()).isEqualTo(0);
+    assertThat(scope.retired.isDone()).isTrue();
+    assertThat(reference.scopes).hasSize(1);
+  }
+
+  @Test
+  public void walkableInterruptedHydrationRetiresScopeWithoutCancellingProducer() throws Exception {
+    var reference = new Reference();
+    WalkableGraph walkable = walkable(reference);
+    var finished = SettableFuture.<Throwable>create();
+    Thread worker =
+        new Thread(
+            () -> {
+              try {
+                walkable.acquireValue(GraphTester.skyKey("compatibility-scope"));
+                finished.set(new AssertionError("Cold lookup unexpectedly completed"));
+              } catch (Throwable failure) {
+                finished.set(failure);
+              }
+            });
+    worker.start();
+    try {
+      assertThat(reference.opened.await(5, TimeUnit.SECONDS)).isTrue();
+      worker.interrupt();
+      assertThat(finished.get(5, TimeUnit.SECONDS)).isInstanceOf(InterruptedException.class);
+      Scope scope = reference.scopes.getFirst();
+      assertThat(scope.closeRequested).isTrue();
+      assertThat(scope.ready.isCancelled()).isFalse();
+      assertThat(scope.retired.isCancelled()).isFalse();
+      assertThat(scope.readers.get()).isEqualTo(0);
+      scope.ready.set(null);
+      scope.retired.set(null);
+    } finally {
+      worker.interrupt();
+      worker.join(TimeUnit.SECONDS.toMillis(5));
+      assertThat(worker.isAlive()).isFalse();
+    }
+  }
+
+  @Test
+  public void walkableInterruptedAfterAcquireKeepsInterruptionPrimaryIfLeaseCloseFails()
+      throws Exception {
+    var reference =
+        new Reference() {
+          @Override
+          public ReadScope openReadScope() {
+            Scope scope = (Scope) super.openReadScope();
+            scope.resident = true;
+            scope.failLease = true;
+            scope.interruptOnAcquire = true;
+            return scope;
+          }
+        };
+    WalkableGraph walkable = walkable(reference);
+    try {
+      var failure =
+          assertThrows(
+              InterruptedException.class,
+              () -> walkable.acquireValue(GraphTester.skyKey("compatibility-scope")));
+      assertThat(failure.getSuppressed()).hasLength(1);
+      assertThat(failure.getSuppressed()[0]).hasMessageThat().contains("decoded lease close");
+      assertThat(reference.scopes.getFirst().closeRequested).isTrue();
+      assertThat(reference.scopes.getFirst().closeCalls.get()).isEqualTo(1);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  private static WalkableGraph walkable(SkyValueReference reference) throws Exception {
+    var graph = new InMemoryGraphImpl();
+    SkyKey key = GraphTester.skyKey("compatibility-scope");
+    var entry = graph.createIfAbsentBatch(null, QueryableGraph.Reason.OTHER, List.of(key)).get(key);
+    entry.addReverseDepAndCheckIfDone(null);
+    entry.markRebuilding();
+    entry.setValue(reference, IntVersion.of(0), null);
+    return new DelegatingWalkableGraph(graph);
+  }
+
+  @Test
   public void scopeIsOwnedBeforeAnyDecodedLeaseAndSurvivesRepeatedLookup() throws Exception {
     var retirement = new ValueLeaseRetirement();
     var owner = new ValueLeaseOwner(retirement);
@@ -314,6 +520,7 @@ public final class ValueReadScopeTest {
     volatile boolean autoRetire;
     volatile boolean failClose;
     volatile boolean failLease;
+    volatile boolean interruptOnAcquire;
     volatile boolean closeRequested;
 
     @Override
@@ -324,6 +531,9 @@ public final class ValueReadScopeTest {
         return null;
       }
       readers.incrementAndGet();
+      if (interruptOnAcquire) {
+        Thread.currentThread().interrupt();
+      }
       return new SkyValueReference.Lease() {
         boolean closed;
 
