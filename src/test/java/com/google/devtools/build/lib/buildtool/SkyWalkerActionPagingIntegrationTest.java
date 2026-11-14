@@ -149,6 +149,94 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
         "--genrule_strategy=standalone");
   }
 
+  @Test
+  public void traceDescribesRejectedPayloadClassesAndCommandTotals() throws Exception {
+    addOptions("--experimental_skywalker_trace");
+    writeDiagnosticSymlinkFixture();
+    buildTarget("//diagnostics:sym");
+    assertThat(
+            Iterables.getOnlyElement(getArtifacts("//diagnostics:sym"))
+                .getPath()
+                .readSymbolicLink()
+                .getPathString())
+        .isEqualTo("/skywalker-diagnostic-target");
+    String prefix = "SkyWalker action-payload rejection ";
+    int records = 0;
+    int summaries = 0;
+    boolean symlinkFound = false;
+    for (var event : events.collector()) {
+      String message = event.getMessage();
+      if (!message.startsWith(prefix)) {
+        continue;
+      }
+      assertThat(message.length()).isAtMost(4096);
+      if (message.contains("\"type\":\"summary\"")) {
+        summaries++;
+        assertThat(message).contains("\"omitted\":0");
+      } else {
+        records++;
+        if (message.contains("\"action_label\":\"//diagnostics:sym\"")) {
+          assertThat(message).contains("\"mnemonic\":\"UnresolvedSymlink\"");
+          assertThat(message).contains("Artifact$UnresolvedSymlinkArtifact");
+          assertThat(message).contains("FileArtifactValue$UnresolvedSymlinkArtifactValue");
+          symlinkFound = true;
+        }
+      }
+    }
+    assertThat(records).isAtLeast(1);
+    assertThat(records).isAtMost(64);
+    assertThat(summaries).isEqualTo(1);
+    assertThat(symlinkFound).isTrue();
+    assertThat(
+            getSkyframeExecutor()
+                .getSkyWalkerActionValuePagerForTesting()
+                .snapshot()
+                .unsupportedValues())
+        .isAtLeast(1);
+  }
+
+  @Test
+  public void rejectedPayloadDiagnosticsRemainOffWithoutTrace() throws Exception {
+    writeDiagnosticSymlinkFixture();
+    buildTarget("//diagnostics:sym");
+    assertDoesNotContainEvent("SkyWalker action-payload rejection ");
+    assertThat(
+            getSkyframeExecutor()
+                .getSkyWalkerActionValuePagerForTesting()
+                .snapshot()
+                .unsupportedValues())
+        .isAtLeast(1);
+  }
+
+  private void writeDiagnosticSymlinkFixture() throws Exception {
+    write(
+        "diagnostics/defs.bzl",
+        """
+        def _impl(ctx):
+            sym = ctx.actions.declare_symlink(ctx.label.name)
+            ctx.actions.symlink(output = sym, target_path = "/skywalker-diagnostic-target")
+            return DefaultInfo(files = depset([sym]))
+
+        symlink = rule(implementation = _impl)
+        """);
+    write(
+        "diagnostics/BUILD",
+        """
+        load(":defs.bzl", "symlink")
+
+        symlink(name = "sym")
+        """);
+  }
+
+  @Test
+  public void requestTraceWithoutActionPagingDoesNotEmitPayloadDiagnostics() throws Exception {
+    addOptions("--experimental_skywalker_trace", "--noexperimental_skywalker_page_action_values");
+    write("diagnostics/BUILD", "genrule(name='file', outs=['file.out'], cmd='touch $@')");
+    buildTarget("//diagnostics:file");
+    assertContainsEvent("SKYWALKER {");
+    assertDoesNotContainEvent("SkyWalker action-payload rejection ");
+  }
+
   @Test(timeout = 120000)
   public void lateConsumerHydratesDoneGraphNodeWithoutRepeatingProducer() throws Exception {
     runLateConsumerScenario(/* distinctSharedOwner= */ false);

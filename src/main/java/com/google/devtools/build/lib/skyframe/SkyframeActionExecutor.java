@@ -227,6 +227,8 @@ public final class SkyframeActionExecutor {
   private volatile BiFunction<ActionLookupData, ActionExecutionValue, SkyValueReference>
       completedActionValueFactory;
 
+  @Nullable private SkyWalkerActionPayloadDiagnostics actionPayloadDiagnostics;
+
   @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
 
   void setNativeExecutionTrace(@Nullable NativeExecutionTrace trace) {
@@ -379,6 +381,12 @@ public final class SkyframeActionExecutor {
     }
 
     var buildRequestOptions = options.getOptions(BuildRequestOptions.class);
+    this.actionPayloadDiagnostics =
+        SkyWalkerActionPayloadDiagnostics.create(
+            buildRequestOptions.getSkyWalker()
+                && buildRequestOptions.getSkyWalkerPageActionValues()
+                && buildRequestOptions.getSkyWalkerTrace(),
+            reporter);
 
     // Start with a new map each build so there's no issue with internal resizing.
     this.buildActionMap = new ConcurrentHashMap<>();
@@ -443,6 +451,11 @@ public final class SkyframeActionExecutor {
     }
     SkyValueReference reference = factory.apply(key, value);
     if (reference == null) {
+      // The factory has returned, so diagnostics cannot call the reporter under a pager lock.
+      var diagnostics = actionPayloadDiagnostics;
+      if (diagnostics != null) {
+        diagnostics.rejected(key, action, value);
+      }
       return value;
     }
     // The shared-action state owns the primary action's result. A different shared owner's
@@ -574,6 +587,8 @@ public final class SkyframeActionExecutor {
   }
 
   void executionOver() {
+    var diagnostics = actionPayloadDiagnostics;
+    actionPayloadDiagnostics = null;
     // These may transitively holds a bunch of heavy objects, so it's important to clear it at the
     // end of a build.
     this.reporter = null;
@@ -591,6 +606,9 @@ public final class SkyframeActionExecutor {
     this.outputDirectoryHelper = null;
     this.actionConcurrencyMeter.stop();
     this.actionConcurrencyMeter = null;
+    if (diagnostics != null) {
+      diagnostics.finish();
+    }
   }
 
   /**

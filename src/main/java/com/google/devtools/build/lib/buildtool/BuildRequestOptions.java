@@ -578,7 +578,9 @@ public abstract class BuildRequestOptions extends OptionsBase {
       defaultValue = "false",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.TERMINAL_OUTPUT},
-      help = "Emit SkyWalker causal progress events as JSON info messages.")
+      help =
+          "Emit SkyWalker causal progress events as JSON info messages and, when action paging is"
+              + " enabled, bounded rejected-payload class diagnostics.")
   public abstract boolean getSkyWalkerTrace();
 
   @Option(

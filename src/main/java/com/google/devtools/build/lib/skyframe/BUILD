@@ -2259,6 +2259,7 @@ java_library(
     name = "skyframe_action_executor",
     srcs = [
         "RewoundActionOutputChecker.java",
+        "SkyWalkerActionPayloadDiagnostics.java",
         "SkyframeActionExecutor.java",
     ],
     deps = [
