@@ -7,12 +7,15 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeNoException;
 import static org.junit.Assume.assumeTrue;
 
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.ClearState;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphSequence;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.MutableGeneration;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,6 +38,482 @@ public final class SqliteCompletionStoreTest {
   private static final CandidateKey KEY =
       new CandidateKey("target://:real", "snapshot-1", "test-v1");
   @Rule public final TemporaryFolder temporary = new TemporaryFolder();
+
+  private static final Digest MUTABLE_NATIVE_KEY = new Digest("ac".repeat(32));
+
+  private static MutableGeneration stageMutable(
+      SqliteCompletionStore.Batch batch,
+      GraphNamespace namespace,
+      long generation,
+      CandidateKey key,
+      String payload)
+      throws IOException {
+    Digest value = batch.put(bytes(payload), List.of());
+    Digest certificate = batch.put(bytes("mutable-native-key-binding"), List.of(value));
+    return new MutableGeneration(
+        namespace, generation, MUTABLE_NATIVE_KEY, new Candidate(key, value, certificate));
+  }
+
+  private static MutableGeneration publishMutable(
+      SqliteCompletionStore store, GraphNamespace namespace, CandidateKey key, String payload)
+      throws Exception {
+    store.registerGraphNamespace(namespace);
+    long generation =
+        store.reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1).firstInclusive();
+    try (var batch = store.newBatch()) {
+      MutableGeneration identity = stageMutable(batch, namespace, generation, key, payload);
+      try (var ready = batch.completeMutable(identity, ClearState.NONE)) {
+        batch.commit();
+        assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+      }
+      return identity;
+    }
+  }
+
+  @Test
+  public void mutablePublicationIsAtomicAndClearStateSurvivesReopenMonotonically()
+      throws Exception {
+    Path database = temporary.getRoot().toPath().resolve("mutable.db");
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    MutableGeneration identity;
+    try (var store = open(database)) {
+      store.registerGraphNamespace(namespace);
+      long generation =
+          store
+              .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+              .firstInclusive();
+      try (var batch = store.newBatch()) {
+        identity = stageMutable(batch, namespace, generation, KEY, "full native value");
+        try (var ready = batch.completeMutable(identity, ClearState.NONE)) {
+          assertThat(store.lookup(KEY)).isEmpty();
+          MutableGeneration exact = identity;
+          assertThrows(IOException.class, () -> store.readClearState(exact));
+          batch.commit();
+          assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+          assertThat(store.readClearState(identity)).isEqualTo(ClearState.NONE);
+          assertThat(store.advanceClearState(identity, ClearState.PACKAGES))
+              .isEqualTo(ClearState.PACKAGES);
+          assertThat(store.advanceClearState(identity, ClearState.NONE))
+              .isEqualTo(ClearState.PACKAGES);
+          assertThat(store.removeMutableGeneration(identity)).isFalse();
+        }
+      }
+    }
+    try (var store = open(database)) {
+      assertThat(store.readClearState(identity)).isEqualTo(ClearState.PACKAGES);
+      assertThat(store.advanceClearState(identity, ClearState.ALL)).isEqualTo(ClearState.ALL);
+      assertThat(store.advanceClearState(identity, ClearState.PACKAGES)).isEqualTo(ClearState.ALL);
+    }
+    try (var store = open(database)) {
+      assertThat(store.readClearState(identity)).isEqualTo(ClearState.ALL);
+    }
+  }
+
+  @Test
+  public void mutableBindingRejectsOrdinaryBypassesAndUnreservedOrChangedIdentities()
+      throws Exception {
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    try (var store = open(temporary.getRoot().toPath().resolve("mutable-bindings.db"))) {
+      MutableGeneration identity = publishMutable(store, namespace, KEY, "original");
+      assertThrows(IOException.class, () -> store.remove(KEY));
+      assertThrows(IOException.class, () -> store.remove(identity.candidate()));
+      try (var batch = store.newBatch();
+          var ready =
+              batch.complete(
+                  KEY, identity.candidate().value(), identity.candidate().certificate())) {
+        assertThrows(IOException.class, batch::commit);
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+      for (MutableGeneration changed :
+          List.of(
+              new MutableGeneration(
+                  namespace, identity.generation() + 1, identity.nativeKey(), identity.candidate()),
+              new MutableGeneration(
+                  namespace,
+                  identity.generation(),
+                  new Digest("bc".repeat(32)),
+                  identity.candidate()),
+              new MutableGeneration(
+                  new GraphNamespace(namespace.ownerEpoch(), UUID.randomUUID()),
+                  identity.generation(),
+                  identity.nativeKey(),
+                  identity.candidate()),
+              new MutableGeneration(
+                  namespace,
+                  identity.generation(),
+                  identity.nativeKey(),
+                  new Candidate(
+                      KEY, new Digest("de".repeat(32)), identity.candidate().certificate())))) {
+        assertThrows(IOException.class, () -> store.readClearState(changed));
+        assertThrows(IOException.class, () -> store.advanceClearState(changed, ClearState.ALL));
+        assertThrows(IOException.class, () -> store.removeMutableGeneration(changed));
+        try (var batch = store.newBatch();
+            var ready = batch.completeMutable(changed, ClearState.NONE)) {
+          assertThrows(IOException.class, batch::commit);
+          assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+        }
+      }
+      assertThat(store.readClearState(identity)).isEqualTo(ClearState.NONE);
+      assertThat(store.pendingBytes().usedBytes()).isEqualTo(0);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void mutableStateCannotBeAttachedToAnAlreadyPublishedOrdinaryCandidate() throws Exception {
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    try (var store = open(temporary.getRoot().toPath().resolve("mutable-attach.db"))) {
+      store.registerGraphNamespace(namespace);
+      long generation =
+          store
+              .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+              .firstInclusive();
+      MutableGeneration identity;
+      try (var batch = store.newBatch()) {
+        identity = stageMutable(batch, namespace, generation, KEY, "ordinary");
+        try (var ready =
+            batch.complete(KEY, identity.candidate().value(), identity.candidate().certificate())) {
+          batch.commit();
+          assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+        }
+      }
+      try (var batch = store.newBatch();
+          var ready = batch.completeMutable(identity, ClearState.NONE)) {
+        assertThrows(IOException.class, batch::commit);
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+      assertThrows(IOException.class, () -> store.readClearState(identity));
+      assertThat(store.remove(identity.candidate())).isTrue();
+    }
+  }
+
+  @Test
+  public void ambiguousMutablePublicationRetryPreservesInterveningClearAndInitialMask()
+      throws Exception {
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    try (var store = open(temporary.getRoot().toPath().resolve("mutable-retry.db"))) {
+      store.registerGraphNamespace(namespace);
+      long generation =
+          store
+              .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+              .firstInclusive();
+      MutableGeneration identity;
+      store.setCommitHookForTesting(
+          point -> {
+            if (point == SqliteCompletionStore.CommitPoint.AFTER_COMMIT) {
+              throw new IllegalStateException("ambiguous publication");
+            }
+          });
+      try (var batch = store.newBatch()) {
+        identity = stageMutable(batch, namespace, generation, KEY, "retry original");
+        try (var ready = batch.completeMutable(identity, ClearState.NONE)) {
+          assertThrows(IOException.class, batch::commit);
+          assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+        }
+      }
+      store.setCommitHookForTesting(unused -> {});
+      assertThat(store.advanceClearState(identity, ClearState.ALL)).isEqualTo(ClearState.ALL);
+      try (var batch = store.newBatch();
+          var ready = batch.completeMutable(identity, ClearState.NONE)) {
+        batch.commit();
+        assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+        assertThat(store.readClearState(identity)).isEqualTo(ClearState.ALL);
+      }
+      try (var batch = store.newBatch();
+          var ready = batch.completeMutable(identity, ClearState.PACKAGES)) {
+        assertThrows(IOException.class, batch::commit);
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+      assertThat(store.readClearState(identity)).isEqualTo(ClearState.ALL);
+    }
+  }
+
+  @Test
+  public void mutableRetirementKeepsPinsAndOwnersAndFencesRecreatedIdenticalCandidate()
+      throws Exception {
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    Path database = temporary.getRoot().toPath().resolve("mutable-replacement.db");
+    MutableGeneration original;
+    MutableGeneration replacement;
+    try (var store = open(database)) {
+      original = publishMutable(store, namespace, KEY, "identical bytes");
+      var owner =
+          new GraphRecord(
+              new GraphOwner(namespace.ownerEpoch(), 7, 9),
+              original.candidate(),
+              original.nativeKey(),
+              bytes("identical bytes").length);
+      store.retainGraphOwner(owner);
+      assertThat(store.removeMutableGeneration(original)).isFalse();
+      try (var pin = store.lookupGraphOwner(owner)) {
+        assertThat(store.releaseGraphOwner(owner)).isTrue();
+        assertThat(store.removeMutableGeneration(original)).isFalse();
+        assertThat(pin.candidate()).isEqualTo(original.candidate());
+      }
+      assertThat(store.removeMutableGeneration(original)).isTrue();
+      assertThat(store.removeMutableGeneration(original)).isFalse();
+      assertThat(store.collectGarbage()).isEqualTo(2);
+      replacement = publishMutable(store, namespace, KEY, "identical bytes");
+      assertThat(replacement.candidate()).isEqualTo(original.candidate());
+      assertThat(replacement.generation()).isGreaterThan(original.generation());
+      assertThrows(IOException.class, () -> store.advanceClearState(original, ClearState.ALL));
+      assertThat(store.removeMutableGeneration(original)).isFalse();
+      try (var batch = store.newBatch();
+          var ready = batch.completeMutable(original, ClearState.NONE)) {
+        assertThrows(IOException.class, batch::commit);
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+      assertThat(store.readClearState(replacement)).isEqualTo(ClearState.NONE);
+    }
+    try (var store = open(database)) {
+      assertThrows(IOException.class, () -> store.readClearState(original));
+      assertThat(store.readClearState(replacement)).isEqualTo(ClearState.NONE);
+    }
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var statement = db.createStatement();
+        var rows =
+            statement.executeQuery("SELECT count(*),sum(retired) FROM mutable_generations")) {
+      assertThat(rows.next()).isTrue();
+      assertThat(rows.getInt(1))
+          .isEqualTo(2); // Explicit persistent tombstone cost, no bounded-disk claim.
+      assertThat(rows.getInt(2)).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void mutableClearCommitFailuresRemainVisibleAndRetryOnlyMovesForward() throws Exception {
+    for (var point : SqliteCompletionStore.GraphOwnerCommitPoint.values()) {
+      var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+      Path database = temporary.newFolder("mutable-update-" + point).toPath().resolve("store.db");
+      try (var store = open(database)) {
+        var identity = publishMutable(store, namespace, KEY, "mutable update");
+        store.setClearStateCommitHookForTesting(
+            reached -> {
+              if (reached == point) {
+                throw new IllegalStateException("injected clear commit " + point);
+              }
+            });
+        assertThat(
+                assertThrows(
+                    IOException.class,
+                    () -> store.advanceClearState(identity, ClearState.PACKAGES)))
+            .hasCauseThat()
+            .hasMessageThat()
+            .contains("injected clear commit");
+        assertThat(store.readClearState(identity))
+            .isEqualTo(
+                point == SqliteCompletionStore.GraphOwnerCommitPoint.AFTER_COMMIT
+                    ? ClearState.PACKAGES
+                    : ClearState.NONE);
+        store.setClearStateCommitHookForTesting(unused -> {});
+        assertThat(store.advanceClearState(identity, ClearState.PACKAGES))
+            .isEqualTo(ClearState.PACKAGES);
+        assertThat(store.advanceClearState(identity, ClearState.ALL)).isEqualTo(ClearState.ALL);
+      }
+    }
+  }
+
+  @Test
+  public void malformedMutableStateAndMissingRowsCannotBecomeOrdinaryCandidates() throws Exception {
+    for (String corruption :
+        List.of(
+            "clear_mask=2",
+            "clear_mask=1.5",
+            "clear_mask='bad'",
+            "initial_mask=3",
+            "retired=2",
+            "retired=0.5",
+            "state_hash='short'",
+            "state_hash='" + "00".repeat(32) + "'",
+            "native_key='" + "ed".repeat(32) + "'")) {
+      Path database = temporary.newFolder().toPath().resolve("mutable-corrupt.db");
+      var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+      MutableGeneration identity;
+      try (var store = open(database)) {
+        identity = publishMutable(store, namespace, KEY, "corrupt");
+      }
+      try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+          var sql = db.createStatement()) {
+        sql.execute("PRAGMA ignore_check_constraints=ON");
+        assertThat(sql.executeUpdate("UPDATE mutable_generations SET " + corruption)).isEqualTo(1);
+      }
+      try (var store = open(database)) {
+        assertThrows(IOException.class, () -> store.readClearState(identity));
+        assertThrows(IOException.class, () -> store.advanceClearState(identity, ClearState.ALL));
+        assertThrows(IOException.class, () -> store.removeMutableGeneration(identity));
+        assertThrows(IOException.class, () -> store.remove(KEY));
+        try (var batch = store.newBatch();
+            var ready =
+                batch.complete(
+                    KEY, identity.candidate().value(), identity.candidate().certificate())) {
+          assertThrows(IOException.class, batch::commit);
+          assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+        }
+      }
+    }
+    Path database = temporary.newFolder().toPath().resolve("mutable-missing.db");
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    MutableGeneration identity;
+    try (var store = open(database)) {
+      identity = publishMutable(store, namespace, KEY, "missing");
+    }
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var sql = db.createStatement()) {
+      sql.execute("PRAGMA foreign_keys=OFF");
+      assertThat(sql.executeUpdate("DELETE FROM mutable_generations")).isEqualTo(1);
+    }
+    try (var store = open(database)) {
+      assertThrows(IOException.class, () -> store.readClearState(identity));
+      assertThrows(IOException.class, () -> store.remove(KEY));
+      try (var batch = store.newBatch();
+          var ready = batch.completeMutable(identity, ClearState.NONE)) {
+        assertThrows(IOException.class, batch::commit);
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+    }
+  }
+
+  @Test
+  public void mutableMetadataIsAdmittedAndAbandonmentNeverCreatesState() throws Exception {
+    var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+    try (var store = open(temporary.getRoot().toPath().resolve("mutable-admission.db"))) {
+      store.registerGraphNamespace(namespace);
+      long generation =
+          store
+              .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+              .firstInclusive();
+      MutableGeneration identity;
+      try (var batch = store.newBatch()) {
+        identity = stageMutable(batch, namespace, generation, KEY, "abandoned");
+        var ready = batch.completeMutable(identity, ClearState.ALL);
+        batch.close();
+        assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+      }
+      assertThrows(IOException.class, () -> store.readClearState(identity));
+      assertThat(store.lookup(KEY)).isEmpty();
+      assertThat(store.pendingBytes().usedBytes()).isEqualTo(0);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+      var tiny = new ByteBudget(1);
+      try (var batch = store.newBatch(tiny)) {
+        assertThrows(IOException.class, () -> batch.completeMutable(identity, ClearState.NONE));
+        assertThat(tiny.snapshot().usedBytes()).isEqualTo(0);
+        assertThat(store.pinCountForTesting()).isEqualTo(0);
+      }
+    }
+  }
+
+  @Test
+  public void everyInitialClearStateIsPreservedAndCannotBeResetByPublicationRetry()
+      throws Exception {
+    for (ClearState initial : ClearState.values()) {
+      var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+      try (var store = open(temporary.newFolder().toPath().resolve("mutable-initial.db"))) {
+        store.registerGraphNamespace(namespace);
+        long generation =
+            store
+                .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+                .firstInclusive();
+        MutableGeneration identity;
+        try (var batch = store.newBatch()) {
+          identity = stageMutable(batch, namespace, generation, KEY, "initial state");
+          try (var ready = batch.completeMutable(identity, initial)) {
+            batch.commit();
+            assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+          }
+        }
+        assertThat(store.readClearState(identity)).isEqualTo(initial);
+        assertThat(store.advanceClearState(identity, ClearState.NONE)).isEqualTo(initial);
+        assertThat(store.advanceClearState(identity, ClearState.ALL)).isEqualTo(ClearState.ALL);
+        try (var batch = store.newBatch();
+            var ready = batch.completeMutable(identity, initial)) {
+          batch.commit();
+          assertThat(ready.durableReady().get()).isEqualTo(identity.candidate());
+        }
+        assertThat(store.readClearState(identity)).isEqualTo(ClearState.ALL);
+      }
+    }
+  }
+
+  @Test
+  public void mutablePublicationCrashCutpointsExposeBothCandidateAndStateOrNeither()
+      throws Exception {
+    for (var point : SqliteCompletionStore.CommitPoint.values()) {
+      Path database = temporary.newFolder().toPath().resolve("mutable-crash.db");
+      var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+      crashMutable(database, namespace, "MUTABLE_PUBLISH", point.name());
+      try (var store = open(database)) {
+        var candidate = store.lookup(KEY);
+        if (point == SqliteCompletionStore.CommitPoint.AFTER_COMMIT) {
+          try (var pin = candidate.orElseThrow()) {
+            var identity = new MutableGeneration(namespace, 1, MUTABLE_NATIVE_KEY, pin.candidate());
+            assertThat(store.readClearState(identity)).isEqualTo(ClearState.NONE);
+          }
+        } else {
+          assertThat(candidate).isEmpty();
+          try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+              var sql = db.createStatement();
+              var rows = sql.executeQuery("SELECT count(*) FROM mutable_generations")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getInt(1)).isEqualTo(0);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void mutableClearAndRetirementCrashCutpointsNeverReviveClearedOrRetiredGeneration()
+      throws Exception {
+    for (String operation : List.of("MUTABLE_CLEAR", "MUTABLE_RETIRE")) {
+      for (var point : SqliteCompletionStore.GraphOwnerCommitPoint.values()) {
+        Path database = temporary.newFolder().toPath().resolve("mutable-state-crash.db");
+        var namespace = new GraphNamespace(UUID.randomUUID(), UUID.randomUUID());
+        MutableGeneration identity;
+        try (var store = open(database)) {
+          identity = publishMutable(store, namespace, KEY, "crash state");
+        }
+        crashMutable(database, namespace, operation, point.name());
+        try (var store = open(database)) {
+          boolean committed = point == SqliteCompletionStore.GraphOwnerCommitPoint.AFTER_COMMIT;
+          if (operation.equals("MUTABLE_CLEAR")) {
+            assertThat(store.readClearState(identity))
+                .isEqualTo(committed ? ClearState.ALL : ClearState.NONE);
+          } else if (committed) {
+            assertThat(store.lookup(KEY)).isEmpty();
+            assertThrows(IOException.class, () -> store.readClearState(identity));
+            assertThat(store.removeMutableGeneration(identity)).isFalse();
+          } else {
+            assertThat(store.readClearState(identity)).isEqualTo(ClearState.NONE);
+          }
+        }
+      }
+    }
+  }
+
+  private void crashMutable(Path database, GraphNamespace namespace, String operation, String point)
+      throws Exception {
+    Path childTmp = temporary.newFolder().toPath();
+    var builder =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:-UsePerfData",
+                "-Djava.io.tmpdir=" + childTmp,
+                "-cp",
+                System.getProperty("java.class.path"),
+                getClass().getName(),
+                database.toString(),
+                operation,
+                point,
+                namespace.ownerEpoch().toString(),
+                namespace.graphDatabaseId().toString())
+            .redirectErrorStream(true);
+    builder.environment().put("TMPDIR", childTmp.toString());
+    builder.environment().put("TMP", childTmp.toString());
+    builder.environment().put("TEMP", childTmp.toString());
+    var child = builder.start();
+    assertThat(child.waitFor(30, TimeUnit.SECONDS)).isTrue();
+    assertThat(child.exitValue()).isEqualTo(73);
+  }
 
   @Test
   public void stagedCopiesRetainProducerReservationUntilBatchReleasesThem() throws Exception {
@@ -215,7 +694,7 @@ public final class SqliteCompletionStoreTest {
 
   @Test
   public void oldStoreFormatIsRejectedWithoutSilentlyAddingGraphOwnership() throws Exception {
-    for (int oldVersion : List.of(1, 2)) {
+    for (int oldVersion : List.of(1, 2, 3)) {
       Path database = temporary.getRoot().toPath().resolve("old-format-" + oldVersion + ".db");
       try (var store = open(database)) {}
       try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
@@ -957,6 +1436,48 @@ public final class SqliteCompletionStoreTest {
 
   /** Subprocess fault injector: abrupt exit never executes Java close/rollback cleanup. */
   public static void main(String[] args) throws Exception {
+    if (args.length == 5 && args[1].startsWith("MUTABLE_")) {
+      var namespace = new GraphNamespace(UUID.fromString(args[3]), UUID.fromString(args[4]));
+      try (var store = open(Path.of(args[0]))) {
+        if (args[1].equals("MUTABLE_PUBLISH")) {
+          store.registerGraphNamespace(namespace);
+          long generation =
+              store
+                  .reserveGraphSequence(namespace, GraphSequence.PAYLOAD_GENERATION, 1)
+                  .firstInclusive();
+          var point = SqliteCompletionStore.CommitPoint.valueOf(args[2]);
+          store.setCommitHookForTesting(
+              reached -> {
+                if (reached == point) {
+                  Runtime.getRuntime().halt(73);
+                }
+              });
+          try (var batch = store.newBatch()) {
+            var identity = stageMutable(batch, namespace, generation, KEY, "crash publication");
+            batch.completeMutable(identity, ClearState.NONE);
+            batch.commit();
+          }
+        } else {
+          MutableGeneration identity;
+          try (var pin = store.lookup(KEY).orElseThrow()) {
+            identity = new MutableGeneration(namespace, 1, MUTABLE_NATIVE_KEY, pin.candidate());
+          }
+          var point = SqliteCompletionStore.GraphOwnerCommitPoint.valueOf(args[2]);
+          store.setClearStateCommitHookForTesting(
+              reached -> {
+                if (reached == point) {
+                  Runtime.getRuntime().halt(73);
+                }
+              });
+          if (args[1].equals("MUTABLE_CLEAR")) {
+            store.advanceClearState(identity, ClearState.ALL);
+          } else {
+            store.removeMutableGeneration(identity);
+          }
+        }
+      }
+      throw new AssertionError("mutable crash hook was not reached");
+    }
     if (args.length == 5 && args[1].equals("GRAPH_OWNER")) {
       var point = SqliteCompletionStore.GraphOwnerCommitPoint.valueOf(args[2]);
       var namespace = new GraphNamespace(UUID.fromString(args[3]), UUID.fromString(args[4]));

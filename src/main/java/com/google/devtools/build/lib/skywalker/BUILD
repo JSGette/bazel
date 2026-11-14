@@ -255,6 +255,7 @@ java_library(
     deps = [
         ":byte_budget",
         "//third_party/java/guava:concurrent",
+        "//third_party/java/jsr305_annotations",
     ],
 )
 

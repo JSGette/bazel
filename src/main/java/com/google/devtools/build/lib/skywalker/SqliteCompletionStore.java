@@ -31,6 +31,7 @@ import java.util.Optional;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 /**
  * Single-daemon reference backing store for immutable, explicitly typed completion certificates.
@@ -56,7 +57,7 @@ import java.util.function.Consumer;
  * while a store is open; this is not a hostile-directory race defense.
  */
 public final class SqliteCompletionStore implements AutoCloseable {
-  private static final int FORMAT_VERSION = 3;
+  private static final int FORMAT_VERSION = 4;
   private static final int MAX_CHUNK_BYTES = 64 * 1024 * 1024;
   private static final int MAX_CHILDREN = 65_536;
   private static final int MAX_GRAPH_OWNER_PAGE_ROWS = 32;
@@ -71,6 +72,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private Consumer<CommitPoint> commitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphSequenceCommitHook = unused -> {};
+  private Consumer<GraphOwnerCommitPoint> clearStateCommitHook = unused -> {};
   private Consumer<Candidate> exactRemovalHook = unused -> {};
 
   synchronized void setExactRemovalHookForTesting(Consumer<Candidate> hook) {
@@ -88,6 +90,10 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   synchronized void setGraphSequenceCommitHookForTesting(Consumer<GraphOwnerCommitPoint> hook) {
     graphSequenceCommitHook = hook;
+  }
+
+  synchronized void setClearStateCommitHookForTesting(Consumer<GraphOwnerCommitPoint> hook) {
+    clearStateCommitHook = hook;
   }
 
   enum CommitPoint {
@@ -157,11 +163,15 @@ public final class SqliteCompletionStore implements AutoCloseable {
                 + "child TEXT NOT NULL REFERENCES chunks(digest) DEFERRABLE INITIALLY DEFERRED, "
                 + "PRIMARY KEY(parent,child))");
         statement.execute(
-            "CREATE TABLE IF NOT EXISTS completed ("
-                + "semantic_key TEXT NOT NULL, snapshot TEXT NOT NULL, codec TEXT NOT NULL, "
-                + "value TEXT NOT NULL REFERENCES chunks(digest), "
-                + "certificate TEXT NOT NULL REFERENCES chunks(digest), "
-                + "PRIMARY KEY(semantic_key,snapshot,codec))");
+            "CREATE TABLE IF NOT EXISTS completed (semantic_key TEXT NOT NULL, snapshot TEXT NOT"
+                + " NULL, codec TEXT NOT NULL, value TEXT NOT NULL REFERENCES chunks(digest),"
+                + " certificate TEXT NOT NULL REFERENCES chunks(digest), mutable_epoch TEXT,"
+                + " mutable_generation INTEGER, CHECK((mutable_epoch IS NULL AND mutable_generation"
+                + " IS NULL) OR (typeof(mutable_epoch)='text' AND length(mutable_epoch)=36 AND"
+                + " typeof(mutable_generation)='integer' AND mutable_generation>0)), PRIMARY"
+                + " KEY(semantic_key,snapshot,codec), FOREIGN KEY(mutable_epoch,mutable_generation)"
+                + " REFERENCES mutable_generations(epoch,generation) DEFERRABLE INITIALLY"
+                + " DEFERRED)");
         statement.execute(
             "CREATE TABLE IF NOT EXISTS graph_namespaces ("
                 + "epoch TEXT PRIMARY KEY, graph_database_id TEXT NOT NULL UNIQUE, "
@@ -188,6 +198,22 @@ public final class SqliteCompletionStore implements AutoCloseable {
         statement.execute(
             "CREATE INDEX IF NOT EXISTS graph_owners_candidate ON graph_owners"
                 + "(semantic_key,snapshot,codec)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS mutable_generations (epoch TEXT NOT NULL REFERENCES"
+                + " graph_namespaces(epoch), generation INTEGER NOT NULL"
+                + " CHECK(typeof(generation)='integer' AND generation>0), native_key TEXT NOT NULL"
+                + " CHECK(typeof(native_key)='text' AND length(native_key)=64), semantic_key TEXT"
+                + " NOT NULL, snapshot TEXT NOT NULL, codec TEXT NOT NULL, value TEXT NOT NULL,"
+                + " certificate TEXT NOT NULL, initial_mask INTEGER NOT NULL"
+                + " CHECK(typeof(initial_mask)='integer' AND initial_mask IN (0,1,3)), clear_mask"
+                + " INTEGER NOT NULL CHECK(typeof(clear_mask)='integer' AND clear_mask IN (0,1,3)"
+                + " AND clear_mask>=initial_mask), retired INTEGER NOT NULL"
+                + " CHECK(typeof(retired)='integer' AND retired IN (0,1)), state_hash TEXT NOT NULL"
+                + " CHECK(typeof(state_hash)='text' AND length(state_hash)=64), PRIMARY"
+                + " KEY(epoch,generation))");
+        statement.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS mutable_generations_live_candidate"
+                + " ON mutable_generations(semantic_key,snapshot,codec) WHERE retired!=1");
         statement.execute("PRAGMA user_version=" + FORMAT_VERSION);
       }
       return new SqliteCompletionStore(db, owner, lock, new ByteBudget(pendingBytes));
@@ -293,6 +319,314 @@ public final class SqliteCompletionStore implements AutoCloseable {
   }
 
   public record GraphSequenceRange(long firstInclusive, long lastInclusive) {}
+
+  /** Exact payload generation; the caller must reserve its number in this persisted namespace. */
+  public record MutableGeneration(
+      GraphNamespace namespace, long generation, Digest nativeKey, Candidate candidate) {
+    public MutableGeneration {
+      java.util.Objects.requireNonNull(namespace);
+      java.util.Objects.requireNonNull(nativeKey);
+      java.util.Objects.requireNonNull(candidate);
+      java.util.Objects.requireNonNull(candidate.key());
+      java.util.Objects.requireNonNull(candidate.value());
+      java.util.Objects.requireNonNull(candidate.certificate());
+      if (generation <= 0) {
+        throw new IllegalArgumentException("mutable payload generation must be positive");
+      }
+    }
+  }
+
+  /** Native configured-target clearing is monotone; ALL also clears transitive packages. */
+  public enum ClearState {
+    NONE(0),
+    PACKAGES(1),
+    ALL(3);
+
+    private final int mask;
+
+    ClearState(int mask) {
+      this.mask = mask;
+    }
+
+    private static ClearState fromMask(long mask) throws IOException {
+      if (mask == 0) {
+        return NONE;
+      }
+      if (mask == 1) {
+        return PACKAGES;
+      }
+      if (mask == 3) {
+        return ALL;
+      }
+      throw new IOException("invalid mutable payload clear-state mask");
+    }
+  }
+
+  private record MutableState(ClearState initial, ClearState current, boolean retired) {}
+
+  /**
+   * Reads metadata only. A separate exact candidate pin must protect subsequent payload access.
+   * Missing, retired, corrupt, or differently bound generations fail closed. Store recovery of this
+   * observation does not validate native graph inputs or authorize unclean graph reuse.
+   */
+  public synchronized ClearState readClearState(MutableGeneration expected) throws IOException {
+    checkOpen();
+    try {
+      return requireMutableState(expected, false).current();
+    } catch (SQLException e) {
+      throw new IOException("could not read mutable payload clear state", e);
+    }
+  }
+
+  /**
+   * I/O-only exact-generation update. An ambiguous AFTER_COMMIT failure is safe to retry; a weaker
+   * request never replaces a stronger state. No handle-local flag is authoritative.
+   */
+  public synchronized ClearState advanceClearState(MutableGeneration expected, ClearState requested)
+      throws IOException {
+    checkOpen();
+    java.util.Objects.requireNonNull(requested);
+    IOException failure = null;
+    ClearState result = null;
+    try {
+      connection.setAutoCommit(false);
+      MutableState prior = requireMutableState(expected, false);
+      result = ClearState.fromMask(prior.current().mask | requested.mask);
+      if (result != prior.current()) {
+        updateMutableState(expected, new MutableState(prior.initial(), result, false));
+        clearStateCommitHook.accept(GraphOwnerCommitPoint.BEFORE_COMMIT);
+        connection.commit();
+        clearStateCommitHook.accept(GraphOwnerCommitPoint.AFTER_COMMIT);
+      } else {
+        connection.commit();
+      }
+    } catch (SQLException | IOException | RuntimeException e) {
+      rollback(e);
+      failure = new IOException("could not confirm mutable payload clear-state update", e);
+    } finally {
+      try {
+        autoCommit();
+      } catch (IOException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+    return java.util.Objects.requireNonNull(result);
+  }
+
+  /**
+   * Retires exactly this generation, preserving active pins and graph owners. An identity-only
+   * durable tombstone prevents identifier reuse even if the candidate key and bytes are later
+   * recreated. Tombstones grow with retired generations; this prerequisite does not claim bounded
+   * disk use.
+   */
+  public synchronized boolean removeMutableGeneration(MutableGeneration expected)
+      throws IOException {
+    checkOpen();
+    IOException failure = null;
+    boolean removed = false;
+    try {
+      connection.setAutoCommit(false);
+      MutableState prior = requireMutableState(expected, true);
+      if (!prior.retired() && !pins.containsKey(expected.candidate().key())) {
+        exactRemovalHook.accept(expected.candidate());
+        removed = deleteCandidate(expected.candidate().key(), expected.candidate());
+        if (removed) {
+          updateMutableState(expected, new MutableState(prior.initial(), prior.current(), true));
+        }
+      }
+      if (removed) {
+        clearStateCommitHook.accept(GraphOwnerCommitPoint.BEFORE_COMMIT);
+      }
+      connection.commit();
+      if (removed) {
+        clearStateCommitHook.accept(GraphOwnerCommitPoint.AFTER_COMMIT);
+      }
+    } catch (SQLException | IOException | RuntimeException e) {
+      rollback(e);
+      failure = new IOException("could not confirm mutable payload generation retirement", e);
+    } finally {
+      try {
+        autoCommit();
+      } catch (IOException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+    return removed;
+  }
+
+  private void requireMutableReservation(MutableGeneration expected)
+      throws SQLException, IOException {
+    requireGraphNamespace(expected.namespace());
+    try (var query =
+        connection.prepareStatement(
+            "SELECT typeof(payload_high_water),payload_high_water FROM graph_namespaces WHERE"
+                + " epoch=?")) {
+      query.setString(1, expected.namespace().ownerEpoch().toString());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()
+            || !rows.getString(1).equals("integer")
+            || rows.getLong(2) < expected.generation()) {
+          throw new IOException("mutable payload generation was not durably reserved");
+        }
+      }
+    }
+  }
+
+  private MutableState requireMutableState(MutableGeneration expected, boolean allowRetired)
+      throws SQLException, IOException {
+    requireMutableReservation(expected);
+    try (var query =
+        connection.prepareStatement(
+            "SELECT native_key=? AND semantic_key=? AND snapshot=? AND codec=? AND value=? AND"
+                + " certificate=?,"
+                + "typeof(generation),typeof(initial_mask),initial_mask,typeof(clear_mask),clear_mask,typeof(retired),retired,typeof(state_hash),length(state_hash),state_hash"
+                + " FROM mutable_generations WHERE epoch=? AND generation=?")) {
+      query.setString(1, expected.nativeKey().hex());
+      query.setString(2, expected.candidate().key().semanticKey());
+      query.setString(3, expected.candidate().key().snapshot());
+      query.setString(4, expected.candidate().key().codec());
+      query.setString(5, expected.candidate().value().hex());
+      query.setString(6, expected.candidate().certificate().hex());
+      query.setString(7, expected.namespace().ownerEpoch().toString());
+      query.setLong(8, expected.generation());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new IOException("missing or differently bound mutable payload generation");
+        }
+        if (!rows.getString(2).equals("integer")
+            || !rows.getString(3).equals("integer")
+            || !rows.getString(5).equals("integer")
+            || !rows.getString(7).equals("integer")
+            || !rows.getString(9).equals("text")
+            || rows.getLong(10) != 64) {
+          throw new IOException("invalid mutable payload state metadata type or length");
+        }
+        ClearState initial = ClearState.fromMask(rows.getLong(4));
+        ClearState current = ClearState.fromMask(rows.getLong(6));
+        long retired = rows.getLong(8);
+        if (initial.mask > current.mask || (retired != 0 && retired != 1)) {
+          throw new IOException("invalid mutable payload state transition metadata");
+        }
+        MutableState state = new MutableState(initial, current, retired == 1);
+        if (!mutableStateHash(expected, state).equals(rows.getString(11))) {
+          throw new IOException("mutable payload state checksum mismatch");
+        }
+        if (state.retired() && !allowRetired) {
+          throw new IOException("mutable payload generation is retired");
+        }
+        if (!state.retired()) {
+          requireExactMutableCandidate(expected);
+        }
+        return state;
+      }
+    }
+  }
+
+  private void requireExactMutableCandidate(MutableGeneration identity)
+      throws SQLException, IOException {
+    Candidate expected = identity.candidate();
+    try (var query =
+        connection.prepareStatement(
+            "SELECT value=? AND certificate=? AND mutable_epoch=? AND mutable_generation=?"
+                + " AND typeof(mutable_epoch)='text' AND typeof(mutable_generation)='integer'"
+                + " FROM completed WHERE semantic_key=? AND snapshot=? AND codec=?")) {
+      query.setString(1, expected.value().hex());
+      query.setString(2, expected.certificate().hex());
+      query.setString(3, identity.namespace().ownerEpoch().toString());
+      query.setLong(4, identity.generation());
+      query.setString(5, expected.key().semanticKey());
+      query.setString(6, expected.key().snapshot());
+      query.setString(7, expected.key().codec());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new IOException("mutable payload candidate is missing or was replaced");
+        }
+      }
+    }
+  }
+
+  private boolean hasLiveMutableBinding(CandidateKey key) throws SQLException {
+    try (var query =
+        connection.prepareStatement(
+            "SELECT EXISTS (SELECT 1 FROM completed WHERE semantic_key=? AND snapshot=? AND codec=?"
+                + " AND (mutable_epoch IS NOT NULL OR mutable_generation IS NOT NULL)) OR EXISTS"
+                + " (SELECT 1 FROM mutable_generations WHERE semantic_key=? AND snapshot=? AND"
+                + " codec=? AND retired!=1)")) {
+      bindKey(query, key);
+      query.setString(4, key.semanticKey());
+      query.setString(5, key.snapshot());
+      query.setString(6, key.codec());
+      try (var rows = query.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
+
+  private void updateMutableState(MutableGeneration expected, MutableState state)
+      throws SQLException, IOException {
+    try (var update =
+        connection.prepareStatement(
+            "UPDATE mutable_generations SET clear_mask=?,retired=?,state_hash=? WHERE epoch=? AND"
+                + " generation=?")) {
+      update.setInt(1, state.current().mask);
+      update.setInt(2, state.retired() ? 1 : 0);
+      update.setString(3, mutableStateHash(expected, state));
+      update.setString(4, expected.namespace().ownerEpoch().toString());
+      update.setLong(5, expected.generation());
+      if (update.executeUpdate() != 1) {
+        throw new IOException("mutable generation disappeared");
+      }
+    }
+  }
+
+  private static String mutableStateHash(MutableGeneration identity, MutableState state) {
+    try {
+      MessageDigest hash = MessageDigest.getInstance("SHA-256");
+      hashStateText(hash, "SkyWalkerMutableGenerationV1");
+      hashStateText(hash, identity.namespace().ownerEpoch().toString());
+      hashStateText(hash, identity.namespace().graphDatabaseId().toString());
+      hashStateText(hash, Long.toString(identity.generation()));
+      hashStateText(hash, identity.nativeKey().hex());
+      hashStateText(hash, identity.candidate().key().semanticKey());
+      hashStateText(hash, identity.candidate().key().snapshot());
+      hashStateText(hash, identity.candidate().key().codec());
+      hashStateText(hash, identity.candidate().value().hex());
+      hashStateText(hash, identity.candidate().certificate().hex());
+      hash.update((byte) state.initial().mask);
+      hash.update((byte) state.current().mask);
+      hash.update((byte) (state.retired() ? 1 : 0));
+      return HexFormat.of().formatHex(hash.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void hashStateText(MessageDigest hash, String value) {
+    int length = value.length();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      hash.update((byte) (length >>> shift));
+    }
+    // Exact UTF-16 code units, without allocating unbounded intermediate text buffers.
+    for (int i = 0; i < length; i++) {
+      char c = value.charAt(i);
+      hash.update((byte) (c >>> 8));
+      hash.update((byte) c);
+    }
+  }
 
   /**
    * Registers an exact one-to-one binding. Reopening must discover the original namespace, never
@@ -818,9 +1152,21 @@ public final class SqliteCompletionStore implements AutoCloseable {
     if (pins.containsKey(key)) {
       return false;
     }
-    if (expected != null) {
-      exactRemovalHook.accept(expected);
+    try {
+      if (hasLiveMutableBinding(key)) {
+        throw new IOException("mutable payload requires exact generation-aware retirement");
+      }
+      if (expected != null) {
+        exactRemovalHook.accept(expected);
+      }
+      return deleteCandidate(key, expected);
+    } catch (SQLException e) {
+      throw new IOException("could not remove completion candidate", e);
     }
+  }
+
+  private boolean deleteCandidate(CandidateKey key, @Nullable Candidate expected)
+      throws SQLException {
     try (var delete =
         connection.prepareStatement(
             "DELETE FROM completed WHERE semantic_key=? AND snapshot=? AND codec=?"
@@ -835,8 +1181,6 @@ public final class SqliteCompletionStore implements AutoCloseable {
         delete.setString(5, expected.certificate().hex());
       }
       return delete.executeUpdate() != 0;
-    } catch (SQLException e) {
-      throw new IOException("could not remove completion candidate", e);
     }
   }
 
@@ -909,7 +1253,26 @@ public final class SqliteCompletionStore implements AutoCloseable {
       synchronized (SqliteCompletionStore.this) {
         checkActive();
         leases.add(reserve(stagingBudget, key.encodedBytes()));
-        var ready = new ReadyResult(pin(new Candidate(key, value, certificate)));
+        var ready = new ReadyResult(pin(new Candidate(key, value, certificate)), null);
+        results.add(ready);
+        return ready;
+      }
+    }
+
+    /**
+     * Atomically publishes one exact mutable generation with its immutable payload. Retry of the
+     * same generation preserves all later clears; ordinary complete cannot bypass this binding.
+     * This method does not expose mutable state until the returned durability future succeeds.
+     */
+    public ReadyResult completeMutable(MutableGeneration identity, ClearState initialState)
+        throws IOException {
+      synchronized (SqliteCompletionStore.this) {
+        checkActive();
+        java.util.Objects.requireNonNull(initialState);
+        leases.add(reserve(stagingBudget, identity.candidate().key().encodedBytes() + 256));
+        var ready =
+            new ReadyResult(
+                pin(identity.candidate()), new MutablePublication(identity, initialState));
         results.add(ready);
         return ready;
       }
@@ -942,19 +1305,29 @@ public final class SqliteCompletionStore implements AutoCloseable {
           }
           commitHook.accept(CommitPoint.AFTER_CHUNKS);
           try (var insert =
-              connection.prepareStatement("INSERT OR IGNORE INTO completed VALUES (?,?,?,?,?)")) {
+              connection.prepareStatement(
+                  "INSERT OR IGNORE INTO completed"
+                      + "(semantic_key,snapshot,codec,value,certificate) VALUES (?,?,?,?,?)")) {
             for (var result : results) {
               var candidate = result.semanticReady();
+              if (result.mutable == null && hasLiveMutableBinding(candidate.key())) {
+                throw new IOException(
+                    "ordinary completion cannot bypass a mutable generation binding");
+              }
               bindKey(insert, candidate.key());
               insert.setString(4, candidate.value().hex());
               insert.setString(5, candidate.certificate().hex());
-              if (insert.executeUpdate() == 0) {
+              boolean inserted = insert.executeUpdate() != 0;
+              if (!inserted) {
                 try (var existing = lookup(candidate.key()).orElseThrow()) {
                   if (!existing.candidate().equals(candidate)) {
                     throw new IOException(
                         "conflicting completion under the same semantic identity");
                   }
                 }
+              }
+              if (result.mutable != null) {
+                publishMutableGeneration(result.mutable, inserted);
               }
             }
           }
@@ -971,7 +1344,11 @@ public final class SqliteCompletionStore implements AutoCloseable {
           try {
             autoCommit();
           } catch (IOException e) {
-            failure = e;
+            if (failure == null) {
+              failure = e;
+            } else {
+              failure.addSuppressed(e);
+            }
           }
         }
       }
@@ -1021,6 +1398,66 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   private record PendingChunk(byte[] bytes, List<Digest> children) {}
 
+  private record MutablePublication(MutableGeneration identity, ClearState initial) {}
+
+  private void publishMutableGeneration(MutablePublication publication, boolean insertedCandidate)
+      throws SQLException, IOException {
+    MutableGeneration identity = publication.identity();
+    requireMutableReservation(identity);
+    boolean exists;
+    try (var query =
+        connection.prepareStatement(
+            "SELECT 1 FROM mutable_generations WHERE epoch=? AND generation=?")) {
+      query.setString(1, identity.namespace().ownerEpoch().toString());
+      query.setLong(2, identity.generation());
+      try (var rows = query.executeQuery()) {
+        exists = rows.next();
+      }
+    }
+    if (exists) {
+      MutableState state = requireMutableState(identity, true);
+      if (insertedCandidate || state.retired() || state.initial() != publication.initial()) {
+        throw new IOException("mutable generation cannot be rebound or reset");
+      }
+      return; // Exact retry preserves the current mask, including a later ALL observation.
+    }
+    if (!insertedCandidate) {
+      throw new IOException("mutable state must be published atomically with its candidate");
+    }
+    MutableState state = new MutableState(publication.initial(), publication.initial(), false);
+    try (var update =
+        connection.prepareStatement(
+            "UPDATE completed SET mutable_epoch=?,mutable_generation=? WHERE semantic_key=? AND"
+                + " snapshot=? AND codec=? AND mutable_epoch IS NULL AND mutable_generation IS"
+                + " NULL")) {
+      update.setString(1, identity.namespace().ownerEpoch().toString());
+      update.setLong(2, identity.generation());
+      update.setString(3, identity.candidate().key().semanticKey());
+      update.setString(4, identity.candidate().key().snapshot());
+      update.setString(5, identity.candidate().key().codec());
+      if (update.executeUpdate() != 1) {
+        throw new IOException("mutable candidate marker changed");
+      }
+    }
+    try (var insert =
+        connection.prepareStatement(
+            "INSERT INTO mutable_generations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")) {
+      insert.setString(1, identity.namespace().ownerEpoch().toString());
+      insert.setLong(2, identity.generation());
+      insert.setString(3, identity.nativeKey().hex());
+      insert.setString(4, identity.candidate().key().semanticKey());
+      insert.setString(5, identity.candidate().key().snapshot());
+      insert.setString(6, identity.candidate().key().codec());
+      insert.setString(7, identity.candidate().value().hex());
+      insert.setString(8, identity.candidate().certificate().hex());
+      insert.setInt(9, state.initial().mask);
+      insert.setInt(10, state.current().mask);
+      insert.setInt(11, 0);
+      insert.setString(12, mutableStateHash(identity, state));
+      insert.executeUpdate();
+    }
+  }
+
   /**
    * Validates only a duplicate being republished, without materializing its old payload in Java.
    */
@@ -1058,10 +1495,12 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   public final class ReadyResult implements AutoCloseable {
     private final Pin pin;
+    @Nullable private final MutablePublication mutable;
     private final SettableFuture<Candidate> durable = SettableFuture.create();
 
-    private ReadyResult(Pin pin) {
+    private ReadyResult(Pin pin, @Nullable MutablePublication mutable) {
       this.pin = pin;
+      this.mutable = mutable;
     }
 
     public Candidate semanticReady() {
