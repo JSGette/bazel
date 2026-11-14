@@ -38,6 +38,7 @@ import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.QueryableGraph;
 import com.google.devtools.build.skyframe.RetainedGraphInventory;
 import com.google.devtools.build.skyframe.SkyValueReference;
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -301,6 +302,38 @@ public final class SkyWalkerActionValuePagerTest {
       assertThat(lease.value().getAllFileValues()).hasSize(2);
     }
     assertThat(store.remove(replacementDescriptor.candidate().key())).isFalse();
+  }
+
+  @Test
+  public void graphRetirementRetriesCandidateRemovalAfterOwnerDeletion() throws Exception {
+    for (boolean discard : List.of(false, true)) {
+      var handle = published(value(KEY, 1));
+      GraphRecord descriptor = retain(handle, discard ? 61 : 60, 1);
+      handle.close();
+      executor.runAll();
+      store.setExactRemovalHookForTesting(
+          unused -> {
+            throw new IllegalStateException("injected candidate retirement failure");
+          });
+      var failed =
+          discard
+              ? pager.discardForGraph(handle, descriptor.owner())
+              : pager.releaseFromGraph(descriptor);
+      executor.runAll();
+      assertThrows(ExecutionException.class, () -> failed.get(1, TimeUnit.SECONDS));
+      assertThrows(IOException.class, () -> store.lookupGraphOwner(descriptor));
+      try (var retained = store.lookup(descriptor.candidate().key()).orElseThrow()) {
+        assertThat(retained.candidate()).isEqualTo(descriptor.candidate());
+      }
+      store.setExactRemovalHookForTesting(unused -> {});
+      var retry =
+          discard
+              ? pager.discardForGraph(handle, descriptor.owner())
+              : pager.releaseFromGraph(descriptor);
+      executor.runAll();
+      retry.get(1, TimeUnit.SECONDS);
+      assertThat(store.lookup(descriptor.candidate().key())).isEmpty();
+    }
   }
 
   @Test

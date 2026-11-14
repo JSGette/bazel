@@ -102,6 +102,27 @@ public final class SqliteCompletionStoreTest {
   }
 
   @Test
+  public void exactRetirementCannotDeleteRecreatedCandidateUnderSameKey() throws Exception {
+    try (var store = open(temporary.getRoot().toPath().resolve("recreated.db"))) {
+      var original = graphRecord(store, new GraphOwner(UUID.randomUUID(), 10, 1)).candidate();
+      assertThat(store.remove(original)).isTrue();
+      SqliteCompletionStore.Candidate replacement;
+      try (var batch = store.newBatch()) {
+        var digest = batch.put(bytes("replacement"), List.of());
+        try (var ready = batch.complete(KEY, digest, digest)) {
+          batch.commit();
+          replacement = ready.semanticReady();
+        }
+      }
+      assertThat(store.remove(original)).isFalse();
+      try (var retained = store.lookup(KEY).orElseThrow()) {
+        assertThat(retained.candidate()).isEqualTo(replacement);
+      }
+      assertThat(store.remove(replacement)).isTrue();
+    }
+  }
+
+  @Test
   public void graphOwnerRejectsMismatchesAndStaleGenerationCannotReleaseReplacement()
       throws Exception {
     try (var store = open(temporary.getRoot().toPath().resolve("owners.db"))) {

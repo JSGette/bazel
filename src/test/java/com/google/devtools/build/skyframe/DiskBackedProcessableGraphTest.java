@@ -1735,6 +1735,216 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     return false;
   }
 
+  @Test
+  public void externalDescriptorReadPinPrecedesDeletionAndMetadataDoesNotRestore()
+      throws Exception {
+    FakeExternalValues values = new FakeExternalValues();
+    openExternalGraph(values);
+    SkyKey key = key("external-payload");
+    NodeEntry node = startNode("external-payload");
+    FakeReference original = new FakeReference("persisted");
+    var prepared = disk.prepareExternalValue(key, original).get(10, TimeUnit.SECONDS);
+    assertThat(original.published).isFalse();
+    node.setValue(prepared, IntVersion.of(1), null);
+    assertThat(original.published).isTrue();
+    assertThat(values.publications.get()).isEqualTo(1);
+    node.getVersion();
+    node.getDirectDeps();
+    node.getReverseDepsForDoneEntry();
+    node.getErrorInfo();
+    assertThat(disk.getDoneValues().containsKey(key)).isTrue();
+    assertThat(values.restores.get()).isEqualTo(0);
+
+    values.restoreGate = SettableFuture.create();
+    SkyValueReference restored = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    assertThat(restored.acquireResident()).isNull();
+    disk.remove(key);
+    assertThat(values.releases.get()).isEqualTo(0);
+    assertThat(disk.whenExternalOperationsComplete().isDone()).isFalse();
+    values.restoreGate.set(new FakeReference("persisted"));
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    assertThat(values.releases.get()).isEqualTo(1);
+    assertThat(values.owners).isEmpty();
+    try (SkyValueReference.Lease lease = restored.acquireResident()) {
+      ((AutoCloseable) restored).close();
+      assertThat(lease.value()).isEqualTo(new StringValue("persisted"));
+    }
+    assertThrows(DiskBackedProcessableGraph.StaleEntryException.class, node::getVersion);
+  }
+
+  @Test
+  public void fullUnpublishedCleanupQueueFailsFenceAndRetainsRequiredRetryOwnership()
+      throws Exception {
+    FakeExternalValues values = new FakeExternalValues();
+    values.failRetainAfterCommit = true;
+    values.failDiscard = true;
+    openExternalGraph(values);
+    for (int i = 0; i < 32; i++) {
+      String name = "unpublished-" + i;
+      startNode(name);
+      var pending = disk.prepareExternalValue(key(name), new FakeReference(name));
+      assertThrows(
+          java.util.concurrent.ExecutionException.class, () -> pending.get(10, TimeUnit.SECONDS));
+    }
+    assertThat(values.owners).hasSize(32);
+    startNode("capacity-refusal");
+    var refused = disk.prepareExternalValue(key("capacity-refusal"), new FakeReference("later"));
+    assertThrows(
+        java.util.concurrent.ExecutionException.class, () -> refused.get(10, TimeUnit.SECONDS));
+    assertThat(values.retains.get()).isEqualTo(32);
+    assertThrows(
+        java.util.concurrent.ExecutionException.class,
+        () -> disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS));
+    assertThrows(IOException.class, disk::close);
+    values.failDiscard = false;
+    disk.retryExternalCleanup().get(10, TimeUnit.SECONDS);
+    assertThat(values.owners).isEmpty();
+    assertThat(values.discards.get()).isEqualTo(64);
+    disk.close();
+  }
+
+  private void openExternalGraph(FakeExternalValues values) throws IOException {
+    disk.close();
+    path = temporaryFolder.getRoot().toPath().resolve("external-graph.sqlite");
+    disk =
+        new DiskBackedProcessableGraph(
+            path, new TestCodec(), LIMITS, new GrowthLimits(64, 16, 16, 16, 16, 4096), values);
+    graph = disk;
+  }
+
+  private static final class FakeReference implements SkyValueReference, AutoCloseable {
+    final StringValue value;
+    boolean published;
+    boolean closed;
+
+    FakeReference(String value) {
+      this.value = new StringValue(value);
+    }
+
+    @Override
+    public Lease acquireResident() {
+      if (closed) {
+        throw new UnavailableException("closed test reference", null);
+      }
+      StringValue pinned = value;
+      return new Lease() {
+        @Override
+        public SkyValue value() {
+          return pinned;
+        }
+
+        @Override
+        public void close() {}
+      };
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      return Futures.immediateVoidFuture();
+    }
+
+    @Override
+    public void graphPublished(SkyKey key, Version version) {
+      published = true;
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+    }
+  }
+
+  private static final class FakeExternalValues
+      implements DiskBackedProcessableGraph.ExternalValues {
+    final UUID epoch = UUID.randomUUID();
+    UUID graphDatabase;
+    final Map<DiskBackedProcessableGraph.ExternalValueOwner, StringValue> owners =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    final AtomicInteger retains = new AtomicInteger();
+    final AtomicInteger restores = new AtomicInteger();
+    final AtomicInteger releases = new AtomicInteger();
+    final AtomicInteger discards = new AtomicInteger();
+    final AtomicInteger publications = new AtomicInteger();
+    boolean failRetainAfterCommit;
+    boolean failDiscard;
+    SettableFuture<SkyValueReference> restoreGate;
+
+    @Override
+    public UUID runtimeEpoch() {
+      return epoch;
+    }
+
+    @Override
+    public void bindGraphDatabase(UUID id) {
+      if (graphDatabase != null && !graphDatabase.equals(id)) {
+        throw new IllegalArgumentException("Test bridge already belongs to another graph database");
+      }
+      graphDatabase = id;
+    }
+
+    @Override
+    public String formatId() {
+      return "test-external-values-v1";
+    }
+
+    @Override
+    public boolean supports(SkyKey key, SkyValueReference reference) {
+      return reference instanceof FakeReference;
+    }
+
+    @Override
+    public ListenableFuture<byte[]> retain(
+        SkyKey key,
+        DiskBackedProcessableGraph.ExternalValueOwner owner,
+        SkyValueReference reference) {
+      retains.incrementAndGet();
+      StringValue value = ((FakeReference) reference).value;
+      owners.put(owner, value);
+      return failRetainAfterCommit
+          ? Futures.immediateFailedFuture(new IOException("injected failure after retain commit"))
+          : Futures.immediateFuture(value.getValue().getBytes(UTF_8));
+    }
+
+    @Override
+    public ListenableFuture<SkyValueReference> restore(
+        SkyKey key, DiskBackedProcessableGraph.ExternalValueOwner owner, byte[] descriptor) {
+      restores.incrementAndGet();
+      assertThat(owners.get(owner).getValue()).isEqualTo(new String(descriptor, UTF_8));
+      return restoreGate != null
+          ? restoreGate
+          : Futures.immediateFuture(new FakeReference(new String(descriptor, UTF_8)));
+    }
+
+    @Override
+    public ListenableFuture<Void> release(
+        DiskBackedProcessableGraph.ExternalValueOwner owner, byte[] descriptor) {
+      releases.incrementAndGet();
+      owners.remove(owner);
+      return Futures.immediateVoidFuture();
+    }
+
+    @Override
+    public ListenableFuture<Void> discard(
+        SkyKey key,
+        DiskBackedProcessableGraph.ExternalValueOwner owner,
+        SkyValueReference reference) {
+      discards.incrementAndGet();
+      if (failDiscard) {
+        return Futures.immediateFailedFuture(new IOException("injected discard failure"));
+      }
+      owners.remove(owner);
+      return Futures.immediateVoidFuture();
+    }
+
+    @Override
+    public void published(
+        SkyKey key,
+        DiskBackedProcessableGraph.ExternalValueOwner owner,
+        SkyValueReference reference) {
+      publications.incrementAndGet();
+    }
+  }
+
   private NodeEntry startNode(String name) throws Exception {
     SkyKey key = key(name);
     NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key);

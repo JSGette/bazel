@@ -69,6 +69,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   private final Services services;
   private final String commandId;
   private final UUID runtimeEpoch = UUID.randomUUID();
+  @Nullable private UUID graphDatabaseId;
   private final Map<ActionLookupData, Handle> current = new HashMap<>();
 
   public SkyWalkerActionValuePager(
@@ -138,6 +139,22 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   /** One pager belongs to exactly one graph database/runtime session; reopen is not reuse proof. */
   public UUID runtimeEpoch() {
     return runtimeEpoch;
+  }
+
+  /**
+   * Binds this runtime to one durable graph identity. Independent adapters cannot allocate
+   * colliding node incarnations through the same pager; reopening the same database preserves this
+   * binding.
+   */
+  public synchronized void bindGraphDatabase(UUID graphDatabaseId) {
+    java.util.Objects.requireNonNull(graphDatabaseId);
+    if (services.closed) {
+      throw new IllegalStateException("action pager is closed");
+    }
+    if (this.graphDatabaseId != null && !this.graphDatabaseId.equals(graphDatabaseId)) {
+      throw new IllegalStateException("action pager is already bound to another graph database");
+    }
+    this.graphDatabaseId = graphDatabaseId;
   }
 
   public GraphOwner graphOwner(long nodeIncarnation, long valueGeneration) {
@@ -253,10 +270,40 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         Futures.immediateVoidFuture(),
         () -> {
           boolean removed = services.store.releaseGraphOwner(descriptor);
-          if (removed) {
-            services.store.remove(descriptor.candidate().key());
-          }
+          // A previous attempt may have deleted the owner before candidate retirement failed.
+          // Exact identity plus the store's pin/owner checks protect replacement publications.
+          services.store.remove(descriptor.candidate());
           return removed;
+        });
+  }
+
+  /**
+   * Cleans an unpublished prepare after its retain future has settled, including a failure after
+   * SQL COMMIT. The original handle carries the exact binding even when no descriptor was returned.
+   */
+  public ListenableFuture<Void> discardForGraph(Handle handle, GraphOwner owner) {
+    if (handle.services != services || !runtimeEpoch.equals(owner.runtimeEpoch())) {
+      return Futures.immediateFailedFuture(new IOException("foreign action graph runtime"));
+    }
+    return services.graphOperation(
+        Futures.immediateVoidFuture(),
+        () -> {
+          GraphRecord record;
+          synchronized (handle) {
+            if (handle.candidate == null || handle.nativeKey == null) {
+              // Payload publication failed before graph ownership could be attempted.
+              return null;
+            }
+            record =
+                new GraphRecord(
+                    owner,
+                    handle.candidate,
+                    handle.nativeKey,
+                    Math.toIntExact(handle.encodedBytes));
+          }
+          services.store.releaseGraphOwner(record);
+          services.store.remove(record.candidate());
+          return null;
         });
   }
 

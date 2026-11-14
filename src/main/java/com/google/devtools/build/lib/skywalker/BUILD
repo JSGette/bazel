@@ -109,3 +109,29 @@ java_library(
         "//third_party/java/jsr305_annotations",
     ],
 )
+
+java_library(
+    name = "native_action_graph",
+    srcs = [
+        "NativeActionGraphAdapter.java",
+        "NativeActionGraphCodec.java",
+    ],
+    deps = [
+        ":action_value_pager",
+        ":completion_store",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_options",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment_options",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/config",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
+    ],
+)

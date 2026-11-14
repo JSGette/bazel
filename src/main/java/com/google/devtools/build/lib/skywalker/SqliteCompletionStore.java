@@ -68,6 +68,11 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private boolean closed;
   private Consumer<CommitPoint> commitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
+  private Consumer<Candidate> exactRemovalHook = unused -> {};
+
+  synchronized void setExactRemovalHookForTesting(Consumer<Candidate> hook) {
+    exactRemovalHook = hook;
+  }
 
   enum GraphOwnerCommitPoint {
     BEFORE_COMMIT,
@@ -494,9 +499,21 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   /** Active handle pins and persistent graph owners both forbid candidate removal. */
   public synchronized boolean remove(CandidateKey key) throws IOException {
+    return remove(key, null);
+  }
+
+  /** Retry-safe retirement of one exact candidate, even after its graph owner was deleted. */
+  public synchronized boolean remove(Candidate expected) throws IOException {
+    return remove(expected.key(), expected);
+  }
+
+  private boolean remove(CandidateKey key, Candidate expected) throws IOException {
     checkOpen();
     if (pins.containsKey(key)) {
       return false;
+    }
+    if (expected != null) {
+      exactRemovalHook.accept(expected);
     }
     try (var delete =
         connection.prepareStatement(
@@ -504,8 +521,13 @@ public final class SqliteCompletionStore implements AutoCloseable {
                 + " AND NOT EXISTS (SELECT 1 FROM graph_owners WHERE"
                 + " graph_owners.semantic_key=completed.semantic_key"
                 + " AND graph_owners.snapshot=completed.snapshot"
-                + " AND graph_owners.codec=completed.codec)")) {
+                + " AND graph_owners.codec=completed.codec)"
+                + (expected == null ? "" : " AND value=? AND certificate=?"))) {
       bindKey(delete, key);
+      if (expected != null) {
+        delete.setString(4, expected.value().hex());
+        delete.setString(5, expected.certificate().hex());
+      }
       return delete.executeUpdate() != 0;
     } catch (SQLException e) {
       throw new IOException("could not remove completion candidate", e);
