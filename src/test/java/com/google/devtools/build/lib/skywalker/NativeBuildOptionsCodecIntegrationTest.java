@@ -39,25 +39,41 @@ public final class NativeBuildOptionsCodecIntegrationTest extends BuildViewTestC
     assertThat(execOptions.get(CoreOptions.class).getIsExec()).isTrue();
     assertThat(targetOptions.get(CoreOptions.class).getIsExec()).isFalse();
     var classes = ruleClassProvider.getFragmentRegistry().getOptionsClasses();
-    var limits = new SerializationLimits(100000, 32, 32, 4096, 100000, 16L << 20);
+    var limits = new SerializationLimits(100000, 256, 64, 4096, 100000, 16L << 20);
     for (BuildOptions source : List.of(targetOptions, execOptions, trimmedOptions)) {
-      var writer = codecs(new NativeBuildOptionsCodec(classes, "a".repeat(64)));
-      var bytes = new ByteArrayOutputStream();
-      writer.serializeMemoizedToStream(source, bytes, 256, limits.newAdmission());
-      // A fresh registry has no graph, baseline, options checksum cache, or remote service.
-      var reader = codecs(new NativeBuildOptionsCodec(classes, "a".repeat(64)));
-      var restored =
-          (BuildOptions) reader.deserializeMemoized(bytes.toByteArray(), limits.newAdmission());
-      assertThat(restored.checksum()).isEqualTo(source.checksum());
-      assertThat(restored.getFragmentClasses())
-          .containsExactlyElementsIn(source.getFragmentClasses());
-      for (var type : source.getFragmentClasses()) {
-        for (var definition : OptionDefinition.getOptionDefinitions(type)) {
-          assertThat(definition.getValue(restored.get(type)))
-              .isEqualTo(definition.getValue(source.get(type)));
+      for (boolean sharedCollections : new boolean[] {false, true}) {
+        var bytes = new ByteArrayOutputStream();
+        BuildOptions restored;
+        if (sharedCollections) {
+          NativeAnalysisObjectCodecs.create(
+                  fileSystem, new NativeBuildOptionsCodec(classes, "a".repeat(64), true), limits)
+              .serializeMemoizedToStream(source, bytes, 256);
+          restored =
+              (BuildOptions)
+                  NativeAnalysisObjectCodecs.create(
+                          fileSystem,
+                          new NativeBuildOptionsCodec(classes, "a".repeat(64), true),
+                          limits)
+                      .deserializeMemoized(bytes.toByteArray());
+        } else {
+          var writer = codecs(new NativeBuildOptionsCodec(classes, "a".repeat(64)));
+          writer.serializeMemoizedToStream(source, bytes, 256, limits.newAdmission());
+          var reader = codecs(new NativeBuildOptionsCodec(classes, "a".repeat(64)));
+          restored =
+              (BuildOptions) reader.deserializeMemoized(bytes.toByteArray(), limits.newAdmission());
         }
+        // Both fresh registries have no graph, options checksum cache, or remote service.
+        assertThat(restored.checksum()).isEqualTo(source.checksum());
+        assertThat(restored.getFragmentClasses())
+            .containsExactlyElementsIn(source.getFragmentClasses());
+        for (var type : source.getFragmentClasses()) {
+          for (var definition : OptionDefinition.getOptionDefinitions(type)) {
+            assertThat(definition.getValue(restored.get(type)))
+                .isEqualTo(definition.getValue(source.get(type)));
+          }
+        }
+        assertThat(restored.getStarlarkOptions()).isEqualTo(source.getStarlarkOptions());
       }
-      assertThat(restored.getStarlarkOptions()).isEqualTo(source.getStarlarkOptions());
     }
   }
 

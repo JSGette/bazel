@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.analysis.PlatformOptions;
+import com.google.devtools.build.lib.analysis.ShellConfiguration;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
@@ -19,6 +20,7 @@ import com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions
 import com.google.devtools.build.lib.analysis.test.TestShardingStrategy;
 import com.google.devtools.build.lib.bazel.rules.BazelRuleClassProvider;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.rules.java.JavaOptions;
 import com.google.devtools.build.lib.skyframe.config.PlatformMappingKey;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
@@ -44,10 +46,12 @@ import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import net.starlark.java.eval.StarlarkInt;
 import net.starlark.java.eval.StarlarkList;
 import net.starlark.java.eval.Tuple;
@@ -69,6 +73,32 @@ public final class NativeBuildOptionsCodecTest {
         metadataTags = {OptionMetadataTag.HIDDEN},
         help = "Finite sharding wire-shape fixture.")
     public abstract TestShardingStrategy getSharding();
+  }
+
+  @OptionsClass
+  public abstract static class MapOptions extends FragmentOptions {
+    @Option(
+        name = "codec_test_timeout",
+        defaultValue = "-1",
+        converter = TestTimeout.TestTimeoutConverter.class,
+        documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+        effectTags = {OptionEffectTag.NO_OP},
+        metadataTags = {OptionMetadataTag.HIDDEN},
+        help = "Finite native timeout map fixture.")
+    public abstract Map<TestTimeout, Duration> getTimeout();
+  }
+
+  @OptionsClass
+  public abstract static class StringListOptions extends FragmentOptions {
+    @Option(
+        name = "codec_test_strings",
+        defaultValue = "null",
+        allowMultiple = true,
+        documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+        effectTags = {OptionEffectTag.NO_OP},
+        metadataTags = {OptionMetadataTag.HIDDEN},
+        help = "Finite string-list fixture.")
+    public abstract List<String> getStrings();
   }
 
   private static final ImmutableList<Class<? extends FragmentOptions>> MINIMAL =
@@ -182,9 +212,12 @@ public final class NativeBuildOptionsCodecTest {
     byte[] bytes = encode(codec, source);
     var in = CodedInputStream.newInstance(bytes);
     in.readUInt32(); // Explicit registry codec tag.
-    assertThat(in.readUInt32()).isEqualTo(2); // Native options wire version.
+    assertThat(in.readUInt32()).isEqualTo(3); // Native options wire version.
     in.skipRawBytes(32); // Runtime-bound schema digest.
     assertThat(in.readUInt32()).isEqualTo(1); // One fragment.
+    in.readUInt32(); // Explicit shared FragmentOptions codec tag.
+    assertThat(in.readUInt32()).isEqualTo(3); // Leaf also carries its finite schema identity.
+    in.skipRawBytes(32);
     assertThat(in.readUInt32()).isEqualTo(0); // Its finite schema id.
     assertThat(in.readUInt32()).isEqualTo(1); // One field.
     assertThat(in.readBool()).isTrue();
@@ -263,6 +296,191 @@ public final class NativeBuildOptionsCodecTest {
   }
 
   private record OptionsEnvelope(BuildOptions first, BuildOptions second, BuildOptions third) {}
+
+  private record SharedLeaves(
+      BuildOptions first,
+      BuildOptions second,
+      FragmentOptions common,
+      FragmentOptions distinct,
+      PathFragment sharedPath,
+      PathFragment distinctPath) {}
+
+  private static ObjectCodecs sharedLeafCodecs() {
+    var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false);
+    new NativeBuildOptionsCodec(
+            ImmutableList.of(CoreOptions.class, ShellConfiguration.Options.class), RUNTIME_ID)
+        .registerWith(registry);
+    registry.add(
+        new ObjectCodec<SharedLeaves>() {
+          @Override
+          public Class<SharedLeaves> getEncodedClass() {
+            return SharedLeaves.class;
+          }
+
+          @Override
+          public boolean autoRegister() {
+            return false;
+          }
+
+          @Override
+          public void serialize(
+              SerializationContext context, SharedLeaves value, CodedOutputStream out)
+              throws SerializationException, IOException {
+            context.serialize(value.first(), out);
+            context.serialize(value.second(), out);
+            context.serialize(value.common(), out);
+            context.serialize(value.distinct(), out);
+            context.serialize(value.sharedPath(), out);
+            context.serialize(value.distinctPath(), out);
+          }
+
+          @Override
+          public SharedLeaves deserialize(DeserializationContext context, CodedInputStream in)
+              throws SerializationException, IOException {
+            context.getDependency(SerializationLimits.Admission.class).reserveBytes(64);
+            return new SharedLeaves(
+                (BuildOptions) context.deserialize(in),
+                (BuildOptions) context.deserialize(in),
+                (FragmentOptions) context.deserialize(in),
+                (FragmentOptions) context.deserialize(in),
+                (PathFragment) context.deserialize(in),
+                (PathFragment) context.deserialize(in));
+          }
+        });
+    return new ObjectCodecs(registry.build());
+  }
+
+  @Test
+  public void sharedNativeOptionsAndPathsKeepOccurrenceIdentityAcrossConfigurations()
+      throws Exception {
+    BuildOptions first =
+        BuildOptions.of(
+            ImmutableList.of(CoreOptions.class, ShellConfiguration.Options.class),
+            "--shell_executable=/bin/source-shell",
+            "--allowed_cpu_values=a,z");
+    CoreOptions common = first.get(CoreOptions.class);
+    assertThat(common.getNormalized()).isNotSameInstanceAs(common);
+    BuildOptions second =
+        BuildOptions.builder()
+            .addNormalizedFragmentOptionsForSerialization(common)
+            .addNormalizedFragmentOptionsForSerialization(
+                first.get(ShellConfiguration.Options.class))
+            .build();
+    assertThat(second.get(CoreOptions.class)).isSameInstanceAs(common);
+    PathFragment path = first.get(ShellConfiguration.Options.class).getShellExecutable();
+    PathFragment distinctPath = PathFragment.create(path.getPathString());
+    assertThat(distinctPath).isEqualTo(path);
+    assertThat(distinctPath).isNotSameInstanceAs(path);
+    var source = new SharedLeaves(first, second, common, common.clone(), path, distinctPath);
+    var output = new ByteArrayOutputStream();
+    sharedLeafCodecs().serializeMemoizedToStream(source, output, 256, LIMITS.newAdmission());
+    for (int repeat = 0; repeat < 3; repeat++) {
+      var restored =
+          (SharedLeaves)
+              sharedLeafCodecs().deserializeMemoized(output.toByteArray(), LIMITS.newAdmission());
+      assertThat(restored.first()).isNotSameInstanceAs(restored.second());
+      assertThat(restored.first()).isEqualTo(first);
+      assertThat(restored.second()).isEqualTo(second);
+      assertThat(restored.first().get(CoreOptions.class)).isSameInstanceAs(restored.common());
+      assertThat(restored.second().get(CoreOptions.class)).isSameInstanceAs(restored.common());
+      assertThat(restored.distinct()).isEqualTo(restored.common());
+      assertThat(restored.distinct()).isNotSameInstanceAs(restored.common());
+      assertThat(restored.first().get(ShellConfiguration.Options.class))
+          .isSameInstanceAs(restored.second().get(ShellConfiguration.Options.class));
+      assertThat(restored.first().get(ShellConfiguration.Options.class).getShellExecutable())
+          .isSameInstanceAs(restored.sharedPath());
+      assertThat(restored.distinctPath()).isEqualTo(restored.sharedPath());
+      assertThat(restored.distinctPath()).isNotSameInstanceAs(restored.sharedPath());
+    }
+  }
+
+  @Test
+  public void exactOptionsInsertionAndStandaloneLeafRejectUnnormalizedOrUnknownState()
+      throws Exception {
+    CoreOptions invalid = BuildOptions.of(MINIMAL).get(CoreOptions.class);
+    invalid.setAllowedCpuValues(ImmutableList.of("z", "a", "z"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BuildOptions.builder().addNormalizedFragmentOptionsForSerialization(invalid));
+    var codec = new NativeBuildOptionsCodec(MINIMAL, RUNTIME_ID);
+    var output = new ByteArrayOutputStream();
+    assertThrows(
+        SerializationException.class,
+        () -> codecs(codec).serializeMemoizedToStream(invalid, output, 256, LIMITS.newAdmission()));
+    FragmentOptions unknown =
+        BuildOptions.of(ImmutableList.of(ShellConfiguration.Options.class))
+            .get(ShellConfiguration.Options.class);
+    assertThrows(
+        SerializationException.class,
+        () ->
+            codecs(codec)
+                .serializeMemoizedToStream(
+                    unknown, new ByteArrayOutputStream(), 256, LIMITS.newAdmission()));
+
+    CoreOptions valid = BuildOptions.of(MINIMAL).get(CoreOptions.class);
+    output.reset();
+    codecs(codec).serializeMemoizedToStream(valid, output, 256, LIMITS.newAdmission());
+    var foreign = new NativeBuildOptionsCodec(MINIMAL, "b".repeat(64));
+    assertThrows(
+        SerializationException.class,
+        () -> codecs(foreign).deserializeMemoized(output.toByteArray(), LIMITS.newAdmission()));
+    var restored =
+        (CoreOptions)
+            codecs(codec).deserializeMemoized(output.toByteArray(), LIMITS.newAdmission());
+    assertThat(restored).isEqualTo(valid);
+    assertThat(restored).isNotSameInstanceAs(valid);
+  }
+
+  @Test
+  public void sharedTestMapsAreExplicitSchemaBoundAndValidateBeforeMemoDispatch() throws Exception {
+    ImmutableList<Class<? extends FragmentOptions>> classes = ImmutableList.of(MapOptions.class);
+    var inline = new NativeBuildOptionsCodec(classes, RUNTIME_ID);
+    var shared = new NativeBuildOptionsCodec(classes, RUNTIME_ID, true);
+    BuildOptions ordinary = BuildOptions.of(classes);
+    assertThat(ordinary.get(MapOptions.class).getTimeout()).isNotInstanceOf(ImmutableMap.class);
+    // Ordinary native EnumMap has the inline form in either mode; the formats remain distinct.
+    assertAllFields(ordinary, decode(shared, encode(shared, ordinary)));
+    assertThat(shared.formatId()).isNotEqualTo(inline.formatId());
+    assertThrows(SerializationException.class, () -> decode(shared, encode(inline, ordinary)));
+    assertThrows(SerializationException.class, () -> decode(inline, encode(shared, ordinary)));
+
+    BuildOptions immutable = ordinary.clone();
+    set(
+        immutable.get(MapOptions.class),
+        "codec_test_timeout",
+        ImmutableMap.copyOf(ordinary.get(MapOptions.class).getTimeout()));
+    assertAllFields(immutable, decode(inline, encode(inline, immutable)));
+    // Opt-in requires the explicit audited map codec in the SAME registry, never a fallback.
+    assertThrows(SerializationException.class, () -> encode(shared, immutable));
+
+    set(
+        immutable.get(MapOptions.class),
+        "codec_test_timeout",
+        ImmutableMap.of(TestTimeout.SHORT, "wrong declared duration"));
+    assertThat(assertThrows(SerializationException.class, () -> encode(shared, immutable)))
+        .hasMessageThat()
+        .contains("Unexpected option runtime type");
+  }
+
+  @Test
+  public void sharedStringListsValidateFiniteElementsAndMutableListsRemainInline()
+      throws Exception {
+    ImmutableList<Class<? extends FragmentOptions>> classes =
+        ImmutableList.of(StringListOptions.class);
+    var shared = new NativeBuildOptionsCodec(classes, RUNTIME_ID, true);
+    BuildOptions source = BuildOptions.of(classes, "--codec_test_strings=one");
+    set(source.get(StringListOptions.class), "codec_test_strings", new ArrayList<>(List.of("one")));
+    assertAllFields(source, decode(shared, encode(shared, source)));
+    set(source.get(StringListOptions.class), "codec_test_strings", ImmutableList.of("one"));
+    assertThrows(SerializationException.class, () -> encode(shared, source)); // No shared handler.
+    set(source.get(StringListOptions.class), "codec_test_strings", ImmutableList.of(17));
+    assertThat(assertThrows(SerializationException.class, () -> encode(shared, source)))
+        .hasMessageThat()
+        .contains("string-list element");
+    set(source.get(StringListOptions.class), "codec_test_strings", ImmutableList.of("one", "two"));
+    var limited = new NativeBuildOptionsCodec(classes, RUNTIME_ID, 256, 1, true);
+    assertThrows(SerializationException.class, () -> encode(limited, source));
+  }
 
   private static ObjectCodecs envelopeCodecs() {
     var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false);

@@ -376,6 +376,25 @@ public final class BuildOptions implements Cloneable {
     }
 
     /**
+     * Restores an already normalized native occurrence without replacing its operation-memo
+     * identity.
+     *
+     * <p>Normalization is still validated. Some native implementations always return an equal
+     * clone, so ordinary {@link #addFragmentOptions} cannot preserve an explicitly shared decoded
+     * options leaf.
+     */
+    @VisibleForSerialization
+    @CanIgnoreReturnValue
+    public Builder addNormalizedFragmentOptionsForSerialization(FragmentOptions options) {
+      FragmentOptions normalized = options.getNormalized();
+      if (normalized.getClass() != options.getClass() || !options.equals(normalized)) {
+        throw new IllegalArgumentException("Serialized native options are not normalized");
+      }
+      fragmentOptions.put(options.getOptionsClass(), options);
+      return this;
+    }
+
+    /**
      * Returns the {@link FragmentOptions} for the given class, or {@code null} if that fragment is
      * not present.
      */

@@ -33,6 +33,7 @@ import com.google.devtools.common.options.OptionEffectTag;
 import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.devtools.common.options.OptionsClass;
 import java.util.List;
+import java.util.Objects;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.StarlarkBuiltin;
 import net.starlark.java.annot.StarlarkMethod;
@@ -163,6 +164,36 @@ public class ProtoConfiguration extends Fragment implements ProtoConfigurationAp
     this.ccProtoLibrarySourceSuffixes =
         ImmutableList.copyOf(options.getCcProtoLibrarySourceSuffixes());
     this.options = options;
+  }
+
+  private ProtoConfiguration(
+      Options options,
+      ImmutableList<String> protocOpts,
+      ImmutableList<String> headerSuffixes,
+      ImmutableList<String> sourceSuffixes) {
+    this.options = Objects.requireNonNull(options);
+    this.protocOpts = Objects.requireNonNull(protocOpts);
+    this.ccProtoLibraryHeaderSuffixes = Objects.requireNonNull(headerSuffixes);
+    this.ccProtoLibrarySourceSuffixes = Objects.requireNonNull(sourceSuffixes);
+  }
+
+  /** Restores the observed fields without copying lists or rebuilding them from options. */
+  public static ProtoConfiguration fromSerialization(
+      Options options,
+      ImmutableList<String> protocOpts,
+      ImmutableList<String> headerSuffixes,
+      ImmutableList<String> sourceSuffixes) {
+    return new ProtoConfiguration(options, protocOpts, headerSuffixes, sourceSuffixes);
+  }
+
+  /** The exact options occurrence retained by this fragment. */
+  public final Options optionsForSerialization() {
+    return options;
+  }
+
+  /** The stored list, which may share an occurrence with an options field or another fragment. */
+  public final ImmutableList<String> protocOptsForSerialization() {
+    return protocOpts;
   }
 
   @StarlarkMethod(name = "experimental_protoc_opts", structField = true, documented = false)

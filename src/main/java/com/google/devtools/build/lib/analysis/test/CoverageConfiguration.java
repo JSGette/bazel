@@ -84,6 +84,21 @@ public class CoverageConfiguration extends Fragment implements CoverageConfigura
     this.coverageOptions = buildOptions.get(CoverageOptions.class);
   }
 
+  private CoverageConfiguration(@Nullable CoverageOptions coverageOptions) {
+    this.coverageOptions = coverageOptions;
+  }
+
+  /** Restores the observed nullable options occurrence without reinterpreting CoreOptions. */
+  public static CoverageConfiguration fromSerialization(@Nullable CoverageOptions coverageOptions) {
+    return new CoverageConfiguration(coverageOptions);
+  }
+
+  /** Preserves sharing with BuildOptions and other fragments in one local serialization memo. */
+  @Nullable
+  public final CoverageOptions optionsForSerialization() {
+    return coverageOptions;
+  }
+
   /** Returns whether code coverage is collected in this configuration. */
   public boolean isCodeCoverageEnabled() {
     return coverageOptions != null;

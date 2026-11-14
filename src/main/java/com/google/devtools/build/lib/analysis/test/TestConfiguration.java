@@ -416,6 +416,37 @@ public class TestConfiguration extends Fragment {
     }
   }
 
+  /** Exact materialized fields, without rerunning option defaults or resource derivation. */
+  private TestConfiguration(
+      TestOptions options,
+      ImmutableMap<TestTimeout, Duration> testTimeout,
+      boolean shouldInclude,
+      ImmutableMap<TestSize, ImmutableMap<String, Double>> testResources) {
+    this.options = options;
+    this.testTimeout = testTimeout;
+    this.shouldInclude = shouldInclude;
+    this.testResources = testResources;
+  }
+
+  /** Restores an audited local snapshot; options and timeout are null for an excluded fragment. */
+  public static TestConfiguration fromSerialization(
+      TestOptions options,
+      ImmutableMap<TestTimeout, Duration> testTimeout,
+      boolean shouldInclude,
+      ImmutableMap<TestSize, ImmutableMap<String, Double>> testResources) {
+    return new TestConfiguration(options, testTimeout, shouldInclude, testResources);
+  }
+
+  /** The exact options occurrence retained by this fragment, or null when excluded. */
+  public TestOptions optionsForSerialization() {
+    return options;
+  }
+
+  /** The complete materialized resource map, including native map occurrence identity. */
+  public ImmutableMap<TestSize, ImmutableMap<String, Double>> testResourcesForSerialization() {
+    return testResources;
+  }
+
   @Override
   public boolean shouldInclude() {
     return shouldInclude;

@@ -58,6 +58,23 @@ public class ShellConfiguration extends Fragment {
         optionsBasedDefault.apply(buildOptions.get(Options.class));
   }
 
+  private ShellConfiguration(@Nullable PathFragment storedDefault) {
+    this.defaultShellExecutableFromOptions = storedDefault;
+  }
+
+  /**
+   * Restores the observed nullable path without invoking the injected finder or reading options.
+   */
+  public static ShellConfiguration fromSerialization(@Nullable PathFragment storedDefault) {
+    return new ShellConfiguration(storedDefault);
+  }
+
+  /** The exact stored occurrence; null still means that native toolchain fallback is required. */
+  @Nullable
+  public final PathFragment defaultShellExecutableForSerialization() {
+    return defaultShellExecutableFromOptions;
+  }
+
   static Optional<PathFragment> getShellExecutable(OS os) {
     return Optional.ofNullable(shellExecutables.get(os));
   }

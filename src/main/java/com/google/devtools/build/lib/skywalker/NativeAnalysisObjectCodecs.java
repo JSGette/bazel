@@ -23,6 +23,8 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
+import com.google.devtools.build.lib.packages.TestSize;
+import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
@@ -46,6 +48,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Optional;
@@ -66,11 +69,13 @@ import javax.annotation.Nullable;
  * interners and implementation overhead require separate accounting before enabling a value pager.
  */
 final class NativeAnalysisObjectCodecs {
-  static final String FORMAT = "strict-native-analysis-objects-v2";
+  static final String FORMAT = "strict-native-analysis-objects-v4";
   private static final int MAX_TEXT_BYTES = 65536;
   private static final int MAX_COLLECTION = 65536;
   private static final int MAX_DAG_DEPTH = 256;
   private static final Order[] ORDERS = Order.values();
+  private static final TestTimeout[] TEST_TIMEOUT_VALUES = TestTimeout.values();
+  private static final TestSize[] TEST_SIZE_VALUES = TestSize.values();
   private static final ArtifactRoot.RootType[] ROOT_TYPES = ArtifactRoot.RootType.values();
   private static final Package.ConfigSettingVisibilityPolicy[] VISIBILITY_POLICIES =
       Package.ConfigSettingVisibilityPolicy.values();
@@ -367,6 +372,40 @@ final class NativeAnalysisObjectCodecs {
             NativeAnalysisObjectCodecs::readMap));
     registry.add(
         typed(
+            TestTimeout.class,
+            (c, value, out) -> out.writeUInt32NoTag(value.ordinal()),
+            (c, in) -> enumValue(in, TEST_TIMEOUT_VALUES)));
+    registry.add(
+        typed(
+            TestSize.class,
+            (c, value, out) -> out.writeUInt32NoTag(value.ordinal()),
+            (c, in) -> enumValue(in, TEST_SIZE_VALUES)));
+    registry.add(
+        typed(
+            Duration.class,
+            (c, value, out) -> {
+              out.writeInt64NoTag(value.getSeconds());
+              out.writeUInt32NoTag(value.getNano());
+            },
+            (c, in) -> {
+              long seconds = in.readInt64();
+              int nanos = in.readUInt32();
+              if (nanos < 0 || nanos > 999999999) {
+                throw invalid("Noncanonical native duration nanoseconds");
+              }
+              admission(c).reserveBytes(24);
+              return Duration.ofSeconds(seconds, nanos);
+            }));
+    registry.add(
+        typed(
+            Double.class,
+            (c, value, out) -> out.writeFixed64NoTag(Double.doubleToRawLongBits(value)),
+            (c, in) -> {
+              admission(c).reserveBytes(24);
+              return Double.longBitsToDouble(in.readFixed64());
+            }));
+    registry.add(
+        typed(
             RepositoryName.class,
             (c, value, out) -> {
               c.serialize(value.getName(), out);
@@ -388,11 +427,6 @@ final class NativeAnalysisObjectCodecs {
                 throw new SerializationException("Invalid repository name", e);
               }
             }));
-    registry.add(
-        typed(
-            PathFragment.class,
-            (c, value, out) -> c.serialize(value.getPathString(), out),
-            (c, in) -> canonicalPath(read(c, in, String.class))));
     registry.add(
         typed(
             PackageIdentifier.class,
@@ -801,18 +835,94 @@ final class NativeAnalysisObjectCodecs {
     return built;
   }
 
-  @SuppressWarnings("rawtypes")
-  private static void writeMap(SerializationContext c, ImmutableMap value, CodedOutputStream out)
-      throws SerializationException, IOException {
+  private static final int EMPTY_MAP = 0;
+  private static final int LEAF_MAP = 1;
+  private static final int TEST_TIMEOUTS = 2;
+  private static final int RESOURCE_GROUPS = 3;
+  private static final int RESOURCE_AMOUNTS = 4;
+
+  private static <T> T enumValue(CodedInputStream in, T[] values)
+      throws IOException, SerializationException {
+    int index = in.readUInt32();
+    if (index < 0 || index >= values.length) {
+      throw invalid("Unknown native test enum value");
+    }
+    return values[index];
+  }
+
+  private static int mapShape(ImmutableMap<?, ?> value) throws SerializationException {
     if (value instanceof java.util.SortedMap) {
       throw invalid("Sorted analysis map is unsupported");
     }
+    if (value.isEmpty()) {
+      return EMPTY_MAP;
+    }
+    var first = value.entrySet().iterator().next();
+    int shape =
+        first.getKey() instanceof TestTimeout
+            ? TEST_TIMEOUTS
+            : first.getKey() instanceof TestSize
+                ? RESOURCE_GROUPS
+                : first.getValue() instanceof Double ? RESOURCE_AMOUNTS : LEAF_MAP;
+    checkMapSize(shape, value.size());
+    for (var entry : value.entrySet()) {
+      checkMapEntry(shape, entry.getKey(), entry.getValue());
+    }
+    return shape;
+  }
+
+  private static void checkMapSize(int shape, int size) throws SerializationException {
+    if (shape < EMPTY_MAP
+        || shape > RESOURCE_AMOUNTS
+        || size > MAX_COLLECTION
+        || ((shape == EMPTY_MAP) != (size == 0))
+        || ((shape == TEST_TIMEOUTS || shape == RESOURCE_GROUPS) && size > 4)) {
+      throw invalid("Invalid finite analysis map shape or size");
+    }
+  }
+
+  private static void checkMapEntry(int shape, Object key, Object value)
+      throws SerializationException {
+    switch (shape) {
+      case LEAF_MAP -> {
+        requireHashSafeLeaf(key);
+        requireHashSafeLeaf(value);
+      }
+      case TEST_TIMEOUTS -> {
+        if (!(key instanceof TestTimeout) || !(value instanceof Duration)) {
+          throw invalid("Invalid native test timeout map entry");
+        }
+      }
+      case RESOURCE_GROUPS -> {
+        if (!(key instanceof TestSize) || !(value instanceof ImmutableMap<?, ?> map)) {
+          throw invalid("Invalid native test resource group");
+        }
+        if (map instanceof java.util.SortedMap || map.size() > MAX_COLLECTION) {
+          throw invalid("Invalid native test resource amounts");
+        }
+        for (var amount : map.entrySet()) {
+          if (!(amount.getKey() instanceof String) || !(amount.getValue() instanceof Double)) {
+            throw invalid("Invalid native test resource amount");
+          }
+        }
+      }
+      case RESOURCE_AMOUNTS -> {
+        if (!(key instanceof String) || !(value instanceof Double)) {
+          throw invalid("Invalid native test resource amount");
+        }
+      }
+      default -> throw invalid("Unexpected empty analysis map entry");
+    }
+  }
+
+  private static void writeMap(
+      SerializationContext c, ImmutableMap<?, ?> value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    int shape = mapShape(value);
     collection(admission(c), value.size(), 16, 32);
+    out.writeUInt32NoTag(shape);
     out.writeUInt32NoTag(value.size());
-    for (Object item : value.entrySet()) {
-      var entry = (java.util.Map.Entry<?, ?>) item;
-      requireHashSafeLeaf(entry.getKey());
-      requireHashSafeLeaf(entry.getValue());
+    for (var entry : value.entrySet()) {
       c.serialize(entry.getKey(), out);
       c.serialize(entry.getValue(), out);
     }
@@ -820,14 +930,18 @@ final class NativeAnalysisObjectCodecs {
 
   private static ImmutableMap<?, ?> readMap(DeserializationContext c, CodedInputStream in)
       throws SerializationException, IOException {
+    int shape = in.readUInt32();
     int size = count(c, in, 48, 96);
+    checkMapSize(shape, size);
     admission(c).reserveObjects(size + 2);
     var result = ImmutableMap.builderWithExpectedSize(size);
     for (int i = 0; i < size; i++) {
       Object key = nonnull(c.deserialize(in));
       Object value = nonnull(c.deserialize(in));
-      requireHashSafeLeaf(key);
-      requireHashSafeLeaf(value);
+      // Finite entry shapes bound direct map nesting to two. Codec call-stack nesting is not
+      // structural map nesting: a permitted metadata/key leaf may itself contain other maps.
+      // Admission bounds all decoding recursion; reject recursive keys before builder hashing.
+      checkMapEntry(shape, key, value);
       result.put(key, value);
     }
     return result.buildOrThrow();
@@ -1000,14 +1114,6 @@ final class NativeAnalysisObjectCodecs {
       throw invalid("Noncanonical analysis boolean");
     }
     return value != 0;
-  }
-
-  private static PathFragment canonicalPath(String value) throws SerializationException {
-    PathFragment path = PathFragment.create(value);
-    if (!path.getPathString().equals(value)) {
-      throw invalid("Noncanonical analysis path");
-    }
-    return path;
   }
 
   static <T> T enumValue(T[] values, int index) throws SerializationException {

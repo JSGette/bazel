@@ -13,6 +13,8 @@ import com.google.devtools.build.lib.analysis.config.RunUnder;
 import com.google.devtools.build.lib.analysis.test.TestShardingStrategy;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelSyntaxException;
+import com.google.devtools.build.lib.packages.TestSize;
+import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.rules.apple.DottedVersion;
 import com.google.devtools.build.lib.skyframe.config.PlatformMappingKey;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
@@ -68,17 +70,17 @@ import net.starlark.java.eval.Tuple;
  * lookup, dynamic codec, class name loading, or shared-value service participates in restoration.
  * The supplied classes are trusted configuration of this codec, never names from a record. Their
  * OptionDefinitions establish the finite field/enum schema. Unknown value shapes fail explicitly.
- * Register with {@link #registerWith} so identity-sensitive sharding strategies share the enclosing
- * operation's memo. Other option fields are restored by their typed value semantics; this codec
- * does not claim general identity preservation for every mutable options object or inner
- * collection.
+ * Register with {@link #registerWith} so native option occurrences, PathFragments and
+ * identity-sensitive sharding strategies share the enclosing operation's memo. Other option fields
+ * are restored by their typed value semantics; this codec does not claim general identity
+ * preservation for every inner collection or scalar.
  *
  * <p>The admission bounds typed-value visits, recursion, collection slots, and explicit allocation
  * requests. They are not a proof of total JVM heap usage: native option construction/normalization,
  * interners, and regex implementations still require separate ownership accounting.
  */
 public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> {
-  private static final int VERSION = 2;
+  private static final int VERSION = 3;
   private static final int MAX_CLASSES = 64;
   private static final int MAX_FIELDS = 1024;
   private static final Shape STRING = new Shape(String.class, null, null);
@@ -90,11 +92,25 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private final byte[] schemaDigest;
   private final int maximumTextBytes;
   private final int maximumElements;
+  private final boolean memoizeConfigurationCollections;
 
   /** runtimeIdentity is the outer envelope's SHA-256 identity of the pinned implementation. */
   public NativeBuildOptionsCodec(
       Iterable<Class<? extends FragmentOptions>> classes, String runtimeIdentity) {
-    this(classes, runtimeIdentity, 65536, 4096);
+    this(classes, runtimeIdentity, 65536, 4096, false);
+  }
+
+  /**
+   * Opts into immutable string lists and finite TestConfiguration map shapes in the shared memo.
+   *
+   * <p>The caller must register the audited shared immutable-list/map, string, enum, Duration and
+   * Double codecs in that same registry. Ordinary mutable collections retain the inline form.
+   */
+  public NativeBuildOptionsCodec(
+      Iterable<Class<? extends FragmentOptions>> classes,
+      String runtimeIdentity,
+      boolean memoizeConfigurationCollections) {
+    this(classes, runtimeIdentity, 65536, 4096, memoizeConfigurationCollections);
   }
 
   public NativeBuildOptionsCodec(
@@ -102,6 +118,15 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       String runtimeIdentity,
       int maximumTextBytes,
       int maximumElements) {
+    this(classes, runtimeIdentity, maximumTextBytes, maximumElements, false);
+  }
+
+  public NativeBuildOptionsCodec(
+      Iterable<Class<? extends FragmentOptions>> classes,
+      String runtimeIdentity,
+      int maximumTextBytes,
+      int maximumElements,
+      boolean memoizeConfigurationCollections) {
     if (maximumTextBytes < 64
         || maximumTextBytes > 1048576
         || maximumElements < 1
@@ -114,6 +139,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     }
     this.maximumTextBytes = maximumTextBytes;
     this.maximumElements = maximumElements;
+    this.memoizeConfigurationCollections = memoizeConfigurationCollections;
     var ordered = new ArrayList<Class<? extends FragmentOptions>>();
     for (var type : classes) {
       if (ordered.size() == MAX_CLASSES || ordered.contains(Objects.requireNonNull(type))) {
@@ -125,7 +151,8 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     var schemas = ImmutableList.<FragmentSchema>builder();
     var ids = ImmutableMap.<Class<? extends FragmentOptions>, Integer>builder();
     MessageDigest digest = digest();
-    schemaText(digest, "strict-native-build-options-v2");
+    schemaText(digest, "strict-native-build-options-v3");
+    schemaText(digest, "shared-configuration-collections=" + memoizeConfigurationCollections);
     schemaText(digest, runtimeIdentity);
     schemaText(digest, System.getProperty("java.runtime.version", "unknown"));
     schemaText(digest, System.getProperty("java.vm.name", "unknown"));
@@ -174,13 +201,135 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   public String formatId() {
-    return "strict-native-build-options-v2:" + HexFormat.of().formatHex(schemaDigest);
+    return "strict-native-build-options-v3:" + HexFormat.of().formatHex(schemaDigest);
   }
 
   /** Registers the finite options and identity-sensitive scalar codecs into one operation memo. */
   public void registerWith(ObjectCodecRegistry.Builder registry) {
     registry.add(this);
+    registry.add(new FragmentOptionsCodec());
+    registry.add(new PathFragmentCodec());
     registry.add(new TestShardingStrategyCodec());
+  }
+
+  /** One finite schema, shared by BuildOptions and fragments retaining the same options leaf. */
+  private final class FragmentOptionsCodec implements ObjectCodec<FragmentOptions> {
+    @Override
+    public Class<FragmentOptions> getEncodedClass() {
+      return FragmentOptions.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(
+        SerializationContext context, FragmentOptions options, CodedOutputStream out)
+        throws SerializationException, IOException {
+      try {
+        Admission admission = requireAdmission(context);
+        int id = fragmentId(options);
+        FragmentSchema schema = fragments.get(id);
+        writeHeader(out);
+        out.writeUInt32NoTag(id);
+        out.writeUInt32NoTag(schema.fields().size());
+        reserveCollection(admission, schema.fields().size());
+        for (Field field : schema.fields()) {
+          writeValue(context, out, field.shape(), field.definition().getValue(options), admission);
+        }
+        admission.reserveObjects(1);
+        requireSameFields(schema, options, options.getNormalized());
+      } catch (RuntimeException e) {
+        throw new SerializationException("Invalid strict native options leaf", e);
+      }
+    }
+
+    @Override
+    public FragmentOptions deserialize(DeserializationContext context, CodedInputStream in)
+        throws SerializationException, IOException {
+      try {
+        Admission admission = requireAdmission(context);
+        readHeader(in, admission);
+        int id = in.readUInt32();
+        if (id < 0 || id >= fragments.size()) {
+          throw failure("Unknown native option fragment");
+        }
+        FragmentSchema schema = fragments.get(id);
+        int fields = readCount(in, admission);
+        if (fields != schema.fields().size()) {
+          throw failure("Native option field count differs");
+        }
+        // The memo context has admitted this options object before invoking the codec.
+        FragmentOptions options = Options.getDefaults(schema.type());
+        for (Field field : schema.fields()) {
+          Object decoded = readValue(context, in, field.shape(), admission);
+          field.definition().setValue(options, decoded);
+        }
+        fragmentId(options); // Exact generated implementation, not only its advertised class.
+        admission.reserveObjects(1);
+        requireSameFields(schema, options, options.getNormalized());
+        return options;
+      } catch (RuntimeException e) {
+        throw new SerializationException("Invalid strict native options leaf", e);
+      }
+    }
+  }
+
+  /** Registered once for both options and other fields in the enclosing finite registry. */
+  private final class PathFragmentCodec implements ObjectCodec<PathFragment> {
+    @Override
+    public Class<PathFragment> getEncodedClass() {
+      return PathFragment.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(SerializationContext context, PathFragment path, CodedOutputStream out)
+        throws SerializationException, IOException {
+      writeText(out, path.getPathString(), requireAdmission(context));
+    }
+
+    @Override
+    public PathFragment deserialize(DeserializationContext context, CodedInputStream in)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      admission.reserveBytes(24);
+      return readPath(in, admission);
+    }
+  }
+
+  private int fragmentId(FragmentOptions options) throws SerializationException {
+    Integer id = fragmentIds.get(options.getOptionsClass());
+    if (id == null) {
+      throw failure("Unknown native option fragment");
+    }
+    if (options.getClass() != fragments.get(id).implementation()) {
+      throw failure("Unexpected native option implementation/subclass");
+    }
+    return id;
+  }
+
+  private void writeHeader(CodedOutputStream out) throws IOException {
+    out.writeUInt32NoTag(VERSION);
+    out.writeRawBytes(schemaDigest);
+  }
+
+  private void readHeader(CodedInputStream in, Admission admission)
+      throws SerializationException, IOException {
+    if (in.readUInt32() != VERSION) {
+      throw failure("Unknown native options record version");
+    }
+    requireAvailable(in, schemaDigest.length);
+    admission.reserveBytes(schemaDigest.length);
+    if (!Arrays.equals(in.readRawBytes(schemaDigest.length), schemaDigest)) {
+      throw failure("Native option schema differs");
+    }
   }
 
   /**
@@ -260,29 +409,17 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private void write(SerializationContext context, BuildOptions value, CodedOutputStream out)
       throws SerializationException, IOException {
     Admission admission = requireAdmission(context);
-    out.writeUInt32NoTag(VERSION);
-    out.writeRawBytes(schemaDigest);
+    writeHeader(out);
     int count = value.getNativeOptions().size();
     reserveCollection(admission, count);
     out.writeUInt32NoTag(count);
     int previous = -1;
     for (FragmentOptions options : value.getNativeOptions()) {
-      Integer id = fragmentIds.get(options.getOptionsClass());
-      if (id == null || id <= previous) {
+      int id = fragmentId(options);
+      if (id <= previous) {
         throw failure("Unknown or unordered native option fragment");
       }
-      FragmentSchema schema = fragments.get(id);
-      if (options.getClass() != schema.implementation()) {
-        throw failure("Unexpected native option implementation/subclass");
-      }
-      out.writeUInt32NoTag(id);
-      out.writeUInt32NoTag(schema.fields().size());
-      reserveCollection(admission, schema.fields().size());
-      for (Field field : schema.fields()) {
-        writeValue(context, out, field.shape(), field.definition().getValue(options), admission);
-      }
-      admission.reserveObjects(1);
-      requireSameFields(schema, options, options.getNormalized());
+      context.serialize(options, out);
       previous = id;
     }
     count = value.getStarlarkOptions().size();
@@ -315,14 +452,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   private BuildOptions read(DeserializationContext context, CodedInputStream in)
       throws SerializationException, IOException {
     Admission admission = requireAdmission(context);
-    if (in.readUInt32() != VERSION) {
-      throw failure("Unknown native options record version");
-    }
-    requireAvailable(in, schemaDigest.length);
-    admission.reserveBytes(schemaDigest.length);
-    if (!Arrays.equals(in.readRawBytes(schemaDigest.length), schemaDigest)) {
-      throw failure("Native option schema differs");
-    }
+    readHeader(in, admission);
     int count = readCount(in, admission);
     if (count > fragments.size()) {
       throw failure("Too many native option fragments");
@@ -331,28 +461,18 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     BuildOptions.Builder builder = BuildOptions.builder();
     int previous = -1;
     for (int i = 0; i < count; i++) {
-      int id = in.readUInt32();
-      if (id <= previous || id >= fragments.size()) {
+      Object decoded = context.deserialize(in);
+      if (!(decoded instanceof FragmentOptions options)) {
+        throw failure("Expected native options memo leaf");
+      }
+      int id = fragmentId(options);
+      if (id <= previous) {
         throw failure("Unknown, duplicate or unordered native option fragment");
       }
-      FragmentSchema schema = fragments.get(id);
-      int fields = readCount(in, admission);
-      if (fields != schema.fields().size()) {
-        throw failure("Native option field count differs");
-      }
+      // Core/Platform/Test normalization can return an equal clone. Validate without replacing
+      // the memoized occurrence shared with any decoded fragment or another BuildOptions.
       admission.reserveObjects(1);
-      FragmentOptions options = Options.getDefaults(schema.type());
-      for (Field field : schema.fields()) {
-        Object decoded = readValue(context, in, field.shape(), admission);
-        try {
-          field.definition().setValue(options, decoded);
-        } catch (RuntimeException e) {
-          throw new SerializationException(
-              "Invalid native option field " + field.definition().getOptionName(), e);
-        }
-      }
-      builder.addFragmentOptions(options);
-      requireSameFields(schema, options, builder.getFragmentOptions(schema.type()));
+      builder.addNormalizedFragmentOptionsForSerialization(options);
       previous = id;
     }
     count = readCount(in, admission);
@@ -518,10 +638,19 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         if (!(value instanceof PathFragment path)) {
           throw failure("Expected native option path");
         }
-        writeText(out, path.getPathString(), a);
+        context.serialize(path, out);
       } else if (type == List.class) {
         if (!(value instanceof List<?> list)) {
           throw failure("Expected native option list");
+        }
+        if (memoizeConfigurationCollections && shape.first().type() == String.class) {
+          boolean shared = list instanceof ImmutableList<?>;
+          out.writeBoolNoTag(shared);
+          if (shared) {
+            validateSharedStrings(list, a);
+            context.serialize(list, out);
+            return;
+          }
         }
         reserveCollection(a, list.size());
         out.writeUInt32NoTag(list.size());
@@ -534,6 +663,15 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       } else if (type == Map.class || type == ImmutableMap.class) {
         if (!(value instanceof Map<?, ?> map)) {
           throw failure("Expected native option map");
+        }
+        if (memoizeConfigurationCollections && sharedMapShape(shape)) {
+          boolean shared = map instanceof ImmutableMap<?, ?>;
+          out.writeBoolNoTag(shared);
+          if (shared) {
+            validateSharedMap(shape, map, a);
+            context.serialize(map, out);
+            return;
+          }
         }
         reserveCollection(a, map.size());
         out.writeUInt32NoTag(map.size());
@@ -697,9 +835,23 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         }
       }
       if (type == PathFragment.class) {
-        return readPath(in, a);
+        Object value = context.deserialize(in);
+        if (!(value instanceof PathFragment path)) {
+          throw failure("Expected native option path memo value");
+        }
+        return path;
       }
       if (type == List.class) {
+        if (memoizeConfigurationCollections
+            && shape.first().type() == String.class
+            && readBoolean(in)) {
+          Object value = context.deserialize(in);
+          if (!(value instanceof ImmutableList<?> list)) {
+            throw failure("Expected shared immutable native option string list");
+          }
+          validateSharedStrings(list, a);
+          return list;
+        }
         int count = readCount(in, a);
         a.reserveObjects(1);
         var list = ImmutableList.builderWithExpectedSize(count);
@@ -713,6 +865,14 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         return list.build();
       }
       if (type == Map.class || type == ImmutableMap.class) {
+        if (memoizeConfigurationCollections && sharedMapShape(shape) && readBoolean(in)) {
+          Object value = context.deserialize(in);
+          if (!(value instanceof ImmutableMap<?, ?> map)) {
+            throw failure("Expected shared immutable native option map");
+          }
+          validateSharedMap(shape, map, a);
+          return map;
+        }
         int count = readCount(in, a);
         a.reserveObjects(count + 2);
         var map = new LinkedHashMap<Object, Object>();
@@ -833,6 +993,89 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       throw failure("Unsupported nonnull native option type: " + type.getName());
     } finally {
       a.exitValue();
+    }
+  }
+
+  private static boolean sharedMapShape(Shape shape) {
+    if (shape.type() != Map.class && shape.type() != ImmutableMap.class) {
+      return false;
+    }
+    return (shape.first().type() == TestTimeout.class && shape.second().type() == Duration.class)
+        || (shape.first().type() == String.class && shape.second().type() == Double.class)
+        || (shape.first().type() == TestSize.class
+            && shape.second().type() == ImmutableMap.class
+            && shape.second().first().type() == String.class
+            && shape.second().second().type() == Double.class);
+  }
+
+  private void validateSharedStrings(List<?> list, Admission admission)
+      throws SerializationException {
+    reserveCollection(admission, list.size());
+    for (Object item : list) {
+      if (!(item instanceof String text)) {
+        throw failure("Expected nonnull native option string-list element");
+      }
+      validateMemoText(text);
+    }
+  }
+
+  /** Checks typed fields even when a memo backreference bypasses the shared map codec body. */
+  private void validateSharedMap(Shape shape, Map<?, ?> map, Admission admission)
+      throws SerializationException {
+    admission.enterValue();
+    try {
+      reserveCollection(admission, map.size());
+      Class<?> keyType = shape.first().type();
+      if ((keyType == TestTimeout.class || keyType == TestSize.class) && map.size() > 4) {
+        throw failure("Too many native test map enum keys");
+      }
+      for (var entry : map.entrySet()) {
+        Object key = entry.getKey();
+        Object value = entry.getValue();
+        if (keyType == String.class) {
+          requireClass(key, String.class);
+          validateMemoText((String) key);
+          requireClass(value, Double.class);
+        } else if (keyType == TestTimeout.class) {
+          requireClass(key, TestTimeout.class);
+          requireClass(value, Duration.class);
+        } else if (keyType == TestSize.class) {
+          requireClass(key, TestSize.class);
+          if (!(value instanceof ImmutableMap<?, ?> nested)) {
+            throw failure("Expected immutable native test resource map");
+          }
+          validateSharedMap(shape.second(), nested, admission);
+        } else {
+          throw failure("Unsupported shared native option map shape");
+        }
+      }
+    } finally {
+      admission.exitValue();
+    }
+  }
+
+  /** UTF-8 length and scalar validation without allocating an encoded copy during alias checks. */
+  private void validateMemoText(String text) throws SerializationException {
+    int bytes = 0;
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c < 0x80) {
+        bytes++;
+      } else if (c < 0x800) {
+        bytes += 2;
+      } else if (Character.isHighSurrogate(c)) {
+        if (++i == text.length() || !Character.isLowSurrogate(text.charAt(i))) {
+          throw failure("Malformed native option text");
+        }
+        bytes += 4;
+      } else if (Character.isLowSurrogate(c)) {
+        throw failure("Malformed native option text");
+      } else {
+        bytes += 3;
+      }
+      if (bytes > maximumTextBytes) {
+        throw failure("Native option text exceeds limit");
+      }
     }
   }
 

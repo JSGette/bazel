@@ -11,16 +11,13 @@ filegroup(
 )
 
 java_library(
-    name = "native_configuration_fragments_codec",
-    srcs = ["NativeConfigurationFragmentsCodec.java"],
+    name = "native_proto_configuration_codec",
+    srcs = ["NativeProtoConfigurationCodec.java"],
     deps = [
-        "//src/main/java/com/google/devtools/build/lib/analysis/config:compilation_mode",
-        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment",
-        "//src/main/java/com/google/devtools/build/lib/bazel/rules:bazel_rule_class_provider",
-        "//src/main/java/com/google/devtools/build/lib/rules/android",
-        "//src/main/java/com/google/devtools/build/lib/rules/config",
-        "//src/main/java/com/google/devtools/build/lib/rules/objc",
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/rules/proto",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/guava:collect",
         "//third_party/java/protobuf",
     ],
 )
@@ -66,6 +63,34 @@ java_library(
 )
 
 java_library(
+    name = "native_shell_and_coverage_fragment_codecs",
+    srcs = ["NativeShellAndCoverageFragmentCodecs.java"],
+    deps = [
+        ":native_build_options_codec",
+        "//src/main/java/com/google/devtools/build/lib/analysis:shell_configuration",
+        "//src/main/java/com/google/devtools/build/lib/analysis:test/coverage_configuration",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
+    name = "native_configuration_fragments_codec",
+    srcs = ["NativeConfigurationFragmentsCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:compilation_mode",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment",
+        "//src/main/java/com/google/devtools/build/lib/bazel/rules:bazel_rule_class_provider",
+        "//src/main/java/com/google/devtools/build/lib/rules/android",
+        "//src/main/java/com/google/devtools/build/lib/rules/config",
+        "//src/main/java/com/google/devtools/build/lib/rules/objc",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_action_environment_codec",
     srcs = ["NativeActionEnvironmentCodec.java"],
     deps = [
@@ -80,8 +105,6 @@ java_library(
     name = "native_analysis_object_codecs",
     srcs = ["NativeAnalysisObjectCodecs.java"],
     deps = [
-        "//src/main/java/com/google/devtools/build/lib/cmdline:LabelValidator",
-        "//src/main/java/com/google/devtools/build/lib/packages:package_specification",
         ":native_build_options_codec",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
@@ -89,8 +112,10 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_options",
         "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/cmdline:LabelValidator",
         "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
         "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/packages:package_specification",
         "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
         "//src/main/java/com/google/devtools/build/lib/skyframe/config",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
@@ -113,7 +138,8 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/analysis/config:per_label_options",
         "//src/main/java/com/google/devtools/build/lib/analysis/config:run_under",
         "//src/main/java/com/google/devtools/build/lib/cmdline",
-        "//src/main/java/com/google/devtools/build/lib/rules/apple:apple",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/rules/apple",
         "//src/main/java/com/google/devtools/build/lib/skyframe/config:platform_mapping_key",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
         "//src/main/java/com/google/devtools/build/lib/util",
@@ -366,6 +392,18 @@ java_library(
         "//src/main/java/com/google/devtools/build/skyframe:version",
         "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
         "//src/main/protobuf:failure_details_java_proto",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
+    name = "native_test_configuration_codec",
+    srcs = ["NativeTestConfigurationCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/analysis:test/test_configuration",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/guava:collect",
         "//third_party/java/protobuf",
     ],
 )
