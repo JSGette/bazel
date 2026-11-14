@@ -96,6 +96,7 @@ import com.google.devtools.build.lib.server.PidFileWatcher;
 import com.google.devtools.build.lib.server.ShutdownHooks;
 import com.google.devtools.build.lib.server.signal.InterruptSignalHandler;
 import com.google.devtools.build.lib.shell.CommandException;
+import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.CustomExitCodePublisher;
 import com.google.devtools.build.lib.util.CustomFailureDetailPublisher;
@@ -851,6 +852,35 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
   @VisibleForTesting
   public BlazeCommandResult afterCommand(
       boolean forceKeepStateForTesting, CommandEnvironment env, BlazeCommandResult commandResult) {
+    Throwable primaryFailure = null;
+    try {
+      return afterCommandInternal(forceKeepStateForTesting, env, commandResult);
+    } catch (RuntimeException | Error failure) {
+      primaryFailure = failure;
+      throw failure;
+    } finally {
+      // BuildTool has already deleted the request root. Actual Target aliases can still be used by
+      // module afterCommand/commandComplete observers, including after an optional graph reset.
+      releaseSkyWalkerResultTargets(env.getSkyframeExecutor(), primaryFailure);
+    }
+  }
+
+  private static void releaseSkyWalkerResultTargets(
+      SkyframeExecutor executor, @Nullable Throwable primaryFailure) {
+    try {
+      executor.finishSkyWalkerResultTargets();
+    } catch (RuntimeException | Error cleanupFailure) {
+      if (primaryFailure == null) {
+        throw cleanupFailure;
+      }
+      if (primaryFailure != cleanupFailure) {
+        primaryFailure.addSuppressed(cleanupFailure);
+      }
+    }
+  }
+
+  private BlazeCommandResult afterCommandInternal(
+      boolean forceKeepStateForTesting, CommandEnvironment env, BlazeCommandResult commandResult) {
     stopForcedGcExecutor();
     this.env = null;
 
@@ -976,17 +1006,26 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
 
   /** Invokes {@link BlazeModule#blazeShutdown()} on all registered modules. */
   public void shutdown() {
+    Throwable primaryFailure = null;
     try {
       for (BlazeModule module : blazeModules) {
         module.blazeShutdown();
       }
+    } catch (RuntimeException | Error failure) {
+      primaryFailure = failure;
+      throw failure;
     } finally {
       try {
         if (workspace != null) {
           try {
-            workspace.getSkyframeExecutor().closeSkyWalkerActionValuePaging();
-          } catch (IOException e) {
-            logger.atWarning().withCause(e).log("Could not close SkyWalker action payload storage");
+            releaseSkyWalkerResultTargets(workspace.getSkyframeExecutor(), primaryFailure);
+          } finally {
+            try {
+              workspace.getSkyframeExecutor().closeSkyWalkerActionValuePaging();
+            } catch (IOException e) {
+              logger.atWarning().withCause(e).log(
+                  "Could not close SkyWalker action payload storage");
+            }
           }
         }
       } finally {

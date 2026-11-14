@@ -812,6 +812,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerRequest skyWalkerRequest;
+  @Nullable private SkyWalkerRequest.ResultTargets skyWalkerResultTargets;
 
   @Nullable
   private BiFunction<PackageIdentifier, PackageValue, SkyValue> packageValueDecoratorForTesting;
@@ -1007,7 +1008,30 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   public void setSkyWalkerRequest(@Nullable SkyWalkerRequest request) {
+    if (request != null) {
+      checkState(
+          skyWalkerResultTargets == null || skyWalkerResultTargets == request.resultTargets(),
+          "Previous SkyWalker command still owns result targets");
+      skyWalkerResultTargets = request.resultTargets();
+    }
     this.skyWalkerRequest = request;
+  }
+
+  /**
+   * Releases post-evaluation Target aliases after all command observers, never on root deletion.
+   */
+  public void finishSkyWalkerResultTargets() {
+    SkyWalkerRequest.ResultTargets owned = skyWalkerResultTargets;
+    skyWalkerResultTargets = null;
+    if (owned != null) {
+      owned.close();
+    }
+  }
+
+  @VisibleForTesting
+  @Nullable
+  public SkyWalkerRequest.ResultTargets getSkyWalkerResultTargetsForTesting() {
+    return skyWalkerResultTargets;
   }
 
   private ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions() {
@@ -1495,7 +1519,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     return new SkyframeProgressReceiver();
   }
 
-  /** Reinitializes the Skyframe evaluator, dropping all previously computed values. */
+  /**
+   * Reinitializes the Skyframe evaluator, dropping all previously computed values. Active command
+   * result leases survive this reset: afterCommand may reset before the final module observers.
+   * Those leases end in the runtime's command-completion finally block, or on shutdown.
+   */
   public void resetEvaluator() {
     discardEvaluator();
     try {

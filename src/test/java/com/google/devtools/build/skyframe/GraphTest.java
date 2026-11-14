@@ -70,6 +70,21 @@ public abstract class GraphTest {
     return true;
   }
 
+  /**
+   * Alternate storage backends may qualify semantics with a smaller, explicit concurrency corpus.
+   */
+  protected int concurrentCreationKeyCount() {
+    return 500;
+  }
+
+  protected int concurrentCreationRepetitions() {
+    return 10;
+  }
+
+  protected int dirtyTransitionKeyCount() {
+    return 1000;
+  }
+
   protected enum BatchMethod {
     NODE_BATCH {
       @Override
@@ -310,11 +325,11 @@ public abstract class GraphTest {
   public void testAddingInflightNodes() throws Exception {
     int numThreads = 50;
     ExecutorService pool = Executors.newFixedThreadPool(numThreads);
-    int numKeys = 500;
+    int numKeys = concurrentCreationKeyCount();
     // Add each pair of keys 10 times.
     Set<SkyKey> nodeCreated = Sets.newConcurrentHashSet();
     Set<SkyKey> valuesSet = Sets.newConcurrentHashSet();
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < concurrentCreationRepetitions(); i++) {
       for (int j = 0; j < numKeys; j++) {
         for (int k = j + 1; k < numKeys; k++) {
           int keyNum1 = j;
@@ -389,7 +404,7 @@ public abstract class GraphTest {
   @Test
   public void testDoneToDirty(@TestParameter BatchMethod batchMethod) throws Exception {
     assumeTrue(shouldTestIncrementality());
-    int numKeys = 1000;
+    int numKeys = dirtyTransitionKeyCount();
     int numThreads = 50;
     int numBatchRequests = 100;
     // Create a bunch of done nodes.

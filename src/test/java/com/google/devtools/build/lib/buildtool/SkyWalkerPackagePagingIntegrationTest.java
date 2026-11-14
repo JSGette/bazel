@@ -4,6 +4,7 @@ package com.google.devtools.build.lib.buildtool;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.collect.ImmutableList;
@@ -38,11 +39,15 @@ import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.PackageCodecDependencies;
 import com.google.devtools.build.lib.packages.PackageCodecDependencies.SimplePackageCodecDependencies;
 import com.google.devtools.build.lib.packages.Rule;
+import com.google.devtools.build.lib.packages.Target;
+import com.google.devtools.build.lib.runtime.BlazeModule;
+import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BuildEventStreamer;
 import com.google.devtools.build.lib.runtime.CountingArtifactGroupNamer;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
+import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ResultTargets;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
@@ -62,6 +67,7 @@ import com.google.devtools.common.options.Options;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -82,6 +88,28 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
   private static final PackageIdentifier PAYLOAD = PackageIdentifier.createInMainRepo("payload");
   private static final String EARLY = "//roots/a:early";
   private static final String LATE = "//roots/z:late";
+  @Nullable private HandoffObserver handoffObserver;
+
+  @Override
+  protected BlazeRuntime.Builder getRuntimeBuilder() throws Exception {
+    return super.getRuntimeBuilder()
+        .addBlazeModule(
+            new BlazeModule() {
+              @Override
+              public void afterCommand() {
+                if (handoffObserver != null) {
+                  handoffObserver.afterCommand();
+                }
+              }
+
+              @Override
+              public void commandComplete() {
+                if (handoffObserver != null) {
+                  handoffObserver.commandComplete();
+                }
+              }
+            });
+  }
 
   @Test(timeout = 180000)
   public void dependencyPackageClosureIsCollectedAndLateSiblingUsesHydratedGeneration()
@@ -101,6 +129,411 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     runPackageLifetimeProbe(/* discoveredPackage= */ true, /* holdConfiguredEvent= */ true);
   }
 
+  @Test(timeout = 180000)
+  public void resultTargetPackageIsPinnedThroughFinalRuntimeObserversThenReleased()
+      throws Exception {
+    runResultHandoffProbe(
+        /* resetInObserver= */ false, /* failInObserver= */ false, /* failCleanup= */ false);
+  }
+
+  @Test(timeout = 180000)
+  public void resultTargetPinsSurviveGraphResetUntilFinalRuntimeObserver() throws Exception {
+    runResultHandoffProbe(
+        /* resetInObserver= */ true, /* failInObserver= */ false, /* failCleanup= */ false);
+  }
+
+  @Test(timeout = 180000)
+  public void finalRuntimeObserverFailureStillReleasesResultTargetPins() throws Exception {
+    runResultHandoffProbe(
+        /* resetInObserver= */ false, /* failInObserver= */ true, /* failCleanup= */ false);
+  }
+
+  @Test(timeout = 180000)
+  public void observerFailureRemainsPrimaryWhenResultLeaseCleanupAlsoFails() throws Exception {
+    runResultHandoffProbe(
+        /* resetInObserver= */ false, /* failInObserver= */ true, /* failCleanup= */ true);
+  }
+
+  private void runResultHandoffProbe(
+      boolean resetInObserver, boolean failInObserver, boolean failCleanup) throws Exception {
+    enableLifecycleOptions();
+    PackageIdentifier packageId = PackageIdentifier.createInMainRepo("roots/a");
+    writeFixture(packageId, true);
+    var callbackFailure = new AtomicReference<Throwable>();
+    var gateCount = new AtomicInteger();
+    try (var session = new PackageTestSession(packageId)) {
+      session.enablePublications(true);
+      handoffObserver = new HandoffObserver(session, resetInObserver, failInObserver, failCleanup);
+      runtimeWrapper.registerSubscriber(
+          new Object() {
+            @Subscribe
+            public void completed(ProgressEvent event) {
+              if (!event.event().equals("request_completed")) {
+                return;
+              }
+              try {
+                StoredPackage stored = session.generation(0);
+                stored.durable.get(30, TimeUnit.SECONDS);
+                assertThat(stored.tryEvict()).isTrue();
+                for (WeakReference<?> original : stored.originalClosure) {
+                  GcFinalization.awaitClear(original);
+                }
+                gateCount.incrementAndGet();
+              } catch (Exception | AssertionError failure) {
+                callbackFailure.compareAndSet(null, failure);
+              }
+            }
+          });
+      if (failInObserver) {
+        assertThat(assertThrows(IllegalStateException.class, () -> buildTarget(EARLY, LATE)))
+            .isSameInstanceAs(handoffObserver.injectedFailure);
+        if (failCleanup) {
+          assertThat(handoffObserver.injectedFailure.getSuppressed())
+              .asList()
+              .containsExactly(handoffObserver.injectedCleanupFailure);
+        } else {
+          assertThat(handoffObserver.injectedFailure.getSuppressed()).isEmpty();
+        }
+      } else {
+        buildTarget(EARLY, LATE);
+      }
+      if (callbackFailure.get() != null) {
+        throw new AssertionError("Cold result-handoff gate failed", callbackFailure.get());
+      }
+      assertThat(gateCount.get()).isEqualTo(1);
+      assertThat(handoffObserver.visits)
+          .containsExactly("afterCommand", "commandComplete")
+          .inOrder();
+      StoredPackage stored = session.generation(0);
+      assertThat(stored.hydrations.get()).isEqualTo(1);
+      assertThat(stored.synchronousColdReads.get()).isEqualTo(0);
+      assertThat(stored.residentReaders()).isEqualTo(0);
+      assertThat(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting()).isNull();
+      assertThat(checkNotNull(handoffObserver.owner).isClosedForTesting()).isTrue();
+      // A redundant lifecycle cleanup is harmless and cannot decrement the released lease twice.
+      getSkyframeExecutor().finishSkyWalkerResultTargets();
+      assertThat(stored.residentReaders()).isEqualTo(0);
+      assertThat(stored.tryEvict()).isTrue();
+      for (WeakReference<?> decoded : handoffObserver.decodedClosure) {
+        GcFinalization.awaitClear(decoded);
+      }
+    } finally {
+      handoffObserver = null;
+    }
+  }
+
+  /**
+   * An actual runtime module observer, retaining the native handoff's Target until its last call.
+   */
+  private final class HandoffObserver {
+    private final PackageTestSession session;
+    private final boolean resetInObserver;
+    private final boolean failInObserver;
+    private final boolean failCleanup;
+    private final IllegalStateException injectedFailure =
+        new IllegalStateException("observer failure");
+    private final IllegalStateException injectedCleanupFailure =
+        new IllegalStateException("lease cleanup failure");
+    private final List<String> visits = new ArrayList<>();
+    private ImmutableList<WeakReference<?>> decodedClosure = ImmutableList.of();
+    @Nullable private ResultTargets owner;
+    @Nullable private Target target;
+
+    HandoffObserver(
+        PackageTestSession session,
+        boolean resetInObserver,
+        boolean failInObserver,
+        boolean failCleanup) {
+      this.session = session;
+      this.resetInObserver = resetInObserver;
+      this.failInObserver = failInObserver;
+      this.failCleanup = failCleanup;
+    }
+
+    void afterCommand() {
+      owner = checkNotNull(getSkyframeExecutor().getSkyWalkerResultTargetsForTesting());
+      target = checkNotNull(owner.targetsForTesting().get(Label.parseCanonicalUnchecked(EARLY)));
+      assertPinned();
+      visits.add("afterCommand");
+    }
+
+    void commandComplete() {
+      try {
+        if (resetInObserver) {
+          // Runtime can reset the graph before module.commandComplete. Result ownership is
+          // independent of that graph, and cannot end while this observer still owns the Target.
+          getSkyframeExecutor().resetEvaluator();
+        }
+        assertPinned();
+        visits.add("commandComplete");
+        if (failCleanup) {
+          session.generation(0).leaseCloseFailureForTesting = injectedCleanupFailure;
+        }
+        if (failInObserver) {
+          throw injectedFailure;
+        }
+      } finally {
+        target = null;
+      }
+    }
+
+    private void assertPinned() {
+      StoredPackage stored = session.generation(0);
+      assertThat(getSkyframeExecutor().getSkyWalkerRequest()).isNull();
+      assertThat(checkNotNull(owner).isClosedForTesting()).isFalse();
+      // Both native callers of request.targets() must reuse a single package lease.
+      assertThat(stored.residentReaders()).isEqualTo(1);
+      assertThat(stored.tryEvict()).isFalse();
+      try (var lease = checkNotNull(stored.acquireResident())) {
+        PackageValue value = (PackageValue) lease.value();
+        Package pkg = value.getPackage();
+        assertThat(checkNotNull(target).getPackage()).isSameInstanceAs(pkg);
+        assertThat(owner.targetsForTesting().get(target.getLabel())).isSameInstanceAs(target);
+        decodedClosure =
+            ImmutableList.of(
+                new WeakReference<>(value),
+                new WeakReference<>(pkg),
+                new WeakReference<>(pkg.getTargetOrNull("produce")),
+                new WeakReference<>(pkg.getTargetOrNull("source.txt")),
+                new WeakReference<>(pkg.getTargetOrNull("produced.txt")));
+      }
+      assertThat(stored.residentReaders()).isEqualTo(1);
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void coldPackageRemainsReadableAcrossSkyWalkerAndPublicationHookOnOffOn()
+      throws Exception {
+    enableLifecycleOptions();
+    writeLifecycleFixture();
+    AtomicInteger spawns = countPayloadProducerSpawns();
+    try (var session = new PackageTestSession()) {
+      session.enablePublications(true);
+      buildTarget(EARLY);
+      StoredPackage stored = session.generation(0);
+      InMemoryNodeEntry originalNode = payloadNode();
+      Version originalVersion = originalNode.getVersion();
+      stored.durable.get(30, TimeUnit.SECONDS);
+      assertThat(stored.tryEvict()).isTrue();
+      for (WeakReference<?> original : stored.originalClosure) {
+        GcFinalization.awaitClear(original);
+      }
+
+      int beforeDisabled = stored.hydrations.get();
+      session.enablePublications(false);
+      addOptions("--noexperimental_skywalker");
+      buildTarget(LATE);
+      assertThat(stored.hydrations.get()).isGreaterThan(beforeDisabled);
+      assertThat(payloadNode()).isSameInstanceAs(originalNode);
+      assertThat(payloadNode().getVersion()).isEqualTo(originalVersion);
+      assertThat(ValueWithMetadata.justValue(payloadNode().getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(stored);
+
+      assertThat(stored.tryEvict()).isTrue();
+      int beforeEnabled = stored.hydrations.get();
+      session.enablePublications(true);
+      addOptions("--experimental_skywalker");
+      buildTarget("//roots/zz:latest");
+      assertThat(stored.hydrations.get()).isGreaterThan(beforeEnabled);
+      assertThat(session.generationCount()).isEqualTo(1);
+      assertThat(payloadNode()).isSameInstanceAs(originalNode);
+      assertThat(payloadNode().getVersion()).isEqualTo(originalVersion);
+      assertThat(ValueWithMetadata.justValue(payloadNode().getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(stored);
+      assertThat(spawns.get()).isEqualTo(1);
+      for (String target : List.of(EARLY, LATE, "//roots/zz:latest")) {
+        assertOutput(target, "package-payload\n");
+      }
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void dirtyBuildFilePublishesNewPackageGenerationAndNeverRestoresRetiredGeneration()
+      throws Exception {
+    enableLifecycleOptions();
+    writeLifecycleFixture();
+    AtomicInteger spawns = countPayloadProducerSpawns();
+    try (var session = new PackageTestSession()) {
+      session.enablePublications(true);
+      buildTarget(EARLY);
+      StoredPackage first = session.generation(0);
+      Version firstVersion = payloadNode().getVersion();
+      first.durable.get(30, TimeUnit.SECONDS);
+      assertThat(first.tryEvict()).isTrue();
+      for (WeakReference<?> original : first.originalClosure) {
+        GcFinalization.awaitClear(original);
+      }
+
+      // The native filesystem differencer, package loader and analysis invalidation own this
+      // transition. Do not delete graph nodes or inject a synthetic dirty mark to make it pass.
+      write("payload/BUILD", lifecyclePackageContents("echo generation-two > $@"));
+      buildTarget(EARLY);
+      assertThat(session.generationCount()).isEqualTo(2);
+      StoredPackage second = session.generation(1);
+      assertThat(second).isNotSameInstanceAs(first);
+      assertThat(second.storeKey).isNotEqualTo(first.storeKey);
+      assertThat(payloadNode().getVersion()).isNotEqualTo(firstVersion);
+      assertThat(ValueWithMetadata.justValue(payloadNode().getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(second);
+      second.durable.get(30, TimeUnit.SECONDS);
+      assertOutput(EARLY, "generation-two\n");
+      assertThat(spawns.get()).isEqualTo(2);
+
+      // Native evaluation has replaced the old package generation. Retiring its test handle makes
+      // any subsequent stale-reference read fail, rather than quietly reviving the old BUILD data.
+      first.close();
+      Version secondVersion = payloadNode().getVersion();
+      assertThat(second.tryEvict()).isTrue();
+      for (WeakReference<?> original : second.originalClosure) {
+        GcFinalization.awaitClear(original);
+      }
+      buildTarget(LATE);
+      assertThat(session.generationCount()).isEqualTo(2);
+      assertThat(second.hydrations.get()).isGreaterThan(0);
+      assertThat(payloadNode().getVersion()).isEqualTo(secondVersion);
+      assertThat(ValueWithMetadata.justValue(payloadNode().getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(second);
+      assertOutput(LATE, "generation-two\n");
+      assertThat(spawns.get()).isEqualTo(2);
+    }
+  }
+
+  private void enableLifecycleOptions() {
+    addOptions(
+        "--experimental_skywalker",
+        "--experimental_skywalker_target_window=1",
+        "--noenforce_project_configs",
+        "--spawn_strategy=standalone",
+        "--genrule_strategy=standalone");
+  }
+
+  private void writeLifecycleFixture() throws Exception {
+    writeFixture(PAYLOAD, false);
+    write("payload/BUILD", lifecyclePackageContents("cat $(SRCS) > $@"));
+    write(
+        "roots/zz/BUILD",
+        "genrule(name='latest', srcs=['//payload:third_files'], outs=['latest.txt'], cmd='cat"
+            + " $(SRCS) > $@')");
+  }
+
+  private static String lifecyclePackageContents(String command) {
+    return """
+    package(default_visibility = ["//visibility:public"])
+    genrule(name = "produce", srcs = ["source.txt"], outs = ["produced.txt"], cmd = "%s")
+    filegroup(name = "early_files", srcs = [":produce"])
+    filegroup(name = "late_files", srcs = [":produce"])
+    filegroup(name = "third_files", srcs = [":produce"])
+    """
+        .formatted(command);
+  }
+
+  private AtomicInteger countPayloadProducerSpawns() {
+    var count = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            if (event.getSpawn().getOutputFiles().stream()
+                .anyMatch(output -> output.getExecPathString().endsWith("/payload/produced.txt"))) {
+              count.incrementAndGet();
+            }
+          }
+        });
+    return count;
+  }
+
+  private InMemoryNodeEntry payloadNode() {
+    return checkNotNull(
+        getSkyframeExecutor().getEvaluator().getInMemoryGraph().getIfPresent(PAYLOAD));
+  }
+
+  private void assertOutput(String target, String expected) throws Exception {
+    assertThat(
+            FileSystemUtils.readContentAsLatin1(
+                Iterables.getOnlyElement(getArtifacts(target)).getPath()))
+        .isEqualTo(expected);
+  }
+
+  private ObjectCodecs packageCodecs() {
+    var serializer =
+        new NativePackageSerializer(
+            runtimeWrapper.getRuntime().getRuleClassProvider(), "native-package-lifetime-test-v1");
+    return new ObjectCodecs(
+        AutoRegistry.get().getBuilder().addReferenceConstant(fileSystem).build(),
+        ImmutableClassToInstanceMap.builder()
+            .put(FileSystem.class, fileSystem)
+            .put(RootCodecDependencies.class, new RootCodecDependencies())
+            .put(PackageCodecDependencies.class, new SimplePackageCodecDependencies(serializer))
+            .build());
+  }
+
+  /**
+   * Owns the test's store across commands; publication off never closes existing graph references.
+   */
+  private final class PackageTestSession implements AutoCloseable {
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final SqliteCompletionStore store;
+    private final ObjectCodecs codecs = packageCodecs();
+    private final List<StoredPackage> generations = new ArrayList<>();
+    private final PackageIdentifier packageId;
+
+    PackageTestSession() throws IOException {
+      this(PAYLOAD);
+    }
+
+    PackageTestSession(PackageIdentifier packageId) throws IOException {
+      this.packageId = packageId;
+      store =
+          SqliteCompletionStore.open(
+              java.nio.file.Path.of(
+                  getOutputBase().getRelative("package-lifecycle-probe.sqlite").getPathString()),
+              8L << 20,
+              512);
+    }
+
+    void enablePublications(boolean enabled) {
+      getSkyframeExecutor().setPackageValueDecoratorForTesting(enabled ? this::publish : null);
+    }
+
+    private synchronized SkyValue publish(PackageIdentifier id, PackageValue value) {
+      if (!id.equals(packageId)) {
+        return value;
+      }
+      var created =
+          new StoredPackage(
+              value, codecs, store, io, "test-generation-" + (generations.size() + 1));
+      generations.add(created);
+      created.publishAsync();
+      return created;
+    }
+
+    synchronized StoredPackage generation(int index) {
+      return generations.get(index);
+    }
+
+    synchronized int generationCount() {
+      return generations.size();
+    }
+
+    @Override
+    public void close() throws Exception {
+      enablePublications(false);
+      getSkyframeExecutor().resetEvaluator();
+      io.shutdown();
+      boolean terminated =
+          Uninterruptibles.awaitTerminationUninterruptibly(io, 30, TimeUnit.SECONDS);
+      if (!terminated) {
+        io.shutdownNow();
+        throw new AssertionError(
+            "Package lifecycle I/O did not drain; SQLite remains owned by worker");
+      }
+      for (StoredPackage generation : generations) {
+        generation.close();
+      }
+      store.close();
+    }
+  }
+
   private void runPackageLifetimeProbe(boolean discoveredPackage, boolean holdConfiguredEvent)
       throws Exception {
     PackageIdentifier packageId =
@@ -115,17 +548,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     writeFixture(packageId, discoveredPackage);
     HeldConfiguredEventTransport transport =
         holdConfiguredEvent ? installHeldConfiguredEventTransport() : null;
-    var serializer =
-        new NativePackageSerializer(
-            runtimeWrapper.getRuntime().getRuleClassProvider(), "native-package-lifetime-test-v1");
-    var codecs =
-        new ObjectCodecs(
-            AutoRegistry.get().getBuilder().addReferenceConstant(fileSystem).build(),
-            ImmutableClassToInstanceMap.builder()
-                .put(FileSystem.class, fileSystem)
-                .put(RootCodecDependencies.class, new RootCodecDependencies())
-                .put(PackageCodecDependencies.class, new SimplePackageCodecDependencies(serializer))
-                .build());
+    var codecs = packageCodecs();
     ExecutorService io = Executors.newSingleThreadExecutor();
     var reference = new AtomicReference<StoredPackage>();
     var packagePublications = new AtomicInteger();
@@ -515,19 +938,28 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     @Nullable private Throwable failure;
     private boolean graphPublished;
     private int readers;
+    @Nullable private RuntimeException leaseCloseFailureForTesting;
 
     StoredPackage(
         PackageValue value, ObjectCodecs codecs, SqliteCompletionStore store, ExecutorService io) {
+      this(value, codecs, store, io, "test-generation-1");
+    }
+
+    StoredPackage(
+        PackageValue value,
+        ObjectCodecs codecs,
+        SqliteCompletionStore store,
+        ExecutorService io,
+        String generation) {
       this.resident = value;
       this.codecs = codecs;
       this.store = store;
       this.io = io;
       Package pkg = value.getPackage();
       this.packageId = pkg.getPackageIdentifier();
-      this.storeKey =
-          new CandidateKey(packageId.toString(), "test-generation-1", "native-package-v2");
+      this.storeKey = new CandidateKey(packageId.toString(), generation, "native-package-v2");
       this.binding =
-          (packageId + ":test-generation-1:native-package-v2").getBytes(StandardCharsets.UTF_8);
+          (packageId + ":" + generation + ":native-package-v2").getBytes(StandardCharsets.UTF_8);
       var labels = ImmutableMap.<String, Label>builder();
       pkg.getTargets().forEach(target -> labels.put(target.getName(), target.getLabel()));
       originalLabels = labels.buildOrThrow();
@@ -595,6 +1027,9 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
           if (value != null) {
             value = null;
             readers--;
+            if (leaseCloseFailureForTesting != null) {
+              throw leaseCloseFailureForTesting;
+            }
           }
         }
       }

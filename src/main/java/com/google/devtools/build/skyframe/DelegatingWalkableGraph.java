@@ -20,11 +20,11 @@ import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import javax.annotation.Nullable;
 
-/**
- * {@link WalkableGraph} that looks nodes up in a {@link QueryableGraph}.
- */
+/** {@link WalkableGraph} that looks nodes up in a {@link QueryableGraph}. */
 public class DelegatingWalkableGraph implements WalkableGraph {
   protected final QueryableGraph graph;
 
@@ -48,6 +48,53 @@ public class DelegatingWalkableGraph implements WalkableGraph {
   public SkyValue getValue(SkyKey key) throws InterruptedException {
     NodeEntry entry = getEntryForValue(key);
     return entry == null ? null : entry.getValue();
+  }
+
+  @Nullable
+  @Override
+  public SkyValueReference.Lease acquireValue(SkyKey key) throws InterruptedException {
+    NodeEntry entry = getEntryForValue(key);
+    if (entry == null) {
+      return null;
+    }
+    SkyValue value = ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+    if (value == null) {
+      return null;
+    }
+    if (!(value instanceof SkyValueReference reference)) {
+      return new SkyValueReference.Lease() {
+        @Override
+        public SkyValue value() {
+          return value;
+        }
+
+        @Override
+        public void close() {}
+      };
+    }
+    while (true) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException("Interrupted acquiring retained Skyframe value: " + key);
+      }
+      SkyValueReference.Lease lease = reference.acquireResident();
+      if (lease != null) {
+        if (Thread.interrupted()) {
+          lease.close();
+          throw new InterruptedException("Interrupted acquiring retained Skyframe value: " + key);
+        }
+        return lease;
+      }
+      try {
+        // Do not cancel this readiness view on interruption: other readers may share the I/O.
+        reference.requestResident().get();
+      } catch (ExecutionException e) {
+        throw new SkyValueReference.UnavailableException(
+            "Cannot restore a retained Skyframe value for " + key, e.getCause());
+      } catch (CancellationException e) {
+        throw new SkyValueReference.UnavailableException(
+            "Restoring a retained Skyframe value was cancelled for " + key, e);
+      }
+    }
   }
 
   @Nullable

@@ -54,6 +54,7 @@ import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -61,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -120,6 +122,8 @@ public final class SkyWalkerRequest implements SkyKey {
   private final Set<PackageIdentifier> visitedPackages = new HashSet<>();
   private final Set<PackageIdentifier> ignoredPatternRoots = new HashSet<>();
   private final LinkedHashSet<BuildDriverKey> requested = new LinkedHashSet<>();
+  // Separately handed to the command lifecycle; it must not capture the traversal root.
+  private final ResultTargets resultTargets = new ResultTargets();
   private final Set<BuildDriverKey> pending = new LinkedHashSet<>();
   // Compatibility observers need the complete target set. This retained metadata is not bounded by
   // targetWindow and is part of the prototype's explicitly unbounded graph/metadata working set.
@@ -253,19 +257,126 @@ public final class SkyWalkerRequest implements SkyKey {
   }
 
   public ImmutableMap<Label, Target> targets(WalkableGraph graph) throws InterruptedException {
-    ImmutableMap.Builder<Label, Target> result = ImmutableMap.builder();
-    for (BuildDriverKey key : requested) {
-      Label label = key.getActionLookupKey().getLabel();
-      PackageValue value = (PackageValue) graph.getValue(label.getPackageIdentifier());
-      if (value != null) {
-        try {
-          result.put(label, value.getPackage().getTarget(label.getName()));
-        } catch (NoSuchTargetException e) {
-          throw new IllegalStateException("Previously admitted target disappeared: " + label, e);
+    return resultTargets.load(requested, graph);
+  }
+
+  ResultTargets resultTargets() {
+    return resultTargets;
+  }
+
+  /**
+   * Owns top-level package leases through the final command observers, independently of the request
+   * graph node. Actual Targets escape into TargetAndConfiguration and analysis results. Their
+   * leases cannot end when the traversal root is deleted or the graph is reset during command
+   * cleanup.
+   *
+   * <p>Acquisition is a synchronous, interruptible post-evaluation handoff. It does not change
+   * native SkyFunction hydration. Extensions retaining Targets after command completion remain
+   * outside this owner's accounting; closing the owner is not proof those arbitrary aliases were
+   * reclaimed.
+   */
+  public static final class ResultTargets implements AutoCloseable {
+    private final List<SkyValueReference.Lease> leases = new ArrayList<>();
+    @Nullable private ImmutableMap<Label, Target> targets;
+    private boolean closed;
+
+    private synchronized ImmutableMap<Label, Target> load(
+        Iterable<BuildDriverKey> requested, WalkableGraph graph) throws InterruptedException {
+      if (closed) {
+        throw new IllegalStateException("SkyWalker result targets outlived their command");
+      }
+      if (targets != null) {
+        return targets;
+      }
+      var packages = new LinkedHashMap<PackageIdentifier, PackageValue>();
+      ImmutableMap.Builder<Label, Target> result = ImmutableMap.builder();
+      boolean complete = false;
+      Throwable primaryFailure = null;
+      try {
+        for (BuildDriverKey key : requested) {
+          Label label = key.getActionLookupKey().getLabel();
+          PackageIdentifier packageId = label.getPackageIdentifier();
+          if (!packages.containsKey(packageId)) {
+            SkyValueReference.Lease lease = graph.acquireValue(packageId);
+            if (lease == null) {
+              packages.put(packageId, null);
+            } else {
+              leases.add(lease);
+              packages.put(packageId, (PackageValue) lease.value());
+            }
+          }
+          PackageValue value = packages.get(packageId);
+          if (value != null) {
+            try {
+              result.put(label, value.getPackage().getTarget(label.getName()));
+            } catch (NoSuchTargetException e) {
+              throw new IllegalStateException(
+                  "Previously admitted target disappeared: " + label, e);
+            }
+          }
+        }
+        targets = result.buildOrThrow();
+        complete = true;
+        return targets;
+      } catch (InterruptedException | RuntimeException | Error failure) {
+        primaryFailure = failure;
+        throw failure;
+      } finally {
+        if (!complete) {
+          try {
+            releaseLeases();
+          } catch (RuntimeException | Error cleanupFailure) {
+            if (primaryFailure == null) {
+              throw cleanupFailure;
+            }
+            if (primaryFailure != cleanupFailure) {
+              primaryFailure.addSuppressed(cleanupFailure);
+            }
+          }
         }
       }
     }
-    return result.buildOrThrow();
+
+    public synchronized ImmutableMap<Label, Target> targetsForTesting() {
+      return java.util.Objects.requireNonNull(targets);
+    }
+
+    public synchronized boolean isClosedForTesting() {
+      return closed;
+    }
+
+    @Override
+    public synchronized void close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      targets = null;
+      releaseLeases();
+    }
+
+    private void releaseLeases() {
+      List<SkyValueReference.Lease> owned = List.copyOf(leases);
+      leases.clear();
+      Throwable failure = null;
+      for (SkyValueReference.Lease lease : owned) {
+        try {
+          lease.close();
+        } catch (RuntimeException | Error e) {
+          if (failure == null) {
+            failure = e;
+          } else if (failure != e) {
+            failure.addSuppressed(e);
+          }
+        }
+      }
+      if (failure instanceof RuntimeException runtimeFailure) {
+        throw runtimeFailure;
+      }
+      if (failure instanceof Error error) {
+        throw error;
+      }
+    }
   }
 
   @Nullable

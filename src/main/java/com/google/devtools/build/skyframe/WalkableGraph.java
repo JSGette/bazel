@@ -46,6 +46,34 @@ public interface WalkableGraph {
   SkyValue getValue(SkyKey key) throws InterruptedException;
 
   /**
+   * Acquires ownership of a done node's plain value until the returned lease is closed, or returns
+   * null under the same conditions as {@link #getValue}. A caller that retains objects reachable
+   * from the value must keep the lease open until all of those aliases have been discarded.
+   *
+   * <p>This synchronous, interruptible path is for graph inspection and command-result handoff.
+   * SkyFunctions must use their environment's asynchronous dependency APIs. Implementations that
+   * store {@link SkyValueReference}s must override this method to pin the raw reference before
+   * exposing its decoded value; a short-lived {@code getValue} read is not sufficient ownership.
+   * The default implementation is for graphs whose values are already directly owned in memory.
+   */
+  @Nullable
+  default SkyValueReference.Lease acquireValue(SkyKey key) throws InterruptedException {
+    SkyValue value = getValue(key);
+    if (value == null) {
+      return null;
+    }
+    return new SkyValueReference.Lease() {
+      @Override
+      public SkyValue value() {
+        return value;
+      }
+
+      @Override
+      public void close() {}
+    };
+  }
+
+  /**
    * Returns a map giving the values of the given keys for done keys that were successfully
    * computed. Or in other words, it filters out non-existent nodes, pending nodes and nodes that
    * produced an exception.
