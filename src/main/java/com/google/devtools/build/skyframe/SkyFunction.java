@@ -448,6 +448,23 @@ public interface SkyFunction {
     }
 
     /**
+     * Returns the existing reference behind a successfully read dependency, while its exact decoded
+     * value is pinned by this computation, or null if no such reference is owned.
+     *
+     * <p>This only inspects declared dependency metadata and existing leases. It never requests a
+     * dependency, adds an edge, acquires a pin, or starts hydration. Both the dependency key and
+     * decoded object identity must match; equal payloads or another key's alias are insufficient.
+     * Releasing the value makes this lookup unavailable until an ordinary dependency read
+     * reacquires it. This supports reference-backed projections without retaining the decoded
+     * dependency. Non-native environments conservatively return null; forwarding environments
+     * delegate.
+     */
+    @Nullable
+    default SkyValueReference getDependencyValueReference(SkyKey depKey, SkyValue resolvedValue) {
+      return null;
+    }
+
+    /**
      * Releases this computation's pins on exactly this decoded value, if any.
      *
      * <p>The caller must discard every alias it owns, including fields in compute state, and must

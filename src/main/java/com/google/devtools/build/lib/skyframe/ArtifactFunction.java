@@ -56,6 +56,7 @@ import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.io.IOException;
 import java.util.Map;
@@ -183,7 +184,15 @@ public final class ArtifactFunction implements SkyFunction {
     // TreeArtifactValue.
     var result = Preconditions.checkNotNull(actionValue.getTreeArtifactValue(artifact), artifact);
     SkyValueRetrieverUtils.tryUploadAsync(remoteCachingDependencies, artifact, result, env);
-    return result;
+    SkyValueReference actionReference =
+        env.getDependencyValueReference(generatingActionKey, actionValue);
+    // The ARTIFACT node otherwise independently retains the same tree payload as ACTION_EXECUTION,
+    // defeating action-value eviction. Keep the native dependency edge and publish a projection of
+    // its already-pinned reference. The evaluator exposes the actual tree to typed
+    // callbacks/readers.
+    return actionReference == null
+        ? result
+        : new TreeArtifactValueReference(actionReference, (TreeArtifact) artifact);
   }
 
   private static void mkdirForTreeArtifact(

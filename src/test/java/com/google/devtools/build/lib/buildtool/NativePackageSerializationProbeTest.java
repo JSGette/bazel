@@ -22,8 +22,12 @@ import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
+import com.google.devtools.build.lib.skywalker.NativePackageValuePageCodec;
+import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
+import java.io.IOException;
+import java.util.Arrays;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -76,6 +80,103 @@ public final class NativePackageSerializationProbeTest extends BuildIntegrationT
   }
 
   @Test
+  public void boundedNativePageRestoresClosedOwnershipWithoutEvaluatingBuild() throws Exception {
+    writeNativeFixture();
+    buildTarget("//native:files");
+    Package original = loaded("native");
+    PackageIdentifier key = original.getPackageIdentifier();
+    var value = new PackageValue(original);
+    var pageCodec = pageCodec(SCHEMA_ID, 1 << 20);
+    var metadata = original.getMetadata();
+    var declarations = original.getDeclarations();
+    assertThat(pageCodec.unsupportedReason(key, value)).isNull();
+    assertThat(pageCodec.unsupportedReason(key, value)).isNull();
+    assertThat(original.getMetadata()).isSameInstanceAs(metadata);
+    assertThat(original.getDeclarations()).isSameInstanceAs(declarations);
+    byte[] bytes = pageCodec.encode(key, value);
+    assertThat(bytes.length).isAtMost(pageCodec.maximumBytes());
+    assertThat(pageCodec.identity()).contains(SCHEMA_ID);
+    write("native/BUILD", "fail('page decode must not execute BUILD')");
+    Package first = pageCodec.decode(key, bytes).getPackage();
+    Package second = pageCodec(SCHEMA_ID, 1 << 20).decode(key, bytes).getPackage();
+    assertClosure(original, first);
+    assertClosure(first, second);
+    for (Target target : original.getTargets()) {
+      // Labels remain graph-canonical; actual targets/packages are freshly reconstructed.
+      assertThat(first.getTarget(target.getName()).getLabel()).isSameInstanceAs(target.getLabel());
+      assertThat(second.getTarget(target.getName()).getLabel()).isSameInstanceAs(target.getLabel());
+    }
+    assertThat(loaded("native")).isSameInstanceAs(original);
+  }
+
+  @Test
+  public void pageEnvelopeRejectsWrongKeyRuntimeAndMalformedBytes() throws Exception {
+    writeNativeFixture();
+    buildTarget("//native:files");
+    var value = new PackageValue(loaded("native"));
+    var key = value.getPackage().getPackageIdentifier();
+    var pageCodec = pageCodec(SCHEMA_ID, 1 << 20);
+    byte[] bytes = pageCodec.encode(key, value);
+    var anotherKey = PackageIdentifier.createInMainRepo("another");
+    assertThat(assertThrows(IOException.class, () -> pageCodec.decode(anotherKey, bytes)))
+        .hasMessageThat()
+        .contains("package key mismatch");
+    assertThat(
+            assertThrows(
+                IOException.class, () -> pageCodec("another-runtime", 1 << 20).decode(key, bytes)))
+        .hasMessageThat()
+        .contains("runtime/schema/registry identity mismatch");
+    byte[] unknownEnvelope = bytes.clone();
+    unknownEnvelope[0] ^= 1;
+    assertThat(assertThrows(IOException.class, () -> pageCodec.decode(key, unknownEnvelope)))
+        .hasMessageThat()
+        .contains("unknown native package page envelope");
+    assertThrows(
+        IOException.class, () -> pageCodec.decode(key, Arrays.copyOf(bytes, bytes.length - 1)));
+    assertThrows(
+        IOException.class, () -> pageCodec.decode(key, Arrays.copyOf(bytes, bytes.length + 1)));
+    assertThrows(IOException.class, () -> pageCodec.decode(key, new byte[0]));
+  }
+
+  @Test
+  public void pageByteCeilingRejectsEncodingAndOversizedInputBeforeDecoding() throws Exception {
+    writeNativeFixture();
+    buildTarget("//native:files");
+    var value = new PackageValue(loaded("native"));
+    var key = value.getPackage().getPackageIdentifier();
+    var tinyPage = pageCodec(SCHEMA_ID, 128);
+    assertThrows(IOException.class, () -> tinyPage.encode(key, value));
+    byte[] bytes = pageCodec(SCHEMA_ID, 1 << 20).encode(key, value);
+    assertThat(bytes.length).isGreaterThan(tinyPage.maximumBytes());
+    assertThat(assertThrows(IOException.class, () -> tinyPage.decode(key, bytes)))
+        .hasMessageThat()
+        .contains("exceeds configured page limit");
+    assertThrows(IllegalArgumentException.class, () -> pageCodec(SCHEMA_ID, 0));
+    assertThrows(IllegalArgumentException.class, () -> pageCodec(SCHEMA_ID, (32 << 20) + 1));
+  }
+
+  @Test
+  public void pageEligibilityRejectsForeignIdentityAndOpaqueValueSubtype() throws Exception {
+    writeNativeFixture();
+    buildTarget("//native:files");
+    var value = new PackageValue(loaded("native"));
+    var key = value.getPackage().getPackageIdentifier();
+    var pageCodec = pageCodec(SCHEMA_ID, 1 << 20);
+    var anotherKey = PackageIdentifier.createInMainRepo("another");
+    assertThat(pageCodec.unsupportedReason(anotherKey, value)).isEqualTo("package key mismatch");
+    assertThrows(IOException.class, () -> pageCodec.encode(anotherKey, value));
+    var foreignFs =
+        new NativePackageValuePageCodec(
+            new Scratch().getFileSystem(), getRuntime().getRuleClassProvider(), SCHEMA_ID, 1 << 20);
+    assertThat(foreignFs.unsupportedReason(key, value))
+        .isEqualTo("package belongs to another filesystem");
+    assertThrows(IOException.class, () -> foreignFs.encode(key, value));
+    PackageValue opaque = new PackageValue(value.getPackage()) {};
+    assertThat(pageCodec.unsupportedReason(key, opaque)).contains("opaque state");
+    assertThrows(IOException.class, () -> pageCodec.encode(key, opaque));
+  }
+
+  @Test
   public void rejectsSelectStoredInOtherwiseNativePackage() throws Exception {
     write("selected/input.txt", "input");
     write("selected/other.txt", "other");
@@ -122,8 +223,21 @@ public final class NativePackageSerializationProbeTest extends BuildIntegrationT
 
   private SerializationException assertUnsupported(String name) throws Exception {
     PackageValue value = new PackageValue(loaded(name));
-    return assertThrows(
-        SerializationException.class, () -> codecs(SCHEMA_ID).serializeMemoized(value));
+    SerializationException failure =
+        assertThrows(
+            SerializationException.class, () -> codecs(SCHEMA_ID).serializeMemoized(value));
+    var pageCodec = pageCodec(SCHEMA_ID, 1 << 20);
+    var key = value.getPackage().getPackageIdentifier();
+    assertThat(pageCodec.unsupportedReason(key, value)).isEqualTo(failure.getMessage());
+    assertThat(assertThrows(IOException.class, () -> pageCodec.encode(key, value)))
+        .hasMessageThat()
+        .contains(failure.getMessage());
+    return failure;
+  }
+
+  private NativePackageValuePageCodec pageCodec(String identity, int maximumBytes) {
+    return new NativePackageValuePageCodec(
+        fileSystem, runtimeWrapper.getRuntime().getRuleClassProvider(), identity, maximumBytes);
   }
 
   private Package loaded(String name) throws Exception {

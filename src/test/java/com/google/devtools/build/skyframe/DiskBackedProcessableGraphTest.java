@@ -42,7 +42,11 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
@@ -502,6 +506,333 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void keyCodecPreservesHermeticityAndDistinctFunctionIdentity() throws Exception {
+    SkyKey hermetic = key("same-argument");
+    SkyKey nonHermetic = GraphTester.nonHermeticKey("same-argument");
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(hermetic)).get(hermetic),
+        new StringValue("hermetic"),
+        1);
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(nonHermetic)).get(nonHermetic),
+        new StringValue("nonhermetic"),
+        1);
+    reopen();
+    assertThat(disk.getValues().keySet()).containsExactly(hermetic, nonHermetic);
+    assertThat(disk.getIfPresent(hermetic).getKey().functionName())
+        .isEqualTo(hermetic.functionName());
+    assertThat(disk.getIfPresent(nonHermetic).getKey().functionName())
+        .isEqualTo(nonHermetic.functionName());
+    assertThat(disk.getValues().get(hermetic)).isEqualTo(new StringValue("hermetic"));
+    assertThat(disk.getValues().get(nonHermetic)).isEqualTo(new StringValue("nonhermetic"));
+  }
+
+  @Test
+  public void nativeMemoizingDifferencerInvalidatesDiskEdgesAndPrunesThenRebuilds()
+      throws Exception {
+    GraphTester tester = new GraphTester();
+    SkyKey leaf = GraphTester.nonHermeticKey("memo-leaf");
+    SkyKey parent = key("memo-parent");
+    AtomicReference<String> input = new AtomicReference<>("one");
+    AtomicInteger leafCalls = new AtomicInteger();
+    AtomicInteger parentCalls = new AtomicInteger();
+    tester
+        .getOrCreate(leaf)
+        .setBuilder(
+            (unused, env) -> {
+              leafCalls.incrementAndGet();
+              return new StringValue(input.get());
+            });
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              parentCalls.incrementAndGet();
+              SkyValue value = env.getValue(leaf);
+              return value == null
+                  ? null
+                  : new StringValue("parent:" + ((StringValue) value).getValue());
+            });
+    SequencedRecordingDifferencer differencer = new SequencedRecordingDifferencer();
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, differencer);
+    assertThat(evaluator.evaluate(List.of(parent), evaluationContext()).get(parent))
+        .isEqualTo(new StringValue("parent:one"));
+    int callsAfterFirst = parentCalls.get();
+    Version firstVersion = disk.getIfPresent(parent).getVersion();
+    differencer.invalidate(List.of(leaf));
+    assertThat(evaluator.evaluate(List.of(parent), evaluationContext()).get(parent))
+        .isEqualTo(new StringValue("parent:one"));
+    assertThat(leafCalls.get()).isEqualTo(2);
+    assertThat(parentCalls.get()).isEqualTo(callsAfterFirst);
+    assertThat(disk.getIfPresent(parent).getVersion()).isEqualTo(firstVersion);
+    input.set("two");
+    differencer.invalidate(List.of(leaf));
+    assertThat(evaluator.evaluate(List.of(parent), evaluationContext()).get(parent))
+        .isEqualTo(new StringValue("parent:two"));
+    assertThat(leafCalls.get()).isEqualTo(3);
+    assertThat(parentCalls.get()).isGreaterThan(callsAfterFirst);
+    assertThat(firstVersion.lowerThan(disk.getIfPresent(parent).getVersion())).isTrue();
+    assertThat(disk.getIfPresent(leaf).getReverseDepsForDoneEntry()).containsExactly(parent);
+    assertThat(disk.getIfPresent(parent).getDirectDeps()).containsExactly(leaf);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void nativeInvalidatorLeavesUndemandedDirtyPayloadCold() throws Exception {
+    AtomicInteger coldDecodes = new AtomicInteger();
+    reopenWithCodec(countingCodec("cold:", coldDecodes));
+    GraphTester tester = new GraphTester();
+    SkyKey leaf = GraphTester.nonHermeticKey("shared-input");
+    SkyKey demanded = key("demanded-parent");
+    SkyKey cold = key("undemanded-parent");
+    AtomicReference<String> input = new AtomicReference<>("one");
+    AtomicInteger coldComputes = new AtomicInteger();
+    tester.getOrCreate(leaf).setBuilder((unused, env) -> new StringValue(input.get()));
+    for (SkyKey parent : List.of(demanded, cold)) {
+      tester
+          .getOrCreate(parent)
+          .setBuilder(
+              (unused, env) -> {
+                if (parent.equals(cold)) {
+                  coldComputes.incrementAndGet();
+                }
+                SkyValue value = env.getValue(leaf);
+                return value == null
+                    ? null
+                    : new StringValue(
+                        (parent.equals(cold) ? "cold:" : "warm:")
+                            + ((StringValue) value).getValue());
+              });
+    }
+    SequencedRecordingDifferencer differencer = new SequencedRecordingDifferencer();
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, differencer);
+    evaluator.evaluate(List.of(demanded, cold), evaluationContext());
+    int originalComputes = coldComputes.get();
+    coldDecodes.set(0);
+    input.set("two");
+    differencer.invalidate(List.of(leaf));
+    assertThat(evaluator.evaluate(List.of(demanded), evaluationContext()).get(demanded))
+        .isEqualTo(new StringValue("warm:two"));
+    assertThat(disk.getIfPresent(cold).isDirty()).isTrue();
+    assertThat(coldDecodes.get()).isEqualTo(0);
+    assertThat(coldComputes.get()).isEqualTo(originalComputes);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(disk.getValues().get(cold)).isEqualTo(new StringValue("cold:one"));
+    assertThat(coldDecodes.get()).isEqualTo(1);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(evaluator.evaluate(List.of(cold), evaluationContext()).get(cold))
+        .isEqualTo(new StringValue("cold:two"));
+    assertThat(coldComputes.get()).isGreaterThan(originalComputes);
+  }
+
+  @Test
+  public void nativeKeyOnlyDeletionUsesDiskReverseClosureWithoutDecodingUnrelatedPayload()
+      throws Exception {
+    AtomicInteger unrelatedDecodes = new AtomicInteger();
+    reopenWithCodec(countingCodec("unrelated", unrelatedDecodes));
+    GraphTester tester = new GraphTester();
+    SkyKey leaf = key("delete-leaf");
+    SkyKey parent = key("delete-parent");
+    SkyKey unrelated = key("delete-unrelated");
+    tester.set(leaf, new StringValue("leaf"));
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              return env.getValue(leaf) == null ? null : new StringValue("parent");
+            });
+    tester.set(unrelated, new StringValue("unrelated"));
+    InMemoryMemoizingEvaluator evaluator = memoizing(tester, new SequencedRecordingDifferencer());
+    evaluator.evaluate(List.of(parent, unrelated), evaluationContext());
+    unrelatedDecodes.set(0);
+    evaluator.delete(candidate -> candidate.equals(leaf));
+    evaluator.evaluate(List.of(), evaluationContext());
+    assertThat(disk.getIfPresent(leaf)).isNull();
+    assertThat(disk.getIfPresent(parent)).isNull();
+    assertThat(disk.getIfPresent(unrelated).isDone()).isTrue();
+    assertThat(unrelatedDecodes.get()).isEqualTo(0);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void liveViewsAndFencedKeysetIterationDoNotDecodePayloadsForMetadata() throws Exception {
+    AtomicInteger decodes = new AtomicInteger();
+    reopenWithCodec(countingCodec("view:", decodes));
+    SkyKey done = key("view-done");
+    SkyKey dirty = key("view-dirty");
+    SkyKey pending = key("view-pending");
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(done)).get(done),
+        new StringValue("view:done"),
+        1);
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(dirty)).get(dirty),
+        new StringValue("view:dirty"),
+        1);
+    graph.createIfAbsentBatch(null, Reason.OTHER, List.of(pending));
+    graph.get(null, Reason.OTHER, dirty).markDirty(DirtyType.CHANGE);
+    decodes.set(0);
+    Map<SkyKey, SkyValue> all = disk.getValues();
+    Map<SkyKey, SkyValue> completed = disk.getDoneValues();
+    Collection<InMemoryNodeEntry> nodes = disk.getAllNodeEntries();
+    assertThat(all.size()).isEqualTo(3);
+    assertThat(all.keySet()).containsExactly(done, dirty, pending);
+    assertThat(completed.keySet()).containsExactly(done);
+    assertThat(nodes.size()).isEqualTo(3);
+    disk.parallelForEach(
+        entry -> {
+          entry.getKey();
+          entry.isDone();
+          entry.isDirty();
+          entry.getVersion();
+        });
+    assertThat(decodes.get()).isEqualTo(0);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(all.get(dirty)).isEqualTo(new StringValue("view:dirty"));
+    assertThat(completed.get(dirty)).isNull();
+    assertThat(decodes.get()).isEqualTo(1);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThrows(UnsupportedOperationException.class, () -> all.remove(done));
+    Iterator<InMemoryNodeEntry> beforeAppend = nodes.iterator();
+    SkyKey later = key("view-later");
+    complete(
+        graph.createIfAbsentBatch(null, Reason.OTHER, List.of(later)).get(later),
+        new StringValue("view:later"),
+        1);
+    List<SkyKey> fenced = new ArrayList<>();
+    beforeAppend.forEachRemaining(entry -> fenced.add(entry.getKey()));
+    assertThat(fenced).containsExactly(done, dirty, pending);
+    assertThat(all.keySet()).containsExactly(done, dirty, pending, later);
+    disk.removeIfDone(dirty);
+    assertThat(all.containsKey(dirty)).isTrue();
+    disk.removeIfDone(done);
+    assertThat(all.containsKey(done)).isFalse();
+  }
+
+  private InMemoryMemoizingEvaluator memoizing(GraphTester tester, Differencer differencer) {
+    InMemoryMemoizingEvaluator evaluator =
+        new InMemoryMemoizingEvaluator(
+            tester.getSkyFunctionMap(),
+            differencer,
+            EvaluationProgressReceiver.NULL,
+            GraphInconsistencyReceiver.THROWING,
+            EventFilter.FULL_STORAGE,
+            new EmittedEventState(),
+            /* keepEdges= */ true,
+            /* usePooledInterning= */ false);
+    evaluator.injectGraphTransformerForTesting(
+        new MemoizingEvaluator.GraphTransformerForTesting() {
+          @Override
+          public InMemoryGraph transform(InMemoryGraph original) {
+            return disk;
+          }
+
+          @Override
+          public ProcessableGraph transform(ProcessableGraph original) {
+            return disk;
+          }
+        });
+    assertThat(evaluator.getInMemoryGraph()).isSameInstanceAs(disk);
+    return evaluator;
+  }
+
+  @Test
+  public void liveValueViewsDoNotMaterializeGraphKeysOrPayloads() throws Exception {
+    for (int i = 0; i < 32; i++) {
+      SkyKey key = key("lazy-view-" + i);
+      complete(
+          graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key),
+          new StringValue("lazy:value"),
+          1);
+    }
+    disk.close();
+    AtomicInteger decodes = new AtomicInteger();
+    disk =
+        new DiskBackedProcessableGraph(
+            path, countingCodec("lazy:", decodes), new Limits(1200, 256, 128));
+    graph = disk;
+    Map<SkyKey, SkyValue> values = disk.getValues();
+    Map<SkyKey, SkyValue> doneValues = disk.getDoneValues();
+    Iterator<SkyKey> keys = values.keySet().iterator();
+    Iterator<Map.Entry<SkyKey, SkyValue>> entries = doneValues.entrySet().iterator();
+    assertThat(values.size()).isEqualTo(32);
+    assertThat(doneValues.size()).isEqualTo(32);
+    assertThat(doneValues.containsKey(key("lazy-view-31"))).isTrue();
+    assertThat(disk.snapshot().liveWrappers()).isEqualTo(0);
+    assertThat(disk.snapshot().reservedBytes()).isEqualTo(0);
+    assertThat(decodes.get()).isEqualTo(0);
+
+    assertThat(keys.hasNext()).isTrue();
+    assertThat(entries.hasNext()).isTrue();
+    // Both iterators buffer the same first native node, not two graph-sized key/value lists.
+    assertThat(disk.snapshot().liveWrappers()).isEqualTo(1);
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(decodes.get()).isEqualTo(0);
+    assertThat(keys.next()).isEqualTo(key("lazy-view-0"));
+  }
+
+  @Test
+  public void keysetIteratorCapacityRejectionDoesNotSkipTheUnreturnedRow() throws Exception {
+    for (String name : List.of("first", "second", "third")) {
+      SkyKey key = key(name);
+      complete(
+          graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key),
+          new StringValue(name),
+          1);
+    }
+    disk.close();
+    disk = new DiskBackedProcessableGraph(path, new TestCodec(), new Limits(1200, 256, 128));
+    graph = disk;
+    Iterator<InMemoryNodeEntry> entries = disk.getAllNodeEntries().iterator();
+    List<InMemoryNodeEntry> held = new ArrayList<>();
+    held.add(entries.next());
+    held.add(entries.next());
+    assertThat(held.get(0).getKey()).isEqualTo(key("first"));
+    assertThat(held.get(1).getKey()).isEqualTo(key("second"));
+    assertThrows(DiskBackedProcessableGraph.CapacityException.class, entries::hasNext);
+    assertThat(disk.snapshot().liveWrappers()).isEqualTo(2);
+    WeakReference<InMemoryNodeEntry> released = new WeakReference<>(held.remove(0));
+    GcFinalization.awaitClear(released);
+    // Clearing and ReferenceQueue enqueueing are distinct GC steps. Retry after the backend has
+    // observed reclamation, rather than assuming the first externally cleared weak ref is queued.
+    GcFinalization.awaitDone(() -> disk.snapshot().liveWrappers() == 1);
+
+    assertThat(entries.hasNext()).isTrue();
+    assertThat(entries.next().getKey()).isEqualTo(key("third"));
+    assertThat(entries.hasNext()).isFalse();
+    assertThat(held.get(0).getKey()).isEqualTo(key("second"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+    assertThat(disk.snapshot().reservedBytes()).isAtMost(1200L);
+  }
+
+  private static EvaluationContext evaluationContext() {
+    return EvaluationContext.newBuilder()
+        .setParallelism(4)
+        .setEventHandler(new StoredEventHandler())
+        .build();
+  }
+
+  private static TestCodec countingCodec(String prefix, AtomicInteger counter) {
+    return new TestCodec() {
+      @Override
+      public SkyValue decodeValue(byte[] bytes) throws IOException {
+        SkyValue value = super.decodeValue(bytes);
+        if (ValueWithMetadata.justValue(value) instanceof StringValue text
+            && text.getValue().startsWith(prefix)) {
+          counter.incrementAndGet();
+        }
+        return value;
+      }
+    };
+  }
+
+  private void reopenWithCodec(TestCodec codec) throws IOException {
+    disk.close();
+    disk = new DiskBackedProcessableGraph(path, codec, LIMITS);
+    graph = disk;
+  }
+
+  @Test
   public void liveEscapedWrapperReservationsCannotBeReclaimedBeforeCollection() throws Exception {
     disk.close();
     disk =
@@ -543,7 +874,7 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   private static class TestCodec implements DiskBackedProcessableGraph.Codec {
     @Override
     public String formatId() {
-      return "skywalker-graph-tester-string-metadata-v1";
+      return "skywalker-graph-tester-string-metadata-v2";
     }
 
     @Override
@@ -551,11 +882,19 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       if (key == ErrorTransienceValue.KEY) {
         return new byte[] {1};
       }
-      if (!(key instanceof GraphTester.Key typed)) {
+      byte tag;
+      String argument;
+      if (key instanceof GraphTester.Key typed) {
+        tag = 0;
+        argument = typed.argument();
+      } else if (key instanceof GraphTester.NonHermeticKey typed) {
+        tag = 2;
+        argument = typed.argument();
+      } else {
         throw new IOException("Unsupported test key: " + key.getClass());
       }
-      byte[] text = typed.argument().getBytes(UTF_8);
-      return bounded(ByteBuffer.allocate(1 + text.length).put((byte) 0).put(text).array(), limit);
+      byte[] text = argument.getBytes(UTF_8);
+      return bounded(ByteBuffer.allocate(1 + text.length).put(tag).put(text).array(), limit);
     }
 
     @Override
@@ -563,10 +902,11 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       if (bytes.length == 1 && bytes[0] == 1) {
         return ErrorTransienceValue.KEY;
       }
-      if (bytes.length == 0 || bytes[0] != 0) {
+      if (bytes.length == 0 || (bytes[0] != 0 && bytes[0] != 2)) {
         throw new IOException("Invalid test key tag");
       }
-      return key(new String(bytes, 1, bytes.length - 1, UTF_8));
+      String argument = new String(bytes, 1, bytes.length - 1, UTF_8);
+      return bytes[0] == 0 ? key(argument) : GraphTester.nonHermeticKey(argument);
     }
 
     @Override

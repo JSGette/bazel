@@ -85,13 +85,17 @@ public final class SkyValueReferenceTest {
         .getOrCreate(parent)
         .setBuilder(
             (unused, env) -> {
-              parentCalls.incrementAndGet();
+              if (parentCalls.incrementAndGet() == 1) {
+                assertThat(env.getDependencyValueReference(leaf, reference.payload)).isNull();
+                assertThat(reference.requests()).isEqualTo(0);
+              }
               env.getValuesAndExceptions(ImmutableList.of(leaf, helper));
               SkyValue value = read(env, leaf);
               if (value == null || env.getValue(helper) == null) {
                 return null;
               }
               assertThat(reference.readers()).isEqualTo(1);
+              assertThat(env.getDependencyValueReference(leaf, value)).isSameInstanceAs(reference);
               assertThat(read(env, leaf)).isSameInstanceAs(value);
               assertThat(reference.readers()).isEqualTo(1);
               return new StringValue("parent");
@@ -751,6 +755,76 @@ public final class SkyValueReferenceTest {
 
     assertThat(evalWithDeadline(parent, false).hasError()).isFalse();
     assertThat(reference.readers()).isEqualTo(0);
+  }
+
+  @Test
+  public void dependencyReferenceLookupRequiresDeclaredKeyExactIdentityAndLivePin(
+      @TestParameter({"native", "recording", "worker"}) String wrapper) throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey alias = key("alias");
+    SkyKey plain = key("plain");
+    SkyKey unknown = key("never-requested");
+    SkyKey parent = key("parent");
+    StringValue payload = new StringValue("shared payload");
+    StoredReference reference = install(leaf, new StoredReference(payload));
+    StoredReference aliasReference = install(alias, new StoredReference(payload));
+    tester.set(plain, payload);
+    assertThat(evaluator(false).eval(ImmutableList.of(plain)).hasError()).isFalse();
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              Environment forwarding =
+                  switch (wrapper) {
+                    case "recording" ->
+                        new RecordingSkyFunctionEnvironment(
+                            env, key -> {}, keys -> {}, error -> {});
+                    case "worker" ->
+                        new WorkerSkyFunctionEnvironment(
+                            env,
+                            () -> {
+                              throw new AssertionError(
+                                  "reference lookup must not obtain another environment");
+                            });
+                    default -> env;
+                  };
+              assertThat(forwarding.getDependencyValueReference(leaf, payload)).isNull();
+              assertThat(forwarding.getDependencyValueReference(unknown, payload)).isNull();
+              assertThat(read(env, leaf)).isSameInstanceAs(payload);
+              assertThat(forwarding.getDependencyValueReference(leaf, payload))
+                  .isSameInstanceAs(reference);
+              assertThat(
+                      forwarding.getDependencyValueReference(
+                          leaf, new StringValue("shared payload")))
+                  .isNull();
+              // Identical decoded payloads under distinct keys must not choose the other key's
+              // reference.
+              assertThat(forwarding.getDependencyValueReference(alias, payload)).isNull();
+              assertThat(read(env, alias)).isSameInstanceAs(payload);
+              assertThat(forwarding.getDependencyValueReference(alias, payload))
+                  .isSameInstanceAs(aliasReference);
+              assertThat(read(env, plain)).isSameInstanceAs(payload);
+              assertThat(forwarding.getDependencyValueReference(plain, payload)).isNull();
+              assertThat(reference.readers()).isEqualTo(1);
+              assertThat(aliasReference.readers()).isEqualTo(1);
+              forwarding.releaseValue(payload);
+              assertThat(forwarding.getDependencyValueReference(leaf, payload)).isNull();
+              assertThat(forwarding.getDependencyValueReference(alias, payload)).isNull();
+              assertThat(reference.readers()).isEqualTo(0);
+              assertThat(aliasReference.readers()).isEqualTo(0);
+              assertThat(read(env, leaf)).isSameInstanceAs(payload);
+              assertThat(forwarding.getDependencyValueReference(leaf, payload))
+                  .isSameInstanceAs(reference);
+              return new StringValue("parent");
+            });
+    assertThat(evalWithDeadline(parent, false).hasError()).isFalse();
+    assertThat(reference.requests()).isEqualTo(0);
+    assertThat(aliasReference.requests()).isEqualTo(0);
+    assertThat(reference.readers()).isEqualTo(0);
+    assertThat(aliasReference.readers()).isEqualTo(0);
+    assertThat(graph.get(null, QueryableGraph.Reason.OTHER, parent).getDirectDeps())
+        .containsExactly(leaf, alias, plain);
+    assertThat(graph.get(null, QueryableGraph.Reason.OTHER, unknown)).isNull();
   }
 
   private void assertSuspendedWorkingSetReleased(boolean interrupt) throws Exception {

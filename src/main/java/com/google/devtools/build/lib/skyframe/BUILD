@@ -380,7 +380,10 @@ java_library(
 
 java_library(
     name = "artifact_function",
-    srcs = ["ArtifactFunction.java"],
+    srcs = [
+        "ArtifactFunction.java",
+        "TreeArtifactValueReference.java",
+    ],
     deps = [
         ":action_execution_value",
         ":action_template_expansion_value",
@@ -409,9 +412,11 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
         "//src/main/protobuf:failure_details_java_proto",
         "//third_party/java/guava:base",
         "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/jsr305_annotations",
     ],
 )

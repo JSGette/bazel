@@ -8,7 +8,10 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
+import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
@@ -17,8 +20,11 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
+import com.google.devtools.build.lib.skyframe.ActionTemplateExpansionValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
+import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.testutil.Scratch;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.nio.file.Path;
@@ -109,6 +115,209 @@ public final class SkyWalkerActionValuePagerTest {
             .isNotSameInstanceAs(decodedArtifact);
       }
     }
+  }
+
+  @Test
+  public void nativeCodecPreservesEmptyMixedAndArchivedTreesWithExactParentAliases()
+      throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    assertThat(codec.identity()).startsWith("action-execution-local-files-trees-v2:");
+    for (boolean archive : new boolean[] {false, true}) {
+      for (int children : new int[] {0, 2}) {
+        var parent = treeOutput(KEY, "tree");
+        var builder = TreeArtifactValue.newBuilder(parent);
+        for (int i = children - 1; i >= 0; i--) {
+          builder.putChild(
+              TreeFileArtifact.createTreeOutput(parent, "nested/child" + i), metadata(i));
+        }
+        if (archive) {
+          builder.setArchivedRepresentation(
+              ArchivedTreeArtifact.createForTree(parent), metadata(7));
+        }
+        var original =
+            ActionExecutionValue.create(
+                ImmutableMap.of(output(KEY, "ordinary"), metadata(9)),
+                ImmutableMap.of(parent, builder.build()),
+                null,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+        var bytes = codec.encode(KEY, original, PAGE_LIMIT);
+        var restored = codec.decode(KEY, bytes);
+        assertTreeRoundTrip(original, restored);
+        assertTreeRoundTrip(original, codec.decode(KEY, bytes));
+      }
+    }
+  }
+
+  @Test
+  public void treeOnlyResultIsDurableEvictableAndHydratedWithoutOriginalArtifacts()
+      throws Exception {
+    var parent = treeOutput(KEY, "only-tree");
+    var original =
+        treeValue(
+            parent,
+            TreeArtifactValue.newBuilder(parent)
+                .putChild(TreeFileArtifact.createTreeOutput(parent, "a"), metadata(1))
+                .build());
+    var handle = published(original);
+    assertThat(handle.tryEvict()).isTrue();
+    var ready = handle.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var lease = handle.acquireResident()) {
+      assertTreeRoundTrip(original, lease.value());
+    }
+    assertThat(handle.tryEvict()).isTrue();
+    assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+  }
+
+  @Test
+  public void remoteDirectoryResolvedAndNondefaultArchiveTreesRemainUnsupported() throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var parent = treeOutput(KEY, "tree");
+    var child = TreeFileArtifact.createTreeOutput(parent, "child");
+    var cases = new ArrayList<TreeArtifactValue>();
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, FileArtifactValue.createForRemoteFile(new byte[] {1}, 3, 2))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, FileArtifactValue.createForDirectoryWithHash(new byte[] {1}))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, metadata(1))
+            .setResolvedPath(PathFragment.create("/another/tree"))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, metadata(1))
+            .setArchivedRepresentation(
+                ArchivedTreeArtifact.createForTree(parent),
+                FileArtifactValue.createForRemoteFile(new byte[] {1}, 3, 2))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, metadata(1))
+            .setArchivedRepresentation(
+                ArchivedTreeArtifact.createWithCustomDerivedTreeRoot(
+                    parent, PathFragment.create("intermediate"), PathFragment.create("custom.zip")),
+                metadata(2))
+            .build());
+    for (var tree : cases) {
+      var value = treeValue(parent, tree);
+      assertThat(codec.unsupportedReason(KEY, value)).isNotNull();
+      assertThat(pager.register(KEY, value)).isNull();
+      assertThrows(java.io.IOException.class, () -> codec.encode(KEY, value, PAGE_LIMIT));
+    }
+    assertThat(executor.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void subtreeAndEqualButNonidenticalChildParentAreRejected() {
+    var parent = treeOutput(KEY, "tree");
+    var subtree = TreeArtifact.createSubTreeArtifact(parent, PathFragment.create("sub"), KEY);
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    assertThat(codec.unsupportedReason(KEY, treeValue(subtree, TreeArtifactValue.empty())))
+        .isEqualTo("nonordinary or subtree output");
+    var equalParent = treeOutput(KEY, "tree");
+    assertThat(equalParent).isEqualTo(parent);
+    var original =
+        treeValue(
+            equalParent,
+            TreeArtifactValue.newBuilder(parent)
+                .putChild(TreeFileArtifact.createTreeOutput(parent, "child"), metadata(1))
+                .build());
+    assertThat(codec.unsupportedReason(KEY, original))
+        .isEqualTo("tree child parent or generating action mismatch");
+    assertThat(pager.register(KEY, original)).isNull();
+  }
+
+  @Test
+  public void actionTemplateChildrenAndMismatchedTreeOwnersRemainUnsupported() {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var parent = treeOutput(KEY, "tree");
+    var expansion = ActionTemplateExpansionValue.key(KEY.getActionLookupKey(), 1);
+    var expandedKey = ActionLookupData.create(expansion, 0);
+    var child = TreeFileArtifact.createTemplateExpansionOutput(parent, "child", expansion);
+    child.setGeneratingActionKey(expandedKey);
+    var original =
+        treeValue(
+            parent, TreeArtifactValue.newBuilder(parent).putChild(child, metadata(1)).build());
+    assertThat(codec.unsupportedReason(KEY, original))
+        .isEqualTo("tree child parent or generating action mismatch");
+    assertThat(
+            codec.unsupportedReason(
+                expandedKey,
+                treeValue(treeOutput(expandedKey, "template"), TreeArtifactValue.empty())))
+        .isEqualTo("action-template tree outputs");
+    assertThat(
+            codec.unsupportedReason(
+                KEY, treeValue(treeOutput(otherKey(), "other"), TreeArtifactValue.empty())))
+        .isEqualTo("tree output belongs to another action key");
+  }
+
+  private static void assertTreeRoundTrip(
+      ActionExecutionValue original, ActionExecutionValue restored) {
+    assertThat(restored).isEqualTo(original);
+    assertThat(restored.hashCode()).isEqualTo(original.hashCode());
+    assertThat(restored).isNotSameInstanceAs(original);
+    for (var entry : restored.getAllTreeArtifactValues().entrySet()) {
+      var parent = (TreeArtifact) entry.getKey();
+      var tree = entry.getValue();
+      var oldParent =
+          original.getAllTreeArtifactValues().keySet().stream()
+              .filter(parent::equals)
+              .findFirst()
+              .orElseThrow();
+      var oldTree = original.getAllTreeArtifactValues().get(oldParent);
+      assertThat(parent).isNotSameInstanceAs(oldParent);
+      assertThat(parent.getGeneratingActionKey()).isSameInstanceAs(KEY);
+      assertThat(tree.getDigest()).isEqualTo(oldTree.getDigest());
+      assertThat(tree.getTotalChildBytes()).isEqualTo(oldTree.getTotalChildBytes());
+      assertThat(tree.isEntirelyRemote()).isFalse();
+      assertThat(tree.getResolvedPath()).isEmpty();
+      for (var child : tree.getChildValues().entrySet()) {
+        // Equality is the native cross-value identity contract. Within this one restored payload,
+        // memoization additionally preserves the shared parent object, without interning originals.
+        assertThat(child.getKey().getParent()).isSameInstanceAs(parent);
+        assertThat(child.getKey().getGeneratingActionKey()).isSameInstanceAs(KEY);
+        assertThat(child.getKey().isChildOfDeclaredDirectory()).isTrue();
+        var oldChild =
+            oldTree.getChildren().stream().filter(child.getKey()::equals).findFirst().orElseThrow();
+        assertThat(child.getKey()).isNotSameInstanceAs(oldChild);
+        assertThat(child.getValue()).isEqualTo(oldTree.getChildValues().get(oldChild));
+        assertThat(restored.getExistingFileArtifactValue(child.getKey()))
+            .isEqualTo(child.getValue());
+      }
+      tree.getArchivedRepresentation()
+          .ifPresent(
+              archive -> {
+                assertThat(archive.archivedTreeFileArtifact().getParent()).isSameInstanceAs(parent);
+                assertThat(archive).isEqualTo(oldTree.getArchivedRepresentation().orElseThrow());
+                assertThat(archive.archivedTreeFileArtifact())
+                    .isNotSameInstanceAs(oldTree.getArchivedArtifact());
+                assertThat(
+                        restored.getExistingFileArtifactValue(archive.archivedTreeFileArtifact()))
+                    .isEqualTo(archive.archivedFileValue());
+              });
+    }
+  }
+
+  private TreeArtifact treeOutput(ActionLookupData key, String relative) {
+    var tree =
+        TreeArtifact.create(
+            outputRoot, outputRoot.getExecPath().getRelative(relative), key.getActionLookupKey());
+    tree.setGeneratingActionKey(key);
+    return tree;
+  }
+
+  private static ActionExecutionValue treeValue(TreeArtifact parent, TreeArtifactValue tree) {
+    return ActionExecutionValue.create(
+        ImmutableMap.of(),
+        ImmutableMap.of(parent, tree),
+        null,
+        NestedSetBuilder.emptySet(Order.STABLE_ORDER));
   }
 
   @Test

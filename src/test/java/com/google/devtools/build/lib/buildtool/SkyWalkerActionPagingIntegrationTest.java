@@ -33,14 +33,19 @@ import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.server.FailureDetails.Execution;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
+import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager.Handle;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.skyframe.NodeEntry;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import com.google.devtools.build.skyframe.ValueWithMetadata;
 import com.google.devtools.build.skyframe.Version;
 import java.lang.ref.WeakReference;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -94,6 +99,45 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
       long deserializationsBefore,
       long synchronousColdReadsBefore) {}
 
+  private record TreeFingerprint(
+      String parent, String digest, long childBytes, List<Fingerprint> children) {
+    static TreeFingerprint of(Artifact parent, TreeArtifactValue tree) {
+      assertThat(tree.getArchivedRepresentation()).isEmpty();
+      assertThat(tree.getResolvedPath()).isEmpty();
+      assertThat(tree.isEntirelyRemote()).isFalse();
+      Artifact decodedParent = tree.getChildren().iterator().next().getParent();
+      for (var child : tree.getChildren()) {
+        // The consumer's input Artifact can be the live analysis object. Cross-value identity is
+        // equality; all children inside the restored payload must still share one parent object.
+        assertThat(child.getParent()).isEqualTo(parent);
+        assertThat(child.getParent()).isSameInstanceAs(decodedParent);
+      }
+      return new TreeFingerprint(
+          parent.getExecPathString(),
+          HexFormat.of().formatHex(tree.getDigest()),
+          tree.getTotalChildBytes(),
+          tree.getChildValues().entrySet().stream()
+              .map(child -> Fingerprint.of(child.getKey(), child.getValue()))
+              .toList());
+    }
+  }
+
+  private record WeakTreeObservation(
+      WeakReference<ActionExecutionValue> value,
+      WeakReference<TreeArtifactValue> tree,
+      WeakReference<Object> childMap,
+      TreeFingerprint fingerprint) {}
+
+  private record TreeEviction(
+      SkyWalkerActionValuePager pager,
+      Handle handle,
+      NodeEntry entry,
+      Version version,
+      WeakTreeObservation observation,
+      long deserializationsBefore) {}
+
+  private record TreeProjection(NodeEntry entry, Version version, SkyValueReference reference) {}
+
   @Before
   public void enablePaging() {
     addOptions(
@@ -108,6 +152,420 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
   @Test(timeout = 120000)
   public void lateConsumerHydratesDoneGraphNodeWithoutRepeatingProducer() throws Exception {
     runLateConsumerScenario(/* distinctSharedOwner= */ false);
+  }
+
+  @Test(timeout = 120000)
+  public void lateTreeConsumerHydratesAfterOriginalValueTreeAndChildMapAreReclaimed()
+      throws Exception {
+    String producer = "//tree_paging/shared:producer";
+    String early = "//tree_paging/roots/a:early";
+    String late = "//tree_paging/roots/z:late";
+    String treeSuffix = "/tree_paging/shared/tree";
+    write(
+        "tree_paging/shared/tree.bzl",
+        """
+        def _impl(ctx):
+            out = ctx.actions.declare_directory("tree")
+            ctx.actions.run_shell(
+                outputs = [out],
+                command = "mkdir -p %s/nested && printf 'first\\n' > %s/a && printf 'second\\n' > %s/nested/b" % (out.path, out.path, out.path),
+            )
+            return DefaultInfo(files = depset([out]))
+        tree = rule(implementation = _impl)
+        """);
+    write(
+        "tree_paging/shared/BUILD",
+        "load(':tree.bzl', 'tree')",
+        "package(default_visibility=['//visibility:public'])",
+        "tree(name='producer')");
+    for (String branch : new String[] {"a", "z"}) {
+      String name = branch.equals("a") ? "early" : "late";
+      write(
+          "tree_paging/roots/" + branch + "/BUILD",
+          "genrule(name='"
+              + name
+              + "', srcs=['"
+              + producer
+              + "'], outs=['"
+              + name
+              + ".txt'], cmd='cat $(location "
+              + producer
+              + ")/a $(location "
+              + producer
+              + ")/nested/b > $@')");
+    }
+    AtomicReference<ActionLookupData> producerKey = new AtomicReference<>();
+    AtomicReference<TreeEviction> eviction = new AtomicReference<>();
+    AtomicReference<TreeFingerprint> lateMetadata = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicBoolean earlyCompleted = new AtomicBoolean();
+    AtomicInteger producerSpawns = new AtomicInteger();
+    AtomicInteger lateSpawns = new AtomicInteger();
+    AtomicInteger gates = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void completed(ActionCompletionEvent event) {
+            if (event.getActionLookupData().getLabel() != null
+                && event.getActionLookupData().getLabel().toString().equals(producer)
+                && event.getOutputMetadataStore() != null) {
+              producerKey.set(event.getActionLookupData());
+            }
+          }
+
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            try {
+              if (event.getSpawn().getOutputFiles().stream()
+                  .anyMatch(output -> output.getExecPathString().endsWith(treeSuffix))) {
+                assertThat(event.getSpawnResult().isCacheHit()).isFalse();
+                producerSpawns.incrementAndGet();
+              }
+              var owner = event.getActionMetadata().getOwner();
+              if (owner != null
+                  && owner.getLabel() != null
+                  && owner.getLabel().toString().equals(late)) {
+                lateSpawns.incrementAndGet();
+                for (ActionInput input : event.getSpawn().getInputFiles().flatten()) {
+                  if (input instanceof Artifact artifact
+                      && artifact.getExecPathString().endsWith(treeSuffix)) {
+                    lateMetadata.set(
+                        TreeFingerprint.of(
+                            artifact,
+                            checkNotNull(event.getInputMetadataProvider().getTreeMetadata(input))));
+                  }
+                }
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+
+          @Subscribe
+          public void discovery(ProgressEvent event) {
+            try {
+              if (event.event().equals("target_completed") && event.subject().equals(early)) {
+                earlyCompleted.set(true);
+              }
+              if (event.event().equals("before_directory")
+                  && event.subject().equals("tree_paging/roots/z")) {
+                assertThat(earlyCompleted.get()).isTrue();
+                gates.incrementAndGet();
+                eviction.set(evictTree(checkNotNull(producerKey.get())));
+              }
+              if (event.event().equals("target_completed") && event.subject().equals(late)) {
+                var observed = checkNotNull(eviction.get());
+                assertThat(observed.entry().isDone()).isTrue();
+                assertThat(observed.entry().getVersion()).isEqualTo(observed.version());
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+        });
+    buildTarget("//tree_paging/roots/...");
+    if (failure.get() != null) {
+      throw new AssertionError("Native tree paging callback failed", failure.get());
+    }
+    var observed = checkNotNull(eviction.get());
+    assertThat(gates.get()).isEqualTo(1);
+    assertThat(observed.observation().value().get()).isNull();
+    assertThat(observed.observation().tree().get()).isNull();
+    assertThat(observed.observation().childMap().get()).isNull();
+    assertThat(producerSpawns.get()).isEqualTo(1);
+    assertThat(lateSpawns.get()).isEqualTo(1);
+    assertThat(lateMetadata.get()).isEqualTo(observed.observation().fingerprint());
+    assertThat(observed.pager().snapshot().deserializations())
+        .isGreaterThan(observed.deserializationsBefore());
+    for (String target : new String[] {early, late}) {
+      assertThat(
+              FileSystemUtils.readContentAsLatin1(
+                  Iterables.getOnlyElement(getArtifacts(target)).getPath()))
+          .isEqualTo("first\nsecond\n");
+    }
+  }
+
+  private static WeakTreeObservation observeTreeWithoutRetainingPayload(Handle handle) {
+    try (var lease = checkNotNull(handle.acquireResident())) {
+      ActionExecutionValue value = lease.value();
+      var entry = Iterables.getOnlyElement(value.getAllTreeArtifactValues().entrySet());
+      var tree = entry.getValue();
+      return new WeakTreeObservation(
+          new WeakReference<>(value),
+          new WeakReference<>(tree),
+          new WeakReference<>(tree.getChildValues()),
+          TreeFingerprint.of(entry.getKey(), tree));
+    }
+  }
+
+  private TreeEviction evictTree(ActionLookupData key) throws Exception {
+    var executor = getSkyframeExecutor();
+    var pager = checkNotNull(executor.getSkyWalkerActionValuePagerForTesting());
+    var handle = checkNotNull(pager.find(key));
+    var entry =
+        checkNotNull(executor.getEvaluator().getExistingEntryAtCurrentlyEvaluatingVersion(key));
+    assertThat(entry.isDone()).isTrue();
+    var version = entry.getVersion();
+    assertThat(executor.referencesCompletedActionValueForTesting(key, handle)).isTrue();
+    handle.durableReady().get(30, TimeUnit.SECONDS);
+    var observation = observeTreeWithoutRetainingPayload(handle);
+    assertThat(handle.tryEvict()).isTrue();
+    GcFinalization.awaitClear(observation.value());
+    GcFinalization.awaitClear(observation.tree());
+    GcFinalization.awaitClear(observation.childMap());
+    assertThat(handle.isResident()).isFalse();
+    assertThat(entry.isDone()).isTrue();
+    assertThat(entry.getVersion()).isEqualTo(version);
+    return new TreeEviction(
+        pager, handle, entry, version, observation, pager.snapshot().deserializations());
+  }
+
+  @Test(timeout = 180000)
+  public void coldTreeProjectionSurvivesPagingToggleAndChangesWithProducerGeneration()
+      throws Exception {
+    String producer = "//tree_lifecycle/shared:producer";
+    String early = "//tree_lifecycle/roots/a:early";
+    String disabledLate = "//tree_lifecycle/roots/b:disabled_late";
+    String enabledLate = "//tree_lifecycle/roots/c:enabled_late";
+    String changedLate = "//tree_lifecycle/roots/d:changed_late";
+    String suffix = "/tree_lifecycle/shared/tree";
+    write("tree_lifecycle/shared/source.txt", "first");
+    write(
+        "tree_lifecycle/shared/tree.bzl",
+        """
+        def _impl(ctx):
+            out = ctx.actions.declare_directory("tree")
+            command = "mkdir -p %s/nested && cp %s %s/a && printf 'second\\n' > %s/nested/b" % (out.path, ctx.file.src.path, out.path, out.path)
+            if ctx.attr.extra:
+                command += " && printf 'extra\\n' > %s/extra" % out.path
+            ctx.actions.run_shell(inputs = [ctx.file.src], outputs = [out], command = command)
+            return DefaultInfo(files = depset([out]))
+        tree = rule(implementation = _impl, attrs = {
+            "src": attr.label(allow_single_file = True),
+            "extra": attr.bool(),
+        })
+        """);
+    writeTreeLifecycleBuild(/* extra= */ false);
+    for (String label : new String[] {early, disabledLate, enabledLate, changedLate}) {
+      String pkg = label.substring(2, label.indexOf(':'));
+      String name = label.substring(label.indexOf(':') + 1);
+      write(
+          pkg + "/BUILD",
+          "genrule(name='"
+              + name
+              + "', srcs=['"
+              + producer
+              + "'], outs=['"
+              + name
+              + ".txt'], cmd='cat $(location "
+              + producer
+              + ")/a $(location "
+              + producer
+              + ")/nested/b > $@; if [ -f $(location "
+              + producer
+              + ")/extra ]; then cat $(location "
+              + producer
+              + ")/extra >> $@; fi')");
+    }
+    AtomicInteger phase = new AtomicInteger(1);
+    AtomicReference<ActionLookupData> producerKey = new AtomicReference<>();
+    AtomicReference<Artifact> treeKey = new AtomicReference<>();
+    AtomicReference<TreeEviction> initial = new AtomicReference<>();
+    AtomicReference<TreeEviction> replacement = new AtomicReference<>();
+    AtomicReference<TreeProjection> firstProjection = new AtomicReference<>();
+    AtomicReference<TreeProjection> replacementProjection = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicInteger producerSpawns = new AtomicInteger();
+    var consumed = new ConcurrentHashMap<String, TreeFingerprint>();
+    var consumerSpawns = new ConcurrentHashMap<String, AtomicInteger>();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void completed(ActionCompletionEvent event) {
+            if (event.getActionLookupData().getLabel() != null
+                && event.getActionLookupData().getLabel().toString().equals(producer)
+                && event.getOutputMetadataStore() != null) {
+              producerKey.set(event.getActionLookupData());
+            }
+          }
+
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            try {
+              for (ActionInput output : event.getSpawn().getOutputFiles()) {
+                if (output instanceof Artifact artifact
+                    && output.getExecPathString().endsWith(suffix)) {
+                  // Only the existing ARTIFACT graph key escapes this callback, never its metadata.
+                  treeKey.set(artifact);
+                  assertThat(event.getSpawnResult().isCacheHit()).isFalse();
+                  producerSpawns.incrementAndGet();
+                }
+              }
+              var owner = event.getActionMetadata().getOwner();
+              if (owner != null
+                  && owner.getLabel() != null
+                  && owner.getLabel().toString().startsWith("//tree_lifecycle/roots/")) {
+                String label = owner.getLabel().toString();
+                consumerSpawns
+                    .computeIfAbsent(label, unused -> new AtomicInteger())
+                    .incrementAndGet();
+                for (ActionInput input : event.getSpawn().getInputFiles().flatten()) {
+                  if (input instanceof Artifact artifact
+                      && input.getExecPathString().endsWith(suffix)) {
+                    consumed.put(
+                        label,
+                        TreeFingerprint.of(
+                            artifact,
+                            checkNotNull(event.getInputMetadataProvider().getTreeMetadata(input))));
+                  }
+                }
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+
+          @Subscribe
+          public void progress(ProgressEvent event) {
+            if (!event.event().equals("target_completed") || !event.subject().equals(early)) {
+              return;
+            }
+            try {
+              if (phase.get() == 1) {
+                firstProjection.set(treeProjection(checkNotNull(treeKey.get())));
+                initial.set(evictTree(checkNotNull(producerKey.get())));
+              } else if (phase.get() == 4) {
+                replacementProjection.set(treeProjection(checkNotNull(treeKey.get())));
+                replacement.set(evictTree(checkNotNull(producerKey.get())));
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+        });
+
+    buildTarget(early);
+    assertNoTreeCallbackFailure(failure);
+    TreeEviction old = checkNotNull(initial.get());
+    TreeProjection oldProjection = checkNotNull(firstProjection.get());
+    assertThat(consumed.get(early)).isEqualTo(old.observation().fingerprint());
+    assertThat(producerSpawns.get()).isEqualTo(1);
+
+    evictTreeAgainIfResident(old.handle());
+    long beforeDisabled = old.pager().snapshot().deserializations();
+    phase.set(2);
+    addOptions("--noexperimental_skywalker_page_action_values");
+    buildTarget(disabledLate);
+    assertNoTreeCallbackFailure(failure);
+    assertSameTreeProjection(oldProjection, treeProjection(checkNotNull(treeKey.get())));
+    assertThat(old.pager().snapshot().deserializations()).isGreaterThan(beforeDisabled);
+    assertThat(consumed.get(disabledLate)).isEqualTo(old.observation().fingerprint());
+    assertThat(producerSpawns.get()).isEqualTo(1);
+
+    evictTreeAgainIfResident(old.handle());
+    long beforeEnabled = old.pager().snapshot().deserializations();
+    phase.set(3);
+    addOptions("--experimental_skywalker_page_action_values");
+    buildTarget(enabledLate);
+    assertNoTreeCallbackFailure(failure);
+    assertSameTreeProjection(oldProjection, treeProjection(checkNotNull(treeKey.get())));
+    assertThat(old.pager().snapshot().deserializations()).isGreaterThan(beforeEnabled);
+    assertThat(consumed.get(enabledLate)).isEqualTo(old.observation().fingerprint());
+    assertThat(producerSpawns.get()).isEqualTo(1);
+    for (String label : new String[] {early, disabledLate, enabledLate}) {
+      assertThat(
+              FileSystemUtils.readContentAsLatin1(
+                  Iterables.getOnlyElement(getArtifacts(label)).getPath()))
+          .isEqualTo("first\nsecond\n");
+    }
+
+    evictTreeAgainIfResident(old.handle());
+    write("tree_lifecycle/shared/source.txt", "changed-first");
+    writeTreeLifecycleBuild(/* extra= */ true);
+    phase.set(4);
+    buildTarget(early);
+    assertNoTreeCallbackFailure(failure);
+    TreeEviction changed = checkNotNull(replacement.get());
+    TreeProjection changedProjection = checkNotNull(replacementProjection.get());
+    assertThat(changed.handle()).isNotSameInstanceAs(old.handle());
+    assertThat(changed.handle().key()).isEqualTo(old.handle().key());
+    assertThat(changed.handle().generation()).isGreaterThan(old.handle().generation());
+    assertThat(changedProjection.reference()).isNotSameInstanceAs(oldProjection.reference());
+    assertThat(changedProjection.version()).isNotEqualTo(oldProjection.version());
+    assertThat(changed.version()).isNotEqualTo(old.version());
+    assertThat(changed.observation().fingerprint().digest())
+        .isNotEqualTo(old.observation().fingerprint().digest());
+    assertThat(changed.observation().fingerprint().children()).hasSize(3);
+    assertThat(changed.observation().value().get()).isNull();
+    assertThat(changed.observation().tree().get()).isNull();
+    assertThat(changed.observation().childMap().get()).isNull();
+    assertThat(producerSpawns.get()).isEqualTo(2);
+
+    // Invalidation may inspect the old generation. Start the final native demand with both
+    // generations cold, and with automatic eviction disabled so a stale hydration stays visible.
+    evictTreeAgainIfResident(old.handle());
+    evictTreeAgainIfResident(changed.handle());
+    assertThat(changed.pager().snapshot().encodedResidentTargetBytes()).isEqualTo(Long.MAX_VALUE);
+    long beforeChangedLate = changed.pager().snapshot().deserializations();
+    phase.set(5);
+    buildTarget(changedLate);
+    assertNoTreeCallbackFailure(failure);
+    assertSameTreeProjection(changedProjection, treeProjection(checkNotNull(treeKey.get())));
+    assertThat(changed.pager().snapshot().deserializations()).isGreaterThan(beforeChangedLate);
+    assertThat(old.handle().isResident()).isFalse();
+    assertThat(consumed.get(changedLate)).isEqualTo(changed.observation().fingerprint());
+    assertThat(producerSpawns.get()).isEqualTo(2);
+    assertThat(consumerSpawns.get(early).get()).isEqualTo(2);
+    for (String label : new String[] {disabledLate, enabledLate, changedLate}) {
+      assertThat(consumerSpawns.get(label).get()).isEqualTo(1);
+    }
+    for (String label : new String[] {early, changedLate}) {
+      assertThat(
+              FileSystemUtils.readContentAsLatin1(
+                  Iterables.getOnlyElement(getArtifacts(label)).getPath()))
+          .isEqualTo("changed-first\nsecond\nextra\n");
+    }
+  }
+
+  private void writeTreeLifecycleBuild(boolean extra) throws Exception {
+    write(
+        "tree_lifecycle/shared/BUILD",
+        "load(':tree.bzl', 'tree')",
+        "package(default_visibility=['//visibility:public'])",
+        "tree(name='producer', src='source.txt', extra=" + (extra ? "True" : "False") + ")");
+  }
+
+  private TreeProjection treeProjection(Artifact key) throws Exception {
+    NodeEntry entry =
+        checkNotNull(
+            getSkyframeExecutor().getEvaluator().getExistingEntryAtCurrentlyEvaluatingVersion(key));
+    assertThat(entry.isDone()).isTrue();
+    var raw = ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+    assertThat(raw).isInstanceOf(SkyValueReference.class);
+    return new TreeProjection(entry, entry.getVersion(), (SkyValueReference) raw);
+  }
+
+  private static void assertSameTreeProjection(TreeProjection expected, TreeProjection actual) {
+    assertThat(actual.entry()).isSameInstanceAs(expected.entry());
+    assertThat(actual.version()).isEqualTo(expected.version());
+    assertThat(actual.reference()).isSameInstanceAs(expected.reference());
+  }
+
+  private static void evictTreeAgainIfResident(Handle handle) {
+    if (handle.isResident()) {
+      var observation = observeTreeWithoutRetainingPayload(handle);
+      assertThat(handle.tryEvict()).isTrue();
+      GcFinalization.awaitClear(observation.value());
+      GcFinalization.awaitClear(observation.tree());
+      GcFinalization.awaitClear(observation.childMap());
+    }
+    assertThat(handle.isResident()).isFalse();
+  }
+
+  private static void assertNoTreeCallbackFailure(AtomicReference<Throwable> failure) {
+    if (failure.get() != null) {
+      throw new AssertionError("Native tree lifecycle callback failed", failure.get());
+    }
   }
 
   @Test(timeout = 120000)

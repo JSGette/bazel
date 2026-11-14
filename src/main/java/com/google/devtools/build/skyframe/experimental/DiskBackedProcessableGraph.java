@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.skyframe;
 
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -36,24 +37,33 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.AbstractCollection;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
  * Experimental disk-authoritative completed-node metadata backend for native evaluator tests.
  *
- * <p>This is deliberately not wired into Bazel's {@link InMemoryMemoizingEvaluator}. It delegates
- * the active node state machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no
- * strong resident delegate or key index. A bounded weak registry preserves identity of escaped
- * wrappers. SQLite transactions replace an entire checksummed completed record, including ordered
- * dependency groups and reverse dependencies. A deleted incarnation can never modify its
- * replacement. Schema, codec identity and an exclusive clean-close marker are validated before
- * reopening; no unclean shutdown recovery is attempted.
+ * <p>No production graph factory selects this backend. Tests inject its {@link InMemoryGraph}
+ * facade into the native {@link InMemoryMemoizingEvaluator}. It delegates the active node state
+ * machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no strong resident delegate or
+ * key index. A bounded weak registry preserves identity of escaped wrappers. SQLite transactions
+ * replace an entire checksummed completed record, including ordered dependency groups and reverse
+ * dependencies. A deleted incarnation can never modify its replacement. Schema, codec identity and
+ * an exclusive clean-close marker are validated before reopening; no unclean shutdown recovery is
+ * attempted.
  *
  * <p>The reservation ledger bounds encoded records, fixed active slots, and live wrapper slots. It
  * is NOT an exact Java heap bound: native active state, returned collections, codec expansion, and
@@ -63,7 +73,7 @@ import javax.annotation.Nullable;
  * arbitrary native value codecs, pooled key/label interning, and production enumeration are not
  * supported. These limitations must not be presented as a completed M1 memory gate.
  */
-public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoCloseable {
+public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoCloseable {
   /**
    * Exact, deterministic encodings; decoders must preserve the supported slice's identity rules.
    */
@@ -134,7 +144,10 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
   private static final int ACTIVE = 2;
   private static final int DIRTY = 3;
   private static final int FORMAT = 1;
-  private static final int SCHEMA = 2;
+  private static final int SCHEMA = 3;
+  private static final int HAS_VALUE = 1;
+  private static final int HAS_ERROR = 2;
+  private static final Object NATIVE_OPERATION = new Object();
   private static final long WRAPPER_BYTES = 512;
   private final Codec codec;
   private final Limits limits;
@@ -162,7 +175,8 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
     }
   }
 
-  private record Row(long id, int state, @Nullable String dirtyType, @Nullable byte[] data) {}
+  private record Row(
+      long id, int state, @Nullable String dirtyType, int flags, @Nullable byte[] data) {}
 
   /** The only imported native state is a complete, consolidated DONE record. */
   private static final class NativeEntry extends IncrementalInMemoryNodeEntry {
@@ -212,7 +226,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
         statement.execute(
             "CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 + " key BLOB NOT NULL UNIQUE, state INTEGER NOT NULL, dirty_type TEXT, data BLOB,"
-                + " checksum BLOB)");
+                + " checksum BLOB, flags INTEGER NOT NULL DEFAULT 0)");
         statement.execute(
             "CREATE TABLE IF NOT EXISTS graph_metadata (singleton INTEGER PRIMARY KEY"
                 + " CHECK(singleton=1), schema_version INTEGER NOT NULL, codec_id TEXT NOT NULL,"
@@ -365,7 +379,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
         (NodeEntry)
             Proxy.newProxyInstance(
                 NodeEntry.class.getClassLoader(),
-                new Class<?>[] {NodeEntry.class},
+                new Class<?>[] {InMemoryNodeEntry.class},
                 (proxy, method, arguments) -> {
                   if (method.getDeclaringClass() == Object.class) {
                     return switch (method.getName()) {
@@ -375,7 +389,11 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
                       default -> throw new AssertionError(method);
                     };
                   }
-                  return invoke(id, key, method, arguments);
+                  return switch (method.getName()) {
+                    case "getKey" -> key;
+                    case "keepsEdges" -> true;
+                    default -> invoke(id, key, method, arguments);
+                  };
                 });
     wrappers.put(id, new WrapperReference(created, wrapperQueue, id, charge));
     return created;
@@ -434,6 +452,262 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
   }
 
   @Override
+  public InMemoryNodeEntry getIfPresent(SkyKey key) {
+    return (InMemoryNodeEntry) get(null, Reason.OTHER, key);
+  }
+
+  @Override
+  public synchronized int valuesSize() {
+    checkOpen();
+    try {
+      return Math.toIntExact(count("1"));
+    } catch (SQLException e) {
+      throw failure(e);
+    }
+  }
+
+  private static String selection(boolean doneOnly) {
+    // Match InMemoryGraphImpl: a done node with a non-null value is included even if it also has
+    // error metadata. Error-only entries are absent. No decoder is required to inspect this flag.
+    return doneOnly ? "state=" + DONE + " AND (flags & " + HAS_VALUE + ") != 0" : "1";
+  }
+
+  private synchronized int viewSize(boolean doneOnly) {
+    checkOpen();
+    try {
+      return Math.toIntExact(count(selection(doneOnly)));
+    } catch (SQLException e) {
+      throw failure(e);
+    }
+  }
+
+  private synchronized boolean containsKey(Object candidate, boolean doneOnly) {
+    if (!(candidate instanceof SkyKey key)) {
+      return false;
+    }
+    checkOpen();
+    try (PreparedStatement statement =
+        database.prepareStatement("SELECT 1 FROM nodes WHERE key=? AND " + selection(doneOnly))) {
+      statement.setBytes(1, keyBytes(key));
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    } catch (SQLException | IOException e) {
+      throw failure(e);
+    }
+  }
+
+  private synchronized Iterator<InMemoryNodeEntry> nodeIterator(boolean doneOnly) {
+    checkOpen();
+    long fence;
+    try (Statement statement = database.createStatement();
+        ResultSet rows = statement.executeQuery("SELECT coalesce(max(id),0) FROM nodes")) {
+      rows.next();
+      fence = rows.getLong(1);
+    } catch (SQLException e) {
+      throw failure(e);
+    }
+    return new Iterator<>() {
+      private long after;
+      @Nullable private InMemoryNodeEntry ready;
+      private boolean finished;
+
+      @Override
+      public boolean hasNext() {
+        synchronized (DiskBackedProcessableGraph.this) {
+          checkOpen();
+          if (ready != null) {
+            return true;
+          }
+          if (finished) {
+            return false;
+          }
+          // A keyset page of one keeps a single charged wrapper buffered. There is no retained
+          // JDBC cursor, all-key list, or per-completed-node descriptor. The ID fence gives a
+          // finite weakly consistent traversal even if other threads append new incarnations.
+          try (PreparedStatement statement =
+              database.prepareStatement(
+                  "SELECT id,length(key),key FROM nodes WHERE id>? AND id<=? AND "
+                      + selection(doneOnly)
+                      + " ORDER BY id LIMIT 1")) {
+            statement.setLong(1, after);
+            statement.setLong(2, fence);
+            try (ResultSet rows = statement.executeQuery()) {
+              if (!rows.next()) {
+                finished = true;
+                return false;
+              }
+              long nextId = rows.getLong(1);
+              if (rows.getLong(2) > limits.maxKeyBytes()) {
+                throw new IOException("Stored graph key exceeds configured limit");
+              }
+              byte[] encoded = rows.getBytes(3);
+              SkyKey key = codec.decodeKey(encoded);
+              ready = (InMemoryNodeEntry) wrapper(nextId, key, encoded.length);
+              // Capacity rejection must not consume this row. A caller may release an earlier
+              // escaped wrapper and retry the same iterator without silently skipping a node.
+              after = nextId;
+              return true;
+            }
+          } catch (SQLException | IOException e) {
+            throw failure(e);
+          }
+        }
+      }
+
+      @Override
+      public InMemoryNodeEntry next() {
+        synchronized (DiskBackedProcessableGraph.this) {
+          if (!hasNext()) {
+            throw new NoSuchElementException();
+          }
+          InMemoryNodeEntry result = ready;
+          ready = null;
+          return result;
+        }
+      }
+    };
+  }
+
+  @Override
+  public Map<SkyKey, SkyValue> getValues() {
+    return valueView(false);
+  }
+
+  @Override
+  public Map<SkyKey, SkyValue> getDoneValues() {
+    return valueView(true);
+  }
+
+  private Map<SkyKey, SkyValue> valueView(boolean doneOnly) {
+    return Collections.unmodifiableMap(
+        new AbstractMap<>() {
+          @Override
+          public int size() {
+            return viewSize(doneOnly);
+          }
+
+          @Override
+          public boolean containsKey(Object key) {
+            return DiskBackedProcessableGraph.this.containsKey(key, doneOnly);
+          }
+
+          @Override
+          public SkyValue get(Object key) {
+            if (!(key instanceof SkyKey skyKey) || !containsKey(skyKey)) {
+              return null;
+            }
+            InMemoryNodeEntry entry = getIfPresent(skyKey);
+            if (entry == null || (doneOnly && !entry.isDone())) {
+              return null;
+            }
+            return entry.toValue();
+          }
+
+          @Override
+          public Set<SkyKey> keySet() {
+            return new AbstractSet<>() {
+              @Override
+              public Iterator<SkyKey> iterator() {
+                Iterator<InMemoryNodeEntry> entries = nodeIterator(doneOnly);
+                return new Iterator<>() {
+                  @Override
+                  public boolean hasNext() {
+                    return entries.hasNext();
+                  }
+
+                  @Override
+                  public SkyKey next() {
+                    return entries.next().getKey();
+                  }
+                };
+              }
+
+              @Override
+              public int size() {
+                return viewSize(doneOnly);
+              }
+
+              @Override
+              public boolean contains(Object key) {
+                return DiskBackedProcessableGraph.this.containsKey(key, doneOnly);
+              }
+            };
+          }
+
+          @Override
+          public Set<Map.Entry<SkyKey, SkyValue>> entrySet() {
+            return new AbstractSet<>() {
+              @Override
+              public Iterator<Map.Entry<SkyKey, SkyValue>> iterator() {
+                Iterator<InMemoryNodeEntry> entries = nodeIterator(doneOnly);
+                return new Iterator<>() {
+                  @Override
+                  public boolean hasNext() {
+                    return entries.hasNext();
+                  }
+
+                  @Override
+                  public Map.Entry<SkyKey, SkyValue> next() {
+                    InMemoryNodeEntry entry = entries.next();
+                    return new SimpleImmutableEntry<>(entry.getKey(), entry.toValue());
+                  }
+                };
+              }
+
+              @Override
+              public int size() {
+                return viewSize(doneOnly);
+              }
+            };
+          }
+        });
+  }
+
+  @Override
+  public Collection<InMemoryNodeEntry> getAllNodeEntries() {
+    return Collections.unmodifiableCollection(
+        new AbstractCollection<>() {
+          @Override
+          public Iterator<InMemoryNodeEntry> iterator() {
+            return nodeIterator(false);
+          }
+
+          @Override
+          public int size() {
+            return valuesSize();
+          }
+        });
+  }
+
+  @Override
+  public void parallelForEach(Consumer<InMemoryNodeEntry> consumer) {
+    // The interface permits sequential callbacks. Never hold the SQL monitor while invoking one.
+    for (InMemoryNodeEntry entry : getAllNodeEntries()) {
+      consumer.accept(entry);
+    }
+  }
+
+  @Override
+  public synchronized void removeIfDone(SkyKey key) {
+    checkOpen();
+    try (PreparedStatement statement =
+        database.prepareStatement("DELETE FROM nodes WHERE key=? AND state=?")) {
+      statement.setBytes(1, keyBytes(key));
+      statement.setInt(2, DONE);
+      statement.executeUpdate();
+    } catch (SQLException | IOException e) {
+      throw failure(e);
+    }
+  }
+
+  @Override
+  public void cleanupInterningPools() {
+    // This experimental graph never installs a global SkyKey or Label pool. Its test-injected
+    // memoizing evaluator must explicitly use usePooledInterning=false as well.
+  }
+
+  @Override
   public synchronized void remove(SkyKey key) {
     checkOpen();
     try {
@@ -460,8 +734,8 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
   private Row row(long id) throws SQLException, IOException {
     try (PreparedStatement statement =
         database.prepareStatement(
-            "SELECT state,dirty_type,length(data),data,checksum,length(key),key FROM nodes WHERE"
-                + " id=?")) {
+            "SELECT state,dirty_type,length(data),data,checksum,length(key),key,flags FROM nodes"
+                + " WHERE id=?")) {
       statement.setLong(1, id);
       try (ResultSet rows = statement.executeQuery()) {
         if (!rows.next()) {
@@ -472,6 +746,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
         }
         int state = rows.getInt(1);
         String dirtyType = rows.getString(2);
+        int flags = rows.getInt(8);
         byte[] data = rows.getBytes(4);
         byte[] checksum = rows.getBytes(5);
         if (data == null) {
@@ -480,15 +755,16 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
           }
         } else if (checksum == null
             || !MessageDigest.isEqual(
-                checksum, digest(id, state, dirtyType, rows.getBytes(7), data))) {
+                checksum, digest(id, state, dirtyType, flags, rows.getBytes(7), data))) {
           throw new IOException("Completed graph record checksum mismatch");
         }
-        return new Row(id, state, dirtyType, data);
+        return new Row(id, state, dirtyType, flags, data);
       }
     }
   }
 
-  private void store(long id, int state, @Nullable String dirtyType, @Nullable byte[] data)
+  private void store(
+      long id, int state, @Nullable String dirtyType, int flags, @Nullable byte[] data)
       throws SQLException {
     // One row contains all completed metadata, so each auto-commit update is one atomic
     // transaction.
@@ -507,12 +783,13 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
     }
     try (PreparedStatement statement =
         database.prepareStatement(
-            "UPDATE nodes SET state=?,dirty_type=?,data=?,checksum=? WHERE id=?")) {
+            "UPDATE nodes SET state=?,dirty_type=?,data=?,checksum=?,flags=? WHERE id=?")) {
       statement.setInt(1, state);
       statement.setString(2, dirtyType);
       statement.setBytes(3, data);
-      statement.setBytes(4, data == null ? null : digest(id, state, dirtyType, key, data));
-      statement.setLong(5, id);
+      statement.setBytes(4, data == null ? null : digest(id, state, dirtyType, flags, key, data));
+      statement.setInt(5, flags);
+      statement.setLong(6, id);
       if (statement.executeUpdate() != 1) {
         throw new StaleEntryException(id);
       }
@@ -520,11 +797,15 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
   }
 
   private static byte[] digest(
-      long id, int state, @Nullable String dirtyType, byte[] key, byte[] data) {
+      long id, int state, @Nullable String dirtyType, int flags, byte[] key, byte[] data) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       digest.update(
-          ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(id).putInt(state).array());
+          ByteBuffer.allocate(Long.BYTES + 2 * Integer.BYTES)
+              .putLong(id)
+              .putInt(state)
+              .putInt(flags)
+              .array());
       digestField(
           digest, dirtyType == null ? new byte[0] : dirtyType.getBytes(StandardCharsets.UTF_8));
       digestField(digest, key);
@@ -552,6 +833,10 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
       Row row = row(id);
       NativeEntry entry = active.get(id);
       if (entry == null) {
+        Object metadataResult = metadataOperation(row, method.getName(), arguments);
+        if (metadataResult != NATIVE_OPERATION) {
+          return metadataResult;
+        }
         // Reserve before decoding, even when this call will only inspect a DONE record.
         reserve(activeCharge());
         acquiredActive = true;
@@ -578,7 +863,11 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
       if (entry.isDone()) {
         if (row.state() != DONE || changesDoneRecord(method.getName(), arguments)) {
           byte[] encoded = encode(entry);
-          store(id, DONE, null, encoded);
+          SkyValue completed = entry.getValueMaybeWithMetadataNonBlocking();
+          int flags =
+              (ValueWithMetadata.justValue(completed) == null ? 0 : HAS_VALUE)
+                  | (ValueWithMetadata.getMaybeErrorInfo(completed) == null ? 0 : HAS_ERROR);
+          store(id, DONE, null, flags, encoded);
           recordsWritten++;
         }
         if (active.remove(id) != null) {
@@ -595,7 +884,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
         if (requested == NodeEntry.DirtyType.REWIND && row.state() == DONE) {
           kind = requested.name();
         }
-        store(id, DIRTY, kind, row.data());
+        store(id, DIRTY, kind, row.flags(), row.data());
       } else if (row.state() == DIRTY && isIdleRead(method.getName())) {
         // The immutable old record and dirty flag already contain the complete idle state.
       } else {
@@ -603,7 +892,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
           active.put(id, entry);
           acquiredActive = false; // Transfer reservation to the registry.
         }
-        store(id, ACTIVE, row.dirtyType(), row.data());
+        store(id, ACTIVE, row.dirtyType(), row.flags(), row.data());
       }
       return result;
     } catch (SQLException | IOException e) {
@@ -635,6 +924,175 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
     };
   }
 
+  /** Closed-form operations on persisted DONE/unscheduled DIRTY metadata never decode a payload. */
+  private Object metadataOperation(Row row, String method, Object[] arguments)
+      throws IOException, SQLException {
+    if (row.state() == ACTIVE) {
+      return NATIVE_OPERATION;
+    }
+    switch (method) {
+      case "isDone":
+        return row.state() == DONE;
+      case "isDirty":
+        return row.state() != DONE;
+      case "isChanged":
+        return row.state() == DIRTY && !NodeEntry.DirtyType.DIRTY.name().equals(row.dirtyType());
+      case "getLifecycleState":
+        return lifecycle(row);
+      case "getMaxTransitiveSourceVersion":
+        return null; // IncrementalInMemoryNodeEntry uses graph versions in this backend.
+      case "getVersion":
+        if (row.data() == null) {
+          return Version.minimal();
+        }
+        try (DataInputStream input = recordInput(row.data())) {
+          return codec.decodeVersion(readField(input));
+        }
+      case "getValueMaybeWithMetadata", "getValueMaybeWithMetadataNonBlocking":
+        if (row.state() != DONE) {
+          return null;
+        }
+        break;
+      case "getErrorInfo":
+        if (row.state() == DONE && (row.flags() & HAS_ERROR) == 0) {
+          return null;
+        }
+        break;
+      case "getDirectDeps":
+        if (row.state() == DONE) {
+          return edges(row.data()).deps().getAllElementsAsIterable();
+        }
+        break;
+      case "getCompressedDirectDepsForDoneEntry":
+        if (row.state() == DONE) {
+          return edges(row.data()).deps().compress();
+        }
+        break;
+      case "hasAtLeastOneDep":
+        if (row.state() == DONE) {
+          return !edges(row.data()).deps().isEmpty();
+        }
+        break;
+      case "noDepsLastBuild":
+        if (row.state() == DIRTY) {
+          return edges(row.data()).deps().isEmpty();
+        }
+        break;
+      case "getReverseDepsForDoneEntry":
+        if (row.state() == DONE) {
+          return edges(row.data()).reverse();
+        }
+        break;
+      case "getAllReverseDepsForNodeBeingDeleted":
+        return row.data() == null ? List.of() : edges(row.data()).reverse();
+      case "getAllDirectDepsForIncompleteNode":
+        if (row.state() != DONE) {
+          return row.data() == null
+              ? ImmutableSet.of()
+              : ImmutableSet.copyOf(edges(row.data()).deps().getAllElementsAsIterable());
+        }
+        break;
+      case "markDirty":
+        NodeEntry.DirtyType requested = (NodeEntry.DirtyType) arguments[0];
+        if (row.state() == DONE) {
+          if (requested == NodeEntry.DirtyType.REWIND && (row.flags() & HAS_ERROR) != 0) {
+            return NATIVE_OPERATION; // Preserve native error-specific rewind reporting.
+          }
+          Edges previous = edges(row.data());
+          if (requested == NodeEntry.DirtyType.DIRTY && previous.deps().isEmpty()) {
+            throw new IllegalStateException("A dependency-free node cannot be marked DIRTY");
+          }
+          store(row.id(), DIRTY, requested.name(), row.flags(), row.data());
+          return requested == NodeEntry.DirtyType.REWIND
+              ? NodeEntry.MarkedDirtyResult.forRewinding()
+              : NodeEntry.MarkedDirtyResult.withReverseDeps(previous.reverse());
+        }
+        if (row.state() == DIRTY) {
+          boolean changed = !NodeEntry.DirtyType.DIRTY.name().equals(row.dirtyType());
+          if (requested == NodeEntry.DirtyType.CHANGE) {
+            if (changed) {
+              throw new IllegalStateException("Cannot mark node changed twice");
+            }
+            store(row.id(), DIRTY, requested.name(), row.flags(), row.data());
+          } else if (requested == NodeEntry.DirtyType.DIRTY && !changed) {
+            throw new IllegalStateException("Cannot mark node dirty twice");
+          }
+          return null;
+        }
+        break;
+      case "tryPromoteDirtyToChanged":
+        NodeEntry.LifecycleState state = lifecycle(row);
+        if (state == NodeEntry.LifecycleState.CHECK_DEPENDENCIES) {
+          store(row.id(), DIRTY, NodeEntry.DirtyType.CHANGE.name(), row.flags(), row.data());
+        }
+        return state;
+      default:
+        break;
+    }
+    return NATIVE_OPERATION;
+  }
+
+  private static NodeEntry.LifecycleState lifecycle(Row row) {
+    return switch (row.state()) {
+      case DONE -> NodeEntry.LifecycleState.DONE;
+      case NEW -> NodeEntry.LifecycleState.NOT_YET_EVALUATING;
+      case DIRTY ->
+          NodeEntry.DirtyType.DIRTY.name().equals(row.dirtyType())
+              ? NodeEntry.LifecycleState.CHECK_DEPENDENCIES
+              : NodeEntry.LifecycleState.NEEDS_REBUILDING;
+      default -> throw new IllegalStateException("Active lifecycle belongs to its native delegate");
+    };
+  }
+
+  private record Edges(GroupedDeps deps, List<SkyKey> reverse) {}
+
+  private DataInputStream recordInput(byte[] bytes) throws IOException {
+    DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes));
+    if (input.readInt() != FORMAT) {
+      throw new IOException("Unknown graph record format");
+    }
+    return input;
+  }
+
+  private static void skipField(DataInputStream input) throws IOException {
+    int length = input.readInt();
+    if (length < 0 || length > input.available()) {
+      throw new IOException("Invalid graph record field length");
+    }
+    input.skipNBytes(length);
+  }
+
+  private Edges edges(byte[] bytes) throws IOException {
+    try (DataInputStream input = recordInput(bytes)) {
+      skipField(input); // last changed version
+      skipField(input); // last evaluated version
+      skipField(input); // opaque value and event/error metadata, deliberately not decoded
+      return readEdges(input);
+    }
+  }
+
+  private Edges readEdges(DataInputStream input) throws IOException {
+    GroupedDeps deps = new GroupedDeps();
+    int groups = readCount(input);
+    for (int group = 0; group < groups; group++) {
+      int size = readCount(input);
+      List<SkyKey> keys = new ArrayList<>(size);
+      for (int i = 0; i < size; i++) {
+        keys.add(codec.decodeKey(readField(input)));
+      }
+      deps.appendGroup(keys);
+    }
+    int count = readCount(input);
+    List<SkyKey> reverse = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      reverse.add(codec.decodeKey(readField(input)));
+    }
+    if (input.available() != 0) {
+      throw new IOException("Trailing graph record data");
+    }
+    return new Edges(deps, reverse);
+  }
+
   private static boolean isIdleRead(String method) {
     return switch (method) {
       case "isDone",
@@ -643,6 +1101,7 @@ public final class DiskBackedProcessableGraph implements ProcessableGraph, AutoC
           "getVersion",
           "getLifecycleState",
           "toValue",
+          "toValueNonBlocking",
           "getErrorInfo",
           "getMaxTransitiveSourceVersion",
           "getValueMaybeWithMetadataNonBlocking" ->

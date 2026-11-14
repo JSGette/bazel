@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import javax.annotation.Nullable;
 import net.starlark.java.eval.StarlarkInt;
 import net.starlark.java.syntax.Location;
 
@@ -52,6 +53,21 @@ public final class NativePackageSerializer implements PackageSerializerInterface
       classes.put(name, ruleClass);
     }
     nativeClasses = classes.buildOrThrow();
+  }
+
+  /**
+   * Returns the exact strict-serializer rejection reason, or null for an eligible completed
+   * package. This reads frozen state only; it does not serialize, mutate the package, or invoke
+   * BUILD, attribute defaults, output functions, or arbitrary callbacks.
+   */
+  @Nullable
+  public String unsupportedReason(Package pkg) {
+    try {
+      validatePackage(pkg);
+      return null;
+    } catch (SerializationException failure) {
+      return failure.getMessage();
+    }
   }
 
   @Override

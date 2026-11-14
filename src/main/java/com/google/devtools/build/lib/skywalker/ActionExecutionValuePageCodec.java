@@ -5,13 +5,17 @@ package com.google.devtools.build.lib.skywalker;
 import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.ArtifactSerializationContext;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
+import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
+import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
@@ -45,7 +49,7 @@ final class ActionExecutionValuePageCodec {
             .computeChecksum(true)
             .build();
     identity =
-        "action-execution-local-files-v1:" + HexFormat.of().formatHex(registry.getChecksum());
+        "action-execution-local-files-trees-v2:" + HexFormat.of().formatHex(registry.getChecksum());
   }
 
   String identity() {
@@ -55,13 +59,10 @@ final class ActionExecutionValuePageCodec {
   /** A reason, rather than an unsafe generic serialization fallback, for unsupported values. */
   @Nullable
   String unsupportedReason(ActionLookupData key, ActionExecutionValue value) {
-    if (!value.getAllTreeArtifactValues().isEmpty()) {
-      return "tree outputs";
-    }
     if (value.getRichArtifactData() != null || !value.getDiscoveredModules().isEmpty()) {
       return "rich data or discovered modules";
     }
-    if (value.getAllFileValues().isEmpty()) {
+    if (value.getAllFileValues().isEmpty() && value.getAllTreeArtifactValues().isEmpty()) {
       return "no ordinary outputs";
     }
     for (var entry : value.getAllFileValues().entrySet()) {
@@ -83,7 +84,69 @@ final class ActionExecutionValuePageCodec {
         return "invalid regular output metadata";
       }
     }
+    for (var entry : value.getAllTreeArtifactValues().entrySet()) {
+      if (key.getActionLookupKey().functionName().equals(SkyFunctions.ACTION_TEMPLATE_EXPANSION)) {
+        return "action-template tree outputs";
+      }
+      if (!(entry.getKey() instanceof TreeArtifact parent) || parent.isSubTreeArtifact()) {
+        return "nonordinary or subtree output";
+      }
+      if (!parent.hasGeneratingActionKey() || !parent.getGeneratingActionKey().equals(key)) {
+        return "tree output belongs to another action key";
+      }
+      if (parent.getPath().getFileSystem() != fileSystem) {
+        return "tree output belongs to another filesystem";
+      }
+      TreeArtifactValue tree = entry.getValue();
+      // The native generated deserialized subclass is package-private. Accept that exact class,
+      // not arbitrary subclasses/markers with additional semantics the native codec cannot prove.
+      if (tree.getClass() != TreeArtifactValue.class
+          && !tree.getClass()
+              .getName()
+              .equals(TreeArtifactValue.class.getName() + "_AutoCodec$Deserialized")) {
+        return "unknown or missing tree metadata";
+      }
+      if (tree.isEntirelyRemote() || tree.getResolvedPath().isPresent()) {
+        return "remote or resolved-path tree metadata";
+      }
+      long childBytes = 0;
+      for (var child : tree.getChildValues().entrySet()) {
+        if (child.getKey().getParent() != parent
+            || !child.getKey().isChildOfDeclaredDirectory()
+            || !child.getKey().getGeneratingActionKey().equals(key)) {
+          return "tree child parent or generating action mismatch";
+        }
+        if (!isLocalRegularMetadata(child.getValue())) {
+          return "nonlocal or nonregular tree child metadata";
+        }
+        if (child.getValue().getSize() > Long.MAX_VALUE - childBytes) {
+          return "invalid tree child byte total";
+        }
+        childBytes += child.getValue().getSize();
+      }
+      if (tree.getTotalChildBytes() != childBytes) {
+        return "invalid tree child byte total";
+      }
+      if (tree.getArchivedRepresentation().isPresent()) {
+        var archive = tree.getArchivedRepresentation().orElseThrow();
+        if (archive.archivedTreeFileArtifact().getParent() != parent
+            || !archive
+                .archivedTreeFileArtifact()
+                .equals(ArchivedTreeArtifact.createForTree(parent))) {
+          return "nondefault or mismatched tree archive";
+        }
+        if (!isLocalRegularMetadata(archive.archivedFileValue())) {
+          return "nonlocal or nonregular archive metadata";
+        }
+      }
+    }
     return null;
+  }
+
+  private static boolean isLocalRegularMetadata(FileArtifactValue metadata) {
+    return metadata.getClass() == REGULAR_METADATA_CLASS
+        && metadata.getDigest() != null
+        && metadata.getSize() >= 0;
   }
 
   byte[] encode(ActionLookupData key, ActionExecutionValue value, int maximumBytes)

@@ -165,6 +165,12 @@ class WorkerSkyFunctionEnvironment
   }
 
   @Override
+  @Nullable
+  public SkyValueReference getDependencyValueReference(SkyKey depKey, SkyValue resolvedValue) {
+    return delegate.getDependencyValueReference(depKey, resolvedValue);
+  }
+
+  @Override
   public SkyframeLookupResult getLookupHandleForPreviouslyRequestedDeps() {
     return delegate.getLookupHandleForPreviouslyRequestedDeps();
   }

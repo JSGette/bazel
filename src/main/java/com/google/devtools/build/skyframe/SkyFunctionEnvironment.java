@@ -893,6 +893,26 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   }
 
   @Override
+  @Nullable
+  public SkyValueReference getDependencyValueReference(SkyKey depKey, SkyValue resolvedValue) {
+    checkActive();
+    checkNotNull(depKey);
+    checkNotNull(resolvedValue);
+    SkyValue raw = newlyRequestedDepsValues.get(depKey);
+    if (raw == null) {
+      raw = previouslyRequestedDepsValues.get(depKey);
+    }
+    if (raw instanceof ValueWithMetadata metadata) {
+      raw = metadata.getValue();
+    }
+    if (!(raw instanceof SkyValueReference reference) || valueLeases == null) {
+      return null;
+    }
+    SkyValueReference.Lease lease = valueLeases.get(reference);
+    return lease != null && lease.value() == resolvedValue ? reference : null;
+  }
+
+  @Override
   public void releaseValue(SkyValue value) {
     checkActive();
     checkNotNull(value);
