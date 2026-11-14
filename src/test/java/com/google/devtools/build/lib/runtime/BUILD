@@ -23,6 +23,7 @@ java_library(
             "commands/*.java",
         ],
         exclude = [
+            "TargetSummaryPublisherRetentionTest.java",
             "commands/ConfigCommandTest.java",
             "commands/DumpCommandTest.java",
             "commands/RunCommandLineTest.java",
@@ -257,5 +258,40 @@ java_test(
     runtime_deps = [
         ":RuntimeTests_lib",
         "//src/test/java/com/google/devtools/build/lib:AllTests",
+    ],
+)
+
+java_test(
+    name = "TargetSummaryPublisherRetentionTest",
+    srcs = ["TargetSummaryPublisherRetentionTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/analysis:alias_provider",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
+        "//src/main/java/com/google/devtools/build/lib/analysis:file_provider",
+        "//src/main/java/com/google/devtools/build/lib/analysis:provider_collection",
+        "//src/main/java/com/google/devtools/build/lib/analysis:target_complete_event",
+        "//src/main/java/com/google/devtools/build/lib/analysis:transitive_info_collection",
+        "//src/main/java/com/google/devtools/build/lib/analysis:transitive_info_provider",
+        "//src/main/java/com/google/devtools/build/lib/buildeventstream",
+        "//src/main/java/com/google/devtools/build/lib/buildeventstream/proto:build_event_stream_java_proto",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/runtime:target_summary_event",
+        "//src/main/java/com/google/devtools/build/lib/runtime:target_summary_publisher",
+        "//src/main/java/com/google/devtools/build/lib/runtime:test_summary",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:sequenced_skyframe_executor",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:top_level_status_events",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/config",
+        "//src/main/protobuf:test_status_java_proto",
+        "//src/test/java/com/google/devtools/build/lib/analysis/util",
+        "//src/test/java/com/google/devtools/build/lib/testutil",
+        "//third_party/java/guava:base",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:eventbus",
+        "//third_party/java/guava:testing",
+        "//third_party/java/junit",
+        "//third_party/java/mockito",
+        "//third_party/java/truth",
     ],
 )

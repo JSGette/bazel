@@ -15,6 +15,7 @@
 package com.google.devtools.build.lib.runtime;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.devtools.build.lib.buildeventstream.BuildEventIdUtil.configurationId;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -42,8 +43,29 @@ public final class TargetSummaryEvent implements BuildEventWithOrderConstraint {
       boolean overallBuildSuccess,
       boolean expectTestSummary,
       @Nullable BlazeTestStatus overallTestStatus) {
-    Label label = target.getOriginalLabel();
-    BuildEventId configId = configurationId(target.getLookupKey().getConfigurationKey());
+    return create(identityOf(target), overallBuildSuccess, expectTestSummary, overallTestStatus);
+  }
+
+  /** Exact event fields detached from the target, its configuration options and its providers. */
+  record Identity(Label originalLabel, BuildEventId configurationId) {
+    Identity {
+      checkNotNull(originalLabel);
+      checkNotNull(configurationId);
+    }
+  }
+
+  static Identity identityOf(ConfiguredTarget target) {
+    return new Identity(
+        target.getOriginalLabel(), configurationId(target.getLookupKey().getConfigurationKey()));
+  }
+
+  static TargetSummaryEvent create(
+      Identity identity,
+      boolean overallBuildSuccess,
+      boolean expectTestSummary,
+      @Nullable BlazeTestStatus overallTestStatus) {
+    Label label = identity.originalLabel();
+    BuildEventId configId = identity.configurationId();
     ImmutableList.Builder<BuildEventId> postAfter = ImmutableList.builder();
     postAfter.add(BuildEventIdUtil.targetCompleted(label, configId));
     if (expectTestSummary) {

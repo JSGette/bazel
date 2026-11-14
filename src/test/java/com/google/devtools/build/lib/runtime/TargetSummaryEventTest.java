@@ -123,6 +123,30 @@ public final class TargetSummaryEventTest {
     assertThat(proto.getTargetSummary().getOverallTestStatus()).isEqualTo(TestStatus.NO_STATUS);
   }
 
+  @Test
+  public void detachedIdentityPreservesOriginalLabelAndLookupConfiguration() throws Exception {
+    ConfiguredTarget target = target("actual", "target", CONFIGURATION_KEY);
+    Label alias = Label.create("alias", "original");
+    when(target.getOriginalLabel()).thenReturn(alias);
+    // The native event reads the lookup key, not this convenient diagnostic projection.
+    when(target.getConfigurationChecksum()).thenReturn("unrelated-checksum");
+    var identity = TargetSummaryEvent.identityOf(target);
+    var event = TargetSummaryEvent.create(identity, true, true, BlazeTestStatus.FLAKY);
+
+    assertThat(event.getEventId())
+        .isEqualTo(
+            BuildEventIdUtil.targetSummary(alias, BuildEventIdUtil.configurationId(CHECKSUM)));
+    assertThat(event.postedAfter())
+        .containsExactly(
+            BuildEventIdUtil.targetCompleted(alias, BuildEventIdUtil.configurationId(CHECKSUM)),
+            BuildEventIdUtil.testSummary(alias, BuildEventIdUtil.configurationId(CHECKSUM)))
+        .inOrder();
+    assertThat(event.asStreamProto(null))
+        .isEqualTo(
+            TargetSummaryEvent.create(target, true, true, BlazeTestStatus.FLAKY)
+                .asStreamProto(null));
+  }
+
   private static ConfiguredTarget stubTarget() throws Exception {
     return target(PATH, TARGET_NAME, CONFIGURATION_KEY);
   }

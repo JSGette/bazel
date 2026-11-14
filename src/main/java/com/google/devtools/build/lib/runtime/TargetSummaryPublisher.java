@@ -287,13 +287,16 @@ public final class TargetSummaryPublisher {
   }
 
   private class TargetSummaryAggregator {
-    private final ConfiguredTarget target;
+    // The per-target maps still grow with target count. Their summary entries must not retain
+    // configured targets or provider closures after the native announcement callback returns.
+    private final TargetSummaryEvent.Identity identity;
     private final boolean expectAspectCompletions;
     private final boolean expectTestSummary;
 
     /**
-     * Whether a TargetSummary for {@link #target} has been published. Users of this class can avoid
-     * unnecessary synchronization by not calling synchronized methods if this flag is {@code true}.
+     * Whether a TargetSummary for {@link #identity} has been published. Users of this class can
+     * avoid unnecessary synchronization by not calling synchronized methods if this flag is {@code
+     * true}.
      */
     private final AtomicBoolean published = new AtomicBoolean(false);
 
@@ -314,7 +317,7 @@ public final class TargetSummaryPublisher {
 
     TargetSummaryAggregator(
         ConfiguredTarget target, boolean expectTestSummary, boolean expectAspectCompletions) {
-      this.target = target;
+      this.identity = TargetSummaryEvent.identityOf(target);
       this.expectTestSummary = expectTestSummary;
       this.expectAspectCompletions = expectAspectCompletions;
       targetCompleted = false;
@@ -387,8 +390,8 @@ public final class TargetSummaryPublisher {
     }
 
     /**
-     * Publishes {@link TargetSummaryEvent} for {@link #target} if {@link #hasBuildFailure} or when
-     * we have any test status as well as all completions ({@link #targetCompleted} and {@link
+     * Publishes {@link TargetSummaryEvent} for {@link #identity} if {@link #hasBuildFailure} or
+     * when we have any test status as well as all completions ({@link #targetCompleted} and {@link
      * #remainingAspectCompletions} == 0).
      */
     @GuardedBy("this")
@@ -400,14 +403,14 @@ public final class TargetSummaryPublisher {
               || (expectAspectCompletions && remainingAspectCompletions == -1);
       boolean waitingForTestStatus = !hasBuildFailure && expectTestSummary && testStatus == null;
       if (waitingForTargetCompletion || waitingForAspectCompletions || waitingForTestStatus) {
-        checkState(!alreadyPublished, "Shouldn't have published yet: %s", target);
+        checkState(!alreadyPublished, "Shouldn't have published yet: %s", identity);
         return;
       }
       if (alreadyPublished) {
         return;
       }
       TargetSummaryEvent event =
-          TargetSummaryEvent.create(target, !hasBuildFailure, expectTestSummary, testStatus);
+          TargetSummaryEvent.create(identity, !hasBuildFailure, expectTestSummary, testStatus);
       eventBus.post(event);
 
       published.set(true);
