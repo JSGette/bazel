@@ -181,6 +181,25 @@ public final class RegexFilter implements Predicate<String> {
     return originalInput;
   }
 
+  /** Exact compiled-pattern inputs for bounded typed serialization; no converter round trip. */
+  public record SerializationData(
+      @Nullable String inclusion, @Nullable String exclusion, @Nullable String originalInput) {}
+
+  public SerializationData serializationData() {
+    return new SerializationData(
+        inclusionPattern == null ? null : inclusionPattern.pattern(),
+        exclusionPattern == null ? null : exclusionPattern.pattern(),
+        originalInput);
+  }
+
+  /** Reconstructs the exact union patterns, without adding another regex grouping layer. */
+  public static RegexFilter fromSerializationData(SerializationData data) {
+    return new RegexFilter(
+        data.inclusion() == null ? null : Pattern.compile(data.inclusion()),
+        data.exclusion() == null ? null : Pattern.compile(data.exclusion()),
+        data.originalInput());
+  }
+
   @Override
   public boolean equals(Object other) {
     if (this == other) {
@@ -196,12 +215,12 @@ public final class RegexFilter implements Predicate<String> {
     if (this.inclusionPattern == null ^ otherFilter.inclusionPattern == null) {
       return false;
     }
-    if (this.exclusionPattern != null && !this.exclusionPattern.pattern().equals(
-        otherFilter.exclusionPattern.pattern())) {
+    if (this.exclusionPattern != null
+        && !this.exclusionPattern.pattern().equals(otherFilter.exclusionPattern.pattern())) {
       return false;
     }
-    if (this.inclusionPattern != null && !this.inclusionPattern.pattern().equals(
-        otherFilter.inclusionPattern.pattern())) {
+    if (this.inclusionPattern != null
+        && !this.inclusionPattern.pattern().equals(otherFilter.inclusionPattern.pattern())) {
       return false;
     }
     return true;

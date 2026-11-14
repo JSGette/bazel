@@ -8,6 +8,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.testing.GcFinalization;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
@@ -456,6 +457,7 @@ public final class NativeActionGraphIntegrationTest {
             });
     assertThat(entered.await(30, TimeUnit.SECONDS)).isTrue();
     SkyValueReference old;
+    SkyValueReference.ReadScope reader;
     NodeEntry replacement;
     var nextHandle = pager.register(KEY, value(KEY, 2));
     com.google.common.util.concurrent.ListenableFuture<DiskBackedProcessableGraph.PreparedValue>
@@ -464,8 +466,10 @@ public final class NativeActionGraphIntegrationTest {
       old =
           (SkyValueReference)
               graph.get(null, Reason.OTHER, KEY).getValueMaybeWithMetadataNonBlocking();
-      assertThat(old.acquireResident()).isNull();
+      reader = old.openReadScope();
+      assertThat(reader.acquireResident()).isNull();
       graph.remove(KEY);
+      assertThrows(SkyValueReference.UnavailableException.class, old::openReadScope);
       replacement = start(KEY);
       next = graph.prepareExternalValue(KEY, nextHandle);
       assertThat(next.isDone()).isFalse();
@@ -476,17 +480,58 @@ public final class NativeActionGraphIntegrationTest {
     }
     blocker.get(30, TimeUnit.SECONDS);
     replacement.setValue(next.get(30, TimeUnit.SECONDS), IntVersion.of(2), null);
-    old.requestResident().get(30, TimeUnit.SECONDS);
-    try (var lease = old.acquireResident()) {
-      ((AutoCloseable) old).close();
+    reader.requestResident().get(30, TimeUnit.SECONDS);
+    ListenableFuture<Void> retired;
+    try (var lease = reader.acquireResident()) {
+      retired = reader.closeAsync();
+      assertThat(retired.isDone()).isFalse();
       graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
       assertThat(lease.value()).isEqualTo(value(KEY, 1));
       assertThat(ownerCount()).isEqualTo(1);
       assertThat(replacement.getVersion()).isEqualTo(IntVersion.of(2));
       assertThat(store.collectGarbage()).isEqualTo(0);
     }
+    retired.get(30, TimeUnit.SECONDS);
     graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
     nextHandle.close();
+    assertThat(ownerCount()).isEqualTo(1);
+  }
+
+  @Test(timeout = 120000)
+  public void oneDescriptorSupports1024ScopedReadsWithTwoLiveReadersWithoutGc() throws Exception {
+    var entry = start(KEY);
+    var handle = pager.register(KEY, value(KEY, 1));
+    entry.setValue(
+        graph.prepareExternalValue(KEY, handle).get(30, TimeUnit.SECONDS), IntVersion.of(1), null);
+    handle.close();
+    var descriptor = (SkyValueReference) entry.getValueMaybeWithMetadataNonBlocking();
+    assertThat(descriptor.usesReadScopes()).isTrue();
+    assertThat(graph.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThat(store.pinCountForTesting()).isEqualTo(0);
+    for (int pair = 0; pair < 512; pair++) {
+      var first = descriptor.openReadScope();
+      var second = descriptor.openReadScope();
+      first.requestResident().get(30, TimeUnit.SECONDS);
+      second.requestResident().get(30, TimeUnit.SECONDS);
+      assertThat(graph.restorationOwnerCountForTesting()).isEqualTo(2);
+      assertThat(store.pinCountForTesting()).isEqualTo(2);
+      var firstLease = first.acquireResident();
+      try (var secondLease = second.acquireResident()) {
+        var firstClosed = first.closeAsync();
+        assertThat(firstClosed.isDone()).isFalse();
+        assertThat(firstLease.value()).isEqualTo(value(KEY, 1));
+        firstLease.close();
+        firstClosed.get(30, TimeUnit.SECONDS);
+        assertThat(secondLease.value()).isEqualTo(value(KEY, 1));
+        assertThat(store.pinCountForTesting()).isEqualTo(1);
+      }
+      second.closeAsync().get(30, TimeUnit.SECONDS);
+      graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
+      assertThat(graph.restorationOwnerCountForTesting()).isEqualTo(0);
+      assertThat(store.pinCountForTesting()).isEqualTo(0);
+    }
+    ((AutoCloseable) descriptor).close();
+    assertThrows(SkyValueReference.UnavailableException.class, descriptor::openReadScope);
     assertThat(ownerCount()).isEqualTo(1);
   }
 

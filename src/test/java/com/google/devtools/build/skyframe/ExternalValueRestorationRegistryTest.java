@@ -306,6 +306,29 @@ public final class ExternalValueRestorationRegistryTest {
   }
 
   @Test(timeout = 30000)
+  public void unobservedScopeCloseFailureSurvivesSuccessfulRetryBeforeGraphFence()
+      throws Exception {
+    var reference = new Reference();
+    var view = view(reference);
+    var release = SettableFuture.<Void>create();
+    reference.releaseResult = release;
+    var failedClose = view.owner().closeAsync();
+    assertThat(reference.releaseInvoked.await(10, TimeUnit.SECONDS)).isTrue();
+    release.setException(new IOException("unobserved asynchronous read-pin release"));
+    GcFinalization.awaitDone(failedClose::isDone);
+    assertThat(registry.failure()).isNotNull();
+    reference.releaseResult = Futures.immediateVoidFuture();
+    view.owner().closeAsync().get(10, TimeUnit.SECONDS);
+    assertThat(reference.pin.get()).isFalse();
+    assertThat(registry.ownerCountForTesting()).isEqualTo(0);
+    assertThat(assertThrows(ExecutionException.class, () -> registry.whenIdle().get()))
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains("Cannot release restored graph read-pin owner");
+    registry.whenIdle().get(10, TimeUnit.SECONDS);
+  }
+
+  @Test(timeout = 30000)
   public void queuedStartAfterDispatcherFailureCannotAcquireBehindItsFailedReadiness()
       throws Exception {
     var acquired = new Reference();
@@ -324,6 +347,7 @@ public final class ExternalValueRestorationRegistryTest {
             });
     assertThrows(ExecutionException.class, () -> ready.get(10, TimeUnit.SECONDS));
     assertThat(calls.get()).isEqualTo(0);
+    assertThrows(ExecutionException.class, () -> registry.whenIdle().get(10, TimeUnit.SECONDS));
     first.owner().close();
     queued.close();
     registry.beginClose();

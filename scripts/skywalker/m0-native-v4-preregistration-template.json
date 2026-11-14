@@ -1,0 +1,94 @@
+{
+  "status": "TEMPLATE_NOT_REGISTERED_NOT_RUN",
+  "purpose": "Scoped native timing and observer overhead qualification; never an M0 completion or speedup claim",
+  "binary_requirement": "Use the immutable packaged binary after root capture, not a mutable workspace bazel-dev symlink. The prepare command hashes the selected binary and all runtime harness sources.",
+  "prepare_preflight_argv": [
+    "/usr/bin/python3.12",
+    "-B",
+    "/home/jgett/skywalker-m0-tools-v4/run_native_instrumentation_v4.py",
+    "prepare",
+    "--binary",
+    "/mnt/skywalker-20261113/binaries/skywalker-6d64041a-linux-x86_64",
+    "--launcher",
+    "/mnt/skywalker-20261113/tools/cgroup-qualification-20261114-v1/cgroup_launch",
+    "--python",
+    "/usr/bin/python3.12",
+    "--repository-seed",
+    "/home/jgett/skywalker-m0-repo-seed-v1",
+    "--delegated-parent",
+    "/sys/fs/cgroup/skywalker-20261114",
+    "--run-root",
+    "/home/jgett/skywalker-m0-v4-preflight-1",
+    "--confirmation-blocks",
+    "20",
+    "--observer-mode",
+    "cgroup-placement",
+    "--observer-interval-seconds",
+    "0.25",
+    "--output",
+    "/home/jgett/m0-v4-preflight-registration.json"
+  ],
+  "preflight_argv": [
+    "sudo",
+    "/usr/bin/python3.12",
+    "-B",
+    "/home/jgett/skywalker-m0-tools-v4/run_native_instrumentation_v4.py",
+    "preflight",
+    "--registration",
+    "/home/jgett/m0-v4-preflight-registration.json"
+  ],
+  "study_registration": "After preflight succeeds and source/binary hashes are frozen, run prepare again with a new /home/jgett/skywalker-m0-v4 run root and /home/jgett/m0-v4-registration.json output. Never reuse, resume or pool preflight evidence.",
+  "study_argv": [
+    "sudo",
+    "/usr/bin/python3.12",
+    "-B",
+    "/home/jgett/skywalker-m0-tools-v4/run_native_instrumentation_v4.py",
+    "run",
+    "--registration",
+    "/home/jgett/m0-v4-registration.json"
+  ],
+  "fixed_statistics": {
+    "pilot_blocks": 6,
+    "confirmation_blocks": 20,
+    "total_invocations": 52,
+    "arms": [
+      "boundary_only",
+      "observed"
+    ],
+    "ceiling": 1.05,
+    "familywise_alpha": 0.05,
+    "resamples": 10000,
+    "sample_extension": "Forbidden"
+  },
+  "admission": {
+    "cpu_quota_us": 200000,
+    "cpu_period_us": 100000,
+    "memory_max_bytes": 2147483648,
+    "minimum_available_memory_bytes": 2147483648,
+    "minimum_free_disk_bytes": 34359738368,
+    "timeout_seconds": 120,
+    "jobs": 2,
+    "quiet_native_build_window": true
+  },
+  "required_runtime_sources": [
+    "run_native_instrumentation_v4.py",
+    "qualify_native_instrumentation_v4.py",
+    "native_timing_v4.py",
+    "qualify_instrumentation.py",
+    "benchmark.py",
+    "cgroup_accounting.py",
+    "qualify_bazel_cgroups.py"
+  ],
+  "outstanding": [
+    "JVM-to-payload clock calibration remains unqualified",
+    "Payload self-start is preserved but is not execve/worker-start",
+    "Native result availability/publication timestamp is not recorded",
+    "Mandatory broader M0 corpus and all memory attribution gates remain open"
+  ],
+  "expected_capture_pins": {
+    "binary_sha256": "4d330e8765b11fe1d7de084150e91206e1eeb2e96194d582713c32cfb0faca5d",
+    "binary_bytes": 193502850,
+    "source_revision": "6d64041a5845b819070a4a3ec1de8ba6ef5562be",
+    "launcher_sha256": "c3966783372b5bd033dd4384619d6f32cdcd083ed94bd789d173b8cb5c58c8c9"
+  }
+}

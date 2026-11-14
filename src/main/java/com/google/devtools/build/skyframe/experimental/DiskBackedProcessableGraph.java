@@ -771,6 +771,11 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     if (externalOperations != 0 || releasingExternal) {
       return Futures.immediateFailedFuture(new IOException("External operations are still active"));
     }
+    scheduleExternalCleanupRetry();
+    return whenExternalOperationsComplete();
+  }
+
+  private void scheduleExternalCleanupRetry() {
     if (restorations != null) {
       restorations.retry();
     }
@@ -784,7 +789,6 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
     retryingExternal = false;
     drainExternalReleases();
-    return whenExternalOperationsComplete();
   }
 
   private synchronized <T> ListenableFuture<T> externalOperation(
@@ -1026,6 +1030,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           return;
         }
         discarded = true;
+        super.close();
         if (closed) {
           return;
         }
@@ -1050,7 +1055,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     final ExternalValueOwner owner;
     final byte[] descriptor;
     @Nullable final SkyValueReference original;
-    @Nullable final ExternalValueRestorationRegistry.Owner restoration;
+    @Nullable private StoredReadScope compatibilityScope;
+    private boolean referenceClosed;
 
     StoredReference(
         SkyKey key, ExternalValueOwner owner, byte[] descriptor, SkyValueReference original) {
@@ -1058,34 +1064,86 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       this.owner = owner;
       this.descriptor = descriptor;
       this.original = original;
-      this.restoration = null;
     }
 
-    StoredReference(
-        SkyKey key,
-        ExternalValueOwner owner,
-        byte[] descriptor,
-        ExternalValueRestorationRegistry.Owner restoration) {
+    StoredReference(SkyKey key, ExternalValueOwner owner, byte[] descriptor) {
       this.key = key;
       this.owner = owner;
       this.descriptor = descriptor;
       this.original = null;
-      this.restoration = restoration;
-      restoration.attach(this);
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return original == null || original.usesReadScopes();
+    }
+
+    @Override
+    @Nullable
+    public ReadScope openReadScope() {
+      if (original != null) {
+        synchronized (DiskBackedProcessableGraph.this) {
+          if (referenceClosed) {
+            throw new SkyValueReference.UnavailableException(
+                "External graph reference is closed", null);
+          }
+        }
+        return original.openReadScope();
+      }
+      synchronized (DiskBackedProcessableGraph.this) {
+        checkOpen();
+        if (referenceClosed || externalClosing) {
+          throw new SkyValueReference.UnavailableException(
+              "External graph reference is closed", null);
+        }
+        final long reservation;
+        try {
+          validateExternalDescriptor(owner, descriptor);
+          reservation = 512L + descriptor.length + keyBytes(key).length;
+        } catch (IOException e) {
+          throw new SkyValueReference.UnavailableException("External graph descriptor is stale", e);
+        }
+        var restoration = java.util.Objects.requireNonNull(restorations).admit(reservation);
+        var scope = new StoredReadScope(restoration);
+        // Admission and graph-chain registration share the graph monitor with delete/replacement.
+        // The chain cannot release the durable owner until this independent pin has been acquired.
+        ListenableFuture<Void> acquisition =
+            externalOperation(
+                () -> restoration.start(() -> externalValues().restore(key, owner, descriptor)));
+        acquisition.addListener(
+            () -> {
+              try {
+                Futures.getDone(acquisition);
+              } catch (ExecutionException | RuntimeException e) {
+                restoration.schedulingFailed(e);
+              }
+            },
+            MoreExecutors.directExecutor());
+        return scope;
+      }
+    }
+
+    private StoredReadScope compatibilityScope() {
+      synchronized (DiskBackedProcessableGraph.this) {
+        if (referenceClosed) {
+          throw new SkyValueReference.UnavailableException(
+              "External graph reference is closed", null);
+        }
+        if (compatibilityScope == null) {
+          compatibilityScope = (StoredReadScope) java.util.Objects.requireNonNull(openReadScope());
+        }
+        return compatibilityScope;
+      }
     }
 
     @Override
     public Lease acquireResident() {
-      return restoration != null
-          ? restoration.acquireResident()
-          : java.util.Objects.requireNonNull(original).acquireResident();
+      return original == null ? compatibilityScope().acquireResident() : original.acquireResident();
     }
 
     @Override
     public ListenableFuture<Void> requestResident() {
-      return restoration != null
-          ? restoration.requestResident()
-          : java.util.Objects.requireNonNull(original).requestResident();
+      return original == null ? compatibilityScope().requestResident() : original.requestResident();
     }
 
     @Override
@@ -1098,10 +1156,44 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
     @Override
     public void close() {
-      if (restoration != null) {
-        restoration.close();
+      StoredReadScope scope;
+      synchronized (DiskBackedProcessableGraph.this) {
+        referenceClosed = true;
+        scope = compatibilityScope;
+      }
+      if (scope != null) {
+        var unused = scope.closeAsync();
       }
     }
+  }
+
+  /** A single consumer's independent pin; the immutable graph descriptor owns no reader table. */
+  private static final class StoredReadScope implements SkyValueReference.ReadScope {
+    private final ExternalValueRestorationRegistry.Owner restoration;
+
+    StoredReadScope(ExternalValueRestorationRegistry.Owner restoration) {
+      this.restoration = restoration;
+      restoration.attach(this);
+    }
+
+    @Override
+    public SkyValueReference.Lease acquireResident() {
+      return restoration.acquireResident();
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      return restoration.requestResident();
+    }
+
+    @Override
+    public ListenableFuture<Void> closeAsync() {
+      return restoration.closeAsync();
+    }
+  }
+
+  public synchronized int restorationOwnerCountForTesting() {
+    return restorations == null ? 0 : restorations.ownerCountForTesting();
   }
 
   private synchronized void drainExternalReleases() {
@@ -3234,43 +3326,31 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           || !owner.runtimeEpoch().equals(externalValues.runtimeEpoch())) {
         throw new IOException("External descriptor graph identity mismatch");
       }
-      try (PreparedStatement query =
-          database.prepareStatement(
-              "SELECT node_id,generation,length(descriptor),descriptor,checksum,state"
-                  + " FROM external_values WHERE node_id=? AND generation=?")) {
-        query.setLong(1, id);
-        query.setLong(2, owner.valueGeneration());
-        try (ResultSet row = query.executeQuery()) {
-          if (!row.next()
-              || row.getInt(6) != 1
-              || !java.util.Arrays.equals(externalRecord(row).descriptor(), descriptor)) {
-            throw new IOException("Missing or mismatched installed external descriptor");
-          }
-        }
-      } catch (SQLException e) {
-        throw new IOException("Cannot validate external graph descriptor", e);
-      }
-      // Acquire the read pin before this reference escapes the graph monitor. The serialized
-      // operation chain makes any later row deletion/replacement release wait for this acquisition.
-      var restoration =
-          java.util.Objects.requireNonNull(restorations)
-              .admit(512L + descriptor.length + keyBytes(key).length);
-      var reference = new StoredReference(key, owner, descriptor, restoration);
-      ListenableFuture<Void> acquisition =
-          externalOperation(
-              () -> restoration.start(() -> externalValues.restore(key, owner, descriptor)));
-      acquisition.addListener(
-          () -> {
-            try {
-              Futures.getDone(acquisition);
-            } catch (ExecutionException | RuntimeException e) {
-              restoration.schedulingFailed(e);
-            }
-          },
-          MoreExecutors.directExecutor());
-      return reference;
+      validateExternalDescriptor(owner, descriptor);
+      // A descriptor carries no read pin. Each reader opens an independently retired scope.
+      return new StoredReference(key, owner, descriptor);
     } catch (IllegalArgumentException e) {
       throw new IOException("Invalid external graph descriptor", e);
+    }
+  }
+
+  private void validateExternalDescriptor(ExternalValueOwner owner, byte[] descriptor)
+      throws IOException {
+    try (PreparedStatement query =
+        database.prepareStatement(
+            "SELECT node_id,generation,length(descriptor),descriptor,checksum,state"
+                + " FROM external_values WHERE node_id=? AND generation=?")) {
+      query.setLong(1, owner.nodeIncarnation());
+      query.setLong(2, owner.valueGeneration());
+      try (ResultSet row = query.executeQuery()) {
+        if (!row.next()
+            || row.getInt(6) != 1
+            || !java.util.Arrays.equals(externalRecord(row).descriptor(), descriptor)) {
+          throw new IOException("Missing or mismatched installed external descriptor");
+        }
+      }
+    } catch (SQLException e) {
+      throw new IOException("Cannot validate external graph descriptor", e);
     }
   }
 
@@ -3384,7 +3464,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           && externalCloseFailureReported) {
         // A previous close reported the failed drain. A later coordinator attempt may schedule one
         // bounded retry, but never wait for an asynchronous worker while holding the graph monitor.
-        var unusedRetry = retryExternalCleanup();
+        scheduleExternalCleanupRetry();
       }
       try (Statement retire = database.createStatement()) {
         retire.executeUpdate(
@@ -3407,6 +3487,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       IOException failure = restorations.failure();
       if (failure != null) {
         restorationCloseFailureReported = true;
+        restorations.acknowledgeFailure(failure);
         throw new IOException("Restored graph owner cleanup failed; retry close", failure);
       }
       throw new IOException(

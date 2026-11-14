@@ -266,6 +266,23 @@ public final class NativeActionPublicationIntegrationTest {
   }
 
   @Test(timeout = 60000)
+  public void repeatedOrdinaryDoneRootReadsRetireScopesWithoutGcOrReexecution() throws Exception {
+    bridge.allow.set(null);
+    assertThat(evaluator.evaluate(List.of(KEY), context).get(KEY)).isEqualTo(value(1));
+    int originalPins = store.pinCountForTesting();
+    for (int i = 0; i < 128; i++) {
+      assertThat(evaluator.evaluate(List.of(KEY), context).get(KEY)).isEqualTo(value(1));
+      graph.whenExternalOperationsComplete().get(30, TimeUnit.SECONDS);
+      assertThat(graph.restorationOwnerCountForTesting()).isEqualTo(0);
+      assertThat(store.pinCountForTesting()).isEqualTo(originalPins);
+    }
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(producers.get()).isEqualTo(1);
+    assertThat(bridge.publications.get()).isEqualTo(1);
+    assertThat(events.getEvents()).containsExactly(Event.info("produced native action 1"));
+  }
+
+  @Test(timeout = 60000)
   public void graphFailureInDelayedWakeIsReportedAndUnpublishedOwnerIsReclaimed() throws Exception {
     var injected = new AtomicBoolean();
     evaluator.injectGraphTransformerForTesting(

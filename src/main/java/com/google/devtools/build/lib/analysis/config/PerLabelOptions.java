@@ -87,7 +87,7 @@ public final class PerLabelOptions {
     @Override
     public String getTypeDescription() {
       return "a comma-separated list of regex expressions with prefix '-' specifying"
-      + " excluded paths followed by an @ and a comma separated list of options";
+          + " excluded paths followed by an @ and a comma separated list of options";
     }
   }
 
@@ -104,21 +104,20 @@ public final class PerLabelOptions {
   }
 
   /**
-   * @return true if the execution path (which includes the base name of the file)
-   * of the given file is matched by the {@link RegexFilter}.
+   * @return true if the execution path (which includes the base name of the file) of the given file
+   *     is matched by the {@link RegexFilter}.
    */
   public boolean isIncluded(Artifact artifact) {
     return regexFilter.isIncluded(artifact.getExecPathString());
   }
 
-  /**
-   * Returns the list of options to add to a command line.
-   */
+  /** Returns the list of options to add to a command line. */
   public List<String> getOptions() {
     return optionsList;
   }
 
-  RegexFilter getRegexFilter() {
+  /** Returns the exact filter, including its optional original command-line spelling. */
+  public RegexFilter getRegexFilter() {
     return regexFilter;
   }
 

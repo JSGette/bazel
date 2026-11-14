@@ -1,0 +1,1050 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+// Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+package com.google.devtools.build.lib.skywalker;
+
+import com.google.common.collect.ImmutableClassToInstanceMap;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
+import com.google.devtools.build.lib.actions.ArtifactOwner;
+import com.google.devtools.build.lib.actions.ArtifactRoot;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.LabelValidator;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryMapping;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.packages.Package;
+import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
+import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
+import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skyframe.serialization.DeserializationContext;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodec;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecRegistry;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationContext;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationDependencyProvider;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits.Admission;
+import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.RootedPath;
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.CodedOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.IdentityHashMap;
+import java.util.Optional;
+import javax.annotation.Nullable;
+
+/**
+ * Explicit local codecs for the immutable object DAG inside a supported analysis value.
+ *
+ * <p>The caller supplies a bounded memo context and a finite, runtime-bound options schema. There
+ * is no class-name loading, default codec, graph lookup, artifact factory, or cross-value cache.
+ * Arrays and nested sets use the same memo table as artifacts and package metadata. No nested-set
+ * builder or flattening operation participates in reconstruction. Native label/key/root factories
+ * retain their usual canonicalization semantics. In particular, a warm BuildConfigurationKey
+ * interner may choose an equal existing BuildOptions representative; identity guarantees here cover
+ * artifact occurrences and nested-set wrappers/backing arrays.
+ *
+ * <p>Only the structure and declared allocation requests of these codecs are admitted here. Native
+ * interners and implementation overhead require separate accounting before enabling a value pager.
+ */
+final class NativeAnalysisObjectCodecs {
+  static final String FORMAT = "strict-native-analysis-objects-v2";
+  private static final int MAX_TEXT_BYTES = 65536;
+  private static final int MAX_COLLECTION = 65536;
+  private static final int MAX_DAG_DEPTH = 256;
+  private static final Order[] ORDERS = Order.values();
+  private static final ArtifactRoot.RootType[] ROOT_TYPES = ArtifactRoot.RootType.values();
+  private static final Package.ConfigSettingVisibilityPolicy[] VISIBILITY_POLICIES =
+      Package.ConfigSettingVisibilityPolicy.values();
+  private static final Object EMPTY_CHILDREN =
+      NestedSetBuilder.emptySet(Order.STABLE_ORDER).getChildren();
+
+  private NativeAnalysisObjectCodecs() {}
+
+  static Operation create(
+      FileSystem fileSystem, NativeBuildOptionsCodec options, SerializationLimits limits)
+      throws SerializationException {
+    var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false);
+    addTo(registry, options);
+    return operation(registry.build(), fileSystem, limits);
+  }
+
+  /** The local validation tables cannot outlive or be reused beyond this one admitted operation. */
+  static Operation operation(
+      ObjectCodecRegistry registry, FileSystem fileSystem, SerializationLimits limits)
+      throws SerializationException {
+    Admission admission = limits.newAdmission();
+    admission.reserveObjects(2);
+    admission.reserveBytes(96);
+    DagState state = new DagState(admission, Math.min(MAX_DAG_DEPTH, limits.maxDepth()));
+    return new Operation(
+        new ObjectCodecs(
+            registry,
+            ImmutableClassToInstanceMap.builder()
+                .put(FileSystem.class, fileSystem)
+                .put(DagState.class, state)
+                .build()),
+        admission,
+        state);
+  }
+
+  static final class Operation {
+    private final ObjectCodecs codecs;
+    private final Admission admission;
+    private final DagState state;
+    private boolean started;
+
+    private Operation(ObjectCodecs codecs, Admission admission, DagState state) {
+      this.codecs = codecs;
+      this.admission = admission;
+      this.state = state;
+    }
+
+    void serializeMemoizedToStream(Object value, OutputStream out, int bufferSize)
+        throws SerializationException {
+      begin();
+      try {
+        codecs.serializeMemoizedToStream(value, out, bufferSize, admission);
+      } finally {
+        state.clear();
+      }
+    }
+
+    Object deserializeMemoized(byte[] bytes) throws SerializationException {
+      begin();
+      try {
+        return codecs.deserializeMemoized(bytes, admission);
+      } finally {
+        state.clear();
+      }
+    }
+
+    private synchronized void begin() throws SerializationException {
+      if (started) {
+        throw invalid("Analysis operation was already used");
+      }
+      started = true;
+    }
+
+    SerializationLimits.Snapshot snapshot() {
+      return admission.snapshot();
+    }
+  }
+
+  /** Actual DAG depth, independent of decode call depth and untrusted NestedSet metadata. */
+  private static final class DagState {
+    private final Admission admission;
+    private final int maximumDepth;
+    @Nullable private IdentityHashMap<Object[], Shape> shapes;
+
+    private record Shape(int depth, boolean canonical) {}
+
+    DagState(Admission admission, int maximumDepth) {
+      this.admission = admission;
+      this.maximumDepth = maximumDepth;
+    }
+
+    void clear() {
+      shapes = null;
+    }
+
+    void record(Object[] array) throws SerializationException {
+      if (shapes != null && shapes.containsKey(array)) {
+        return;
+      }
+      int depth = array.length == 0 ? 0 : 2;
+      boolean canonical = array.length >= 2;
+      for (Object child : array) {
+        if (child instanceof Object[] nested) {
+          Shape shape = shapes == null ? null : shapes.get(nested);
+          if (nested == EMPTY_CHILDREN) {
+            canonical = false;
+          } else if (shape == null) {
+            throw invalid("Unvalidated or cyclic analysis DAG branch");
+          } else {
+            depth = Math.max(depth, shape.depth() + 1);
+            canonical &= shape.canonical();
+          }
+        }
+      }
+      if (depth > maximumDepth) {
+        throw invalid("Actual analysis DAG depth exceeds limit");
+      }
+      // Counts the metadata value, map entry and conservative cumulative table growth before put.
+      admission.reserveObjects(2);
+      admission.reserveBytes(160);
+      if (shapes == null) {
+        admission.reserveObjects(2);
+        admission.reserveBytes(128);
+        shapes = new IdentityHashMap<>(0);
+      }
+      shapes.put(array, new Shape(depth, canonical));
+    }
+
+    void validate(Object children, int declaredDepth) throws SerializationException {
+      if (declaredDepth > maximumDepth) {
+        throw invalid("Nested-set depth exceeds operation limit");
+      }
+      if (!(children instanceof Object[] array) || children == EMPTY_CHILDREN) {
+        return;
+      }
+      Shape shape = shapes == null ? null : shapes.get(array);
+      if (shape == null || !shape.canonical() || declaredDepth < shape.depth()) {
+        throw invalid("Noncanonical nested-set DAG or understated depth");
+      }
+    }
+  }
+
+  private static DagState dagState(SerializationDependencyProvider c)
+      throws SerializationException {
+    DagState state = c.getDependency(DagState.class);
+    if (state == null || state.admission != admission(c)) {
+      throw invalid("Analysis DAG state does not belong to this operation");
+    }
+    return state;
+  }
+
+  /** Adds only the audited finite set; the enclosing value codec can add its typed providers. */
+  static void addTo(ObjectCodecRegistry.Builder registry, NativeBuildOptionsCodec options) {
+    registry.addReferenceConstant(ArtifactOwner.NULL_OWNER);
+    registry.addReferenceConstant(EMPTY_CHILDREN);
+    options.registerWith(registry);
+    registry.add(
+        typed(
+            String.class,
+            NativeAnalysisObjectCodecs::writeString,
+            NativeAnalysisObjectCodecs::readString));
+    registry.add(
+        typed(
+            Object[].class,
+            NativeAnalysisObjectCodecs::writeArray,
+            NativeAnalysisObjectCodecs::readArray));
+    registry.add(
+        typed(
+            NestedSet.class,
+            NativeAnalysisObjectCodecs::writeNestedSet,
+            NativeAnalysisObjectCodecs::readNestedSet));
+    registry.add(
+        typed(
+            ImmutableList.class,
+            NativeAnalysisObjectCodecs::writeList,
+            NativeAnalysisObjectCodecs::readList));
+    registry.add(
+        typed(
+            ImmutableSet.class,
+            NativeAnalysisObjectCodecs::writeSet,
+            NativeAnalysisObjectCodecs::readSet));
+    registry.add(
+        typed(
+            ImmutableMap.class,
+            NativeAnalysisObjectCodecs::writeMap,
+            NativeAnalysisObjectCodecs::readMap));
+    registry.add(
+        typed(
+            RepositoryName.class,
+            (c, value, out) -> {
+              c.serialize(value.getName(), out);
+              c.serialize(value.getContextRepoIfNotVisible(), out);
+              c.serialize(value.getDidYouMeanSuffix(), out);
+            },
+            (c, in) -> {
+              String name = read(c, in, String.class);
+              RepositoryName context = nullable(c, in, RepositoryName.class);
+              String suffix = nullable(c, in, String.class);
+              if ((context == null) != (suffix == null)
+                  || (context != null && !context.isVisible())) {
+                throw invalid("Invalid invisible repository context");
+              }
+              try {
+                RepositoryName result = RepositoryName.create(name);
+                return context == null ? result : result.toNonVisible(context, suffix);
+              } catch (Exception e) {
+                throw new SerializationException("Invalid repository name", e);
+              }
+            }));
+    registry.add(
+        typed(
+            PathFragment.class,
+            (c, value, out) -> c.serialize(value.getPathString(), out),
+            (c, in) -> canonicalPath(read(c, in, String.class))));
+    registry.add(
+        typed(
+            PackageIdentifier.class,
+            (c, value, out) -> {
+              validatePackagePath(value.getPackageFragment());
+              c.serialize(value.getRepository(), out);
+              c.serialize(value.getPackageFragment(), out);
+            },
+            (c, in) -> {
+              RepositoryName repository = read(c, in, RepositoryName.class);
+              PathFragment path = read(c, in, PathFragment.class);
+              validatePackagePath(path);
+              return PackageIdentifier.create(repository, path);
+            }));
+    registry.add(
+        typed(
+            Label.class,
+            (c, value, out) -> {
+              c.serialize(value.getPackageIdentifier(), out);
+              c.serialize(value.getName(), out);
+            },
+            (c, in) -> {
+              PackageIdentifier pkg = read(c, in, PackageIdentifier.class);
+              String name = read(c, in, String.class);
+              try {
+                return Label.create(pkg, name);
+              } catch (Exception e) {
+                throw new SerializationException("Invalid analysis label", e);
+              }
+            }));
+    registry.add(
+        typed(
+            BuildConfigurationKey.class,
+            (c, value, out) -> c.serialize(value.getOptions(), out),
+            (c, in) -> BuildConfigurationKey.create(read(c, in, BuildOptions.class))));
+    registry.add(
+        typed(
+            ConfiguredTargetKey.class,
+            (c, value, out) -> {
+              c.serialize(value.getLabel(), out);
+              c.serialize(value.getConfigurationKey(), out);
+              c.serialize(value.getExecutionPlatformLabel(), out);
+              out.writeBoolNoTag(value.shouldApplyRuleTransition());
+            },
+            (c, in) -> {
+              admission(c).reserveObjects(1); // Native key builder, before allocation.
+              return ConfiguredTargetKey.builder()
+                  .setLabel(read(c, in, Label.class))
+                  .setConfigurationKey(nullable(c, in, BuildConfigurationKey.class))
+                  .setExecutionPlatformLabel(nullable(c, in, Label.class))
+                  .setShouldApplyRuleTransition(readBoolean(in))
+                  .build();
+            }));
+    registry.add(
+        typed(
+            ActionLookupData.class,
+            (c, value, out) -> {
+              if (!(value.getActionLookupKey() instanceof ConfiguredTargetKey)
+                  || value.getActionIndex() < 0) {
+                throw invalid("Unsupported action lookup owner/index");
+              }
+              c.serialize(value.getActionLookupKey(), out);
+              out.writeUInt32NoTag(value.getActionIndex());
+              out.writeBoolNoTag(value.valueIsShareable());
+            },
+            (c, in) -> {
+              ConfiguredTargetKey key = read(c, in, ConfiguredTargetKey.class);
+              int index = in.readUInt32();
+              if (index < 0) {
+                throw invalid("Negative action index");
+              }
+              boolean shareable = readBoolean(in);
+              if (shareable && !key.mayOwnShareableActions()) {
+                throw invalid("Shareable action with unshareable owner");
+              }
+              return shareable
+                  ? ActionLookupData.create(key, index)
+                  : ActionLookupData.createUnshareable(key, index);
+            }));
+    registry.add(
+        typed(
+            Root.class,
+            (c, value, out) -> {
+              FileSystem fileSystem = c.getDependency(FileSystem.class);
+              if (value.isAbsolute()
+                  ? !value.equals(Root.absoluteRoot(fileSystem))
+                  : value.asPath().getFileSystem() != fileSystem) {
+                throw invalid("Analysis root belongs to another filesystem");
+              }
+              out.writeBoolNoTag(value.isAbsolute());
+              if (!value.isAbsolute()) {
+                c.serialize(value.asPath().asFragment(), out);
+              }
+            },
+            (c, in) -> {
+              FileSystem fileSystem = c.getDependency(FileSystem.class);
+              if (readBoolean(in)) {
+                return Root.absoluteRoot(fileSystem);
+              }
+              PathFragment path = read(c, in, PathFragment.class);
+              if (!path.isAbsolute()) {
+                throw invalid("Nonabsolute filesystem root");
+              }
+              admission(c).reserveObjects(1); // Path object, separate from its Root wrapper.
+              return Root.fromPath(fileSystem.getPath(path));
+            }));
+    registry.add(
+        typed(
+            RootedPath.class,
+            (c, value, out) -> {
+              c.serialize(value.getRoot(), out);
+              c.serialize(value.getRootRelativePath(), out);
+            },
+            (c, in) -> {
+              Root root = read(c, in, Root.class);
+              PathFragment relative = read(c, in, PathFragment.class);
+              if (relative.containsUplevelReferences()
+                  || relative.isAbsolute() != root.isAbsolute()) {
+                throw invalid("Invalid rooted path");
+              }
+              return RootedPath.toRootedPath(root, relative);
+            }));
+    registry.add(
+        typed(
+            ArtifactRoot.class,
+            NativeAnalysisObjectCodecs::writeArtifactRoot,
+            NativeAnalysisObjectCodecs::readArtifactRoot));
+    registry.add(
+        typed(
+            SourceArtifact.class,
+            (c, value, out) -> {
+              validateSourceArtifact(value.getRoot(), value.getExecPath());
+              c.serialize(value.getRoot(), out);
+              c.serialize(value.getExecPath(), out);
+              writeOwner(c, value.getArtifactOwner(), out);
+            },
+            (c, in) -> {
+              ArtifactRoot root = read(c, in, ArtifactRoot.class);
+              PathFragment execPath = read(c, in, PathFragment.class);
+              ArtifactOwner owner = readOwner(c, in);
+              validateSourceArtifact(root, execPath);
+              return new SourceArtifact(root, execPath, owner);
+            }));
+    registry.add(
+        typed(
+            DerivedArtifact.class,
+            (c, value, out) -> {
+              if (value.getClass() != DerivedArtifact.class) {
+                throw invalid("Unsupported derived artifact subclass");
+              }
+              c.serialize(value.getRoot(), out);
+              c.serialize(value.getExecPath(), out);
+              c.serialize(value.getGeneratingActionKey(), out);
+            },
+            (c, in) -> {
+              ArtifactRoot root = read(c, in, ArtifactRoot.class);
+              PathFragment path = read(c, in, PathFragment.class);
+              ActionLookupData key = read(c, in, ActionLookupData.class);
+              if (root.isSourceRoot()
+                  || path.isAbsolute()
+                  || path.containsUplevelReferences()
+                  || !path.startsWith(root.getExecPath())
+                  || path.equals(root.getExecPath())) {
+                throw invalid("Invalid ordinary derived artifact path");
+              }
+              DerivedArtifact artifact =
+                  DerivedArtifact.create(root, path, key.getActionLookupKey());
+              artifact.setGeneratingActionKey(key);
+              return artifact;
+            }));
+    registry.add(
+        typed(
+            RepositoryMapping.class,
+            (c, value, out) -> {
+              c.serialize(value.entries(), out);
+              c.serialize(value.contextRepo(), out);
+            },
+            (c, in) ->
+                RepositoryMapping.create(
+                    checkedMap(read(c, in, ImmutableMap.class), String.class, RepositoryName.class),
+                    read(c, in, RepositoryName.class))));
+    registry.add(
+        typed(
+            Package.Metadata.class,
+            NativeAnalysisObjectCodecs::writeMetadata,
+            NativeAnalysisObjectCodecs::readMetadata));
+    registry.add(
+        typed(
+            PackageGroupContents.class,
+            NativeAnalysisObjectCodecs::writeVisibility,
+            NativeAnalysisObjectCodecs::readVisibility));
+  }
+
+  private static void writeOwner(SerializationContext c, ArtifactOwner owner, CodedOutputStream out)
+      throws SerializationException, IOException {
+    if (owner != ArtifactOwner.NULL_OWNER && !(owner instanceof ConfiguredTargetKey)) {
+      throw invalid("Unsupported source artifact owner");
+    }
+    c.serialize(owner, out);
+  }
+
+  private static ArtifactOwner readOwner(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    Object owner = c.deserialize(in);
+    if (owner == ArtifactOwner.NULL_OWNER || owner instanceof ConfiguredTargetKey) {
+      return (ArtifactOwner) owner;
+    }
+    throw invalid("Unsupported source artifact owner");
+  }
+
+  private static void validatePackagePath(PathFragment path) throws SerializationException {
+    if (path.isAbsolute()
+        || path.containsUplevelReferences()
+        || LabelValidator.validatePackageName(path.getPathString()) != null) {
+      throw invalid("Invalid package fragment");
+    }
+  }
+
+  private static void validateSourceArtifact(ArtifactRoot root, PathFragment path)
+      throws SerializationException {
+    if (!root.isSourceRoot()
+        || root.getRoot().isAbsolute()
+        || path.isAbsolute()
+        || path.containsUplevelReferences()
+        || path.isEmpty()) {
+      throw invalid("Unsupported source artifact root/path");
+    }
+    if (root.isExternal() && (path.segmentCount() < 3 || !path.getSegment(0).equals("external"))) {
+      throw invalid("Unsupported external source artifact layout");
+    }
+  }
+
+  private static void writeArtifactRoot(
+      SerializationContext c, ArtifactRoot root, CodedOutputStream out)
+      throws SerializationException, IOException {
+    out.writeUInt32NoTag(root.getRootType().ordinal());
+    c.serialize(root.getRoot(), out);
+    c.serialize(root.getExecPath(), out);
+  }
+
+  private static ArtifactRoot readArtifactRoot(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    ArtifactRoot.RootType type = enumValue(ROOT_TYPES, in.readUInt32());
+    Root root = read(c, in, Root.class);
+    PathFragment execPath = read(c, in, PathFragment.class);
+    if (type != ArtifactRoot.RootType.OUTPUT) {
+      if (!execPath.isEmpty()) {
+        throw invalid("Source artifact root with execution path");
+      }
+      return type == ArtifactRoot.RootType.MAIN_SOURCE
+          ? ArtifactRoot.asSourceRoot(root)
+          : ArtifactRoot.asExternalSourceRoot(root);
+    }
+    if (root.isAbsolute()
+        || execPath.isEmpty()
+        || execPath.isAbsolute()
+        || execPath.containsUplevelReferences()) {
+      throw invalid("Invalid derived artifact root");
+    }
+    PathFragment physical = root.asPath().asFragment();
+    int prefixLength = physical.segmentCount() - execPath.segmentCount();
+    if (prefixLength < 0 || !physical.subFragment(prefixLength).equals(execPath)) {
+      throw invalid("Derived artifact root does not end with its execution path");
+    }
+    admission(c).reserveObjects(3);
+    return ArtifactRoot.asDerivedRoot(
+        root.asPath().getFileSystem().getPath(physical.subFragment(0, prefixLength)),
+        type,
+        execPath);
+  }
+
+  @SuppressWarnings("rawtypes")
+  private static void writeNestedSet(SerializationContext c, NestedSet value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    if (value.isFromStorage() || !value.isReady()) {
+      throw invalid("Stored/future nested sets require a separate ownership codec");
+    }
+    Object children = value.getChildren();
+    validateNestedSet(value.getApproxDepth(), children, value.getOwner(), value.getIndex());
+    out.writeUInt32NoTag(value.getOrder().ordinal());
+    out.writeUInt32NoTag(value.getApproxDepth());
+    c.serialize(children, out);
+    dagState(c).validate(children, value.getApproxDepth());
+    c.serialize(value.getOwner(), out);
+    out.writeUInt32NoTag(value.getIndex());
+  }
+
+  private static NestedSet<?> readNestedSet(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    Order order = enumValue(ORDERS, in.readUInt32());
+    int depth = in.readUInt32();
+    // Check the numeric bound before reading even the bounded children.
+    if (depth < 0 || depth > dagState(c).maximumDepth) {
+      throw invalid("Nested-set depth exceeds limit");
+    }
+    Object children = c.deserialize(in);
+    Object owner = c.deserialize(in);
+    int index = in.readUInt32();
+    validateNestedSet(depth, children, owner, index);
+    dagState(c).validate(children, depth);
+    return NestedSet.forDeserialization(order, depth, children, owner, index);
+  }
+
+  private static void validateNestedSet(int depth, Object children, Object owner, int index)
+      throws SerializationException {
+    if (depth < 0
+        || depth > MAX_DAG_DEPTH
+        || index < 0
+        || (owner == null && index != 0)
+        || (owner != null && !(owner instanceof ConfiguredTargetKey))
+        || children == null) {
+      throw invalid("Unsupported nested-set metadata");
+    }
+    if (children == EMPTY_CHILDREN) {
+      if (depth != 0 || owner != null) {
+        throw invalid("Noncanonical empty nested set");
+      }
+    } else if (children instanceof Object[] array) {
+      if (array.length < 2 || depth < 2) {
+        throw invalid("Noncanonical compound nested set");
+      }
+    } else if (depth != 1) {
+      throw invalid("Noncanonical singleton nested-set depth");
+    }
+  }
+
+  private static void writeArray(SerializationContext c, Object[] value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    collection(admission(c), value.length, 8, 16);
+    out.writeUInt32NoTag(value.length);
+    for (Object element : value) {
+      if (element == null) {
+        throw invalid("Null analysis DAG element");
+      }
+      c.serialize(element, out);
+    }
+    dagState(c).record(value);
+  }
+
+  private static Object[] readArray(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    int length = count(c, in, 8, 16);
+    Object[] result = new Object[length];
+    for (int i = 0; i < length; i++) {
+      result[i] = c.deserialize(in);
+      if (result[i] == null) {
+        throw invalid("Null analysis DAG element");
+      }
+    }
+    dagState(c).record(result);
+    return result;
+  }
+
+  @SuppressWarnings("rawtypes")
+  private static void writeList(SerializationContext c, ImmutableList value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    collection(admission(c), value.size(), 8, 32);
+    out.writeUInt32NoTag(value.size());
+    for (Object element : value) {
+      requireListElement(element);
+      c.serialize(element, out);
+    }
+  }
+
+  private static ImmutableList<?> readList(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    int size = count(c, in, 16, 64);
+    admission(c).reserveObjects(1);
+    var result = ImmutableList.builderWithExpectedSize(size);
+    for (int i = 0; i < size; i++) {
+      Object item = nonnull(c.deserialize(in));
+      requireListElement(item);
+      result.add(item);
+    }
+    return result.build();
+  }
+
+  @SuppressWarnings("rawtypes")
+  private static void writeSet(SerializationContext c, ImmutableSet value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    if (value instanceof java.util.SortedSet) {
+      throw invalid("Sorted analysis set is unsupported");
+    }
+    collection(admission(c), value.size(), 8, 32);
+    out.writeUInt32NoTag(value.size());
+    for (Object element : value) {
+      requireHashSafeLeaf(element);
+      c.serialize(element, out);
+    }
+  }
+
+  private static ImmutableSet<?> readSet(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    int size = count(c, in, 32, 96);
+    admission(c).reserveObjects(2);
+    var result = ImmutableSet.builderWithExpectedSize(size);
+    for (int i = 0; i < size; i++) {
+      Object item = nonnull(c.deserialize(in));
+      requireHashSafeLeaf(item);
+      result.add(item);
+    }
+    var built = result.build();
+    if (built.size() != size) {
+      throw invalid("Duplicate analysis set element");
+    }
+    return built;
+  }
+
+  @SuppressWarnings("rawtypes")
+  private static void writeMap(SerializationContext c, ImmutableMap value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    if (value instanceof java.util.SortedMap) {
+      throw invalid("Sorted analysis map is unsupported");
+    }
+    collection(admission(c), value.size(), 16, 32);
+    out.writeUInt32NoTag(value.size());
+    for (Object item : value.entrySet()) {
+      var entry = (java.util.Map.Entry<?, ?>) item;
+      requireHashSafeLeaf(entry.getKey());
+      requireHashSafeLeaf(entry.getValue());
+      c.serialize(entry.getKey(), out);
+      c.serialize(entry.getValue(), out);
+    }
+  }
+
+  private static ImmutableMap<?, ?> readMap(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    int size = count(c, in, 48, 96);
+    admission(c).reserveObjects(size + 2);
+    var result = ImmutableMap.builderWithExpectedSize(size);
+    for (int i = 0; i < size; i++) {
+      Object key = nonnull(c.deserialize(in));
+      Object value = nonnull(c.deserialize(in));
+      requireHashSafeLeaf(key);
+      requireHashSafeLeaf(value);
+      result.put(key, value);
+    }
+    return result.buildOrThrow();
+  }
+
+  private static void writeMetadata(
+      SerializationContext c, Package.Metadata value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    c.serialize(value.packageIdentifier(), out);
+    c.serialize(value.buildFilename(), out);
+    c.serialize(value.buildFileLabel(), out);
+    c.serialize(value.workspaceName(), out);
+    c.serialize(value.repositoryMapping(), out);
+    c.serialize(value.associatedModuleName().orElse(null), out);
+    c.serialize(value.associatedModuleVersion().orElse(null), out);
+    out.writeUInt32NoTag(
+        value.configSettingVisibilityPolicy() == null
+            ? 0
+            : value.configSettingVisibilityPolicy().ordinal() + 1);
+    out.writeBoolNoTag(value.succinctTargetNotFoundErrors());
+    c.serialize(value.sourceRoot(), out);
+  }
+
+  private static Package.Metadata readMetadata(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    PackageIdentifier pkg = read(c, in, PackageIdentifier.class);
+    RootedPath buildPath = read(c, in, RootedPath.class);
+    Label label = read(c, in, Label.class);
+    String workspace = read(c, in, String.class);
+    RepositoryMapping mapping = read(c, in, RepositoryMapping.class);
+    String module = nullable(c, in, String.class);
+    String version = nullable(c, in, String.class);
+    int policy = in.readUInt32();
+    var visibility = policy == 0 ? null : enumValue(VISIBILITY_POLICIES, policy - 1);
+    boolean succinct = readBoolean(in);
+    Root source = read(c, in, Root.class);
+    if (!pkg.equals(label.getPackageIdentifier())) {
+      throw invalid("Package metadata label differs");
+    }
+    admission(c).reserveObjects(2);
+    return new Package.Metadata(
+        pkg,
+        buildPath,
+        label,
+        workspace,
+        mapping,
+        Optional.ofNullable(module),
+        Optional.ofNullable(version),
+        visibility,
+        succinct,
+        source);
+  }
+
+  private static void writeVisibility(
+      SerializationContext c, PackageGroupContents value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    c.serialize(value.singlePackagePositives(), out);
+    c.serialize(value.allPackagesBeneathPositives(), out);
+    out.writeBoolNoTag(value.hasPositiveAllPackages());
+    c.serialize(value.singlePackageNegatives(), out);
+    c.serialize(value.allPackagesBeneathNegatives(), out);
+    out.writeBoolNoTag(value.hasPrivate());
+    out.writeBoolNoTag(value.hasNegativeAllPackages());
+  }
+
+  private static PackageGroupContents readVisibility(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    ImmutableSet<PackageIdentifier> positive =
+        checkedSet(read(c, in, ImmutableSet.class), PackageIdentifier.class);
+    ImmutableList<PackageIdentifier> below =
+        checkedList(read(c, in, ImmutableList.class), PackageIdentifier.class);
+    boolean all = readBoolean(in);
+    ImmutableSet<PackageIdentifier> negative =
+        checkedSet(read(c, in, ImmutableSet.class), PackageIdentifier.class);
+    ImmutableList<PackageIdentifier> negativeBelow =
+        checkedList(read(c, in, ImmutableList.class), PackageIdentifier.class);
+    return new PackageGroupContents(
+        positive, below, all, negative, negativeBelow, readBoolean(in), readBoolean(in));
+  }
+
+  private static void writeString(SerializationContext c, String value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    if (value.length() > MAX_TEXT_BYTES) {
+      throw invalid("Analysis text exceeds limit");
+    }
+    int bytes = 0;
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (Character.isHighSurrogate(ch)) {
+        if (++i == value.length() || !Character.isLowSurrogate(value.charAt(i))) {
+          throw invalid("Malformed analysis Unicode");
+        }
+        bytes += 4;
+      } else if (Character.isLowSurrogate(ch)) {
+        throw invalid("Malformed analysis Unicode");
+      } else {
+        bytes += ch < 128 ? 1 : ch < 2048 ? 2 : 3;
+      }
+      if (bytes > MAX_TEXT_BYTES) {
+        throw invalid("Analysis UTF-8 exceeds limit");
+      }
+    }
+    admission(c).reserveObjects(1);
+    admission(c).reserveBytes(bytes + 16L);
+    byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+    out.writeUInt32NoTag(encoded.length);
+    out.writeRawBytes(encoded);
+  }
+
+  private static String readString(DeserializationContext c, CodedInputStream in)
+      throws SerializationException, IOException {
+    int size = in.readUInt32();
+    if (size < 0 || size > MAX_TEXT_BYTES) {
+      throw invalid("Analysis text length exceeds limit");
+    }
+    available(in, size);
+    admission(c).reserveObjects(5);
+    admission(c).reserveBytes(5L * size + 128);
+    byte[] bytes = in.readRawBytes(size);
+    try {
+      return StandardCharsets.UTF_8
+          .newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(bytes))
+          .toString();
+    } catch (CharacterCodingException e) {
+      throw new SerializationException("Invalid analysis UTF-8", e);
+    }
+  }
+
+  static Admission admission(SerializationDependencyProvider c) throws SerializationException {
+    try {
+      Admission result = c.getDependency(Admission.class);
+      if (result == null) {
+        throw invalid("Analysis object codecs require bounded admission");
+      }
+      return result;
+    } catch (NullPointerException e) {
+      throw new SerializationException("Analysis object codecs require bounded admission", e);
+    }
+  }
+
+  static int count(DeserializationContext c, CodedInputStream in, int bytes, int overhead)
+      throws SerializationException, IOException {
+    int count = in.readUInt32();
+    available(in, count);
+    collection(admission(c), count, bytes, overhead);
+    return count;
+  }
+
+  static void collection(Admission a, int count, int bytes, int overhead)
+      throws SerializationException {
+    if (count < 0 || count > MAX_COLLECTION) {
+      throw invalid("Analysis collection exceeds limit");
+    }
+    a.reserveCollection(count, bytes, overhead);
+  }
+
+  private static void available(CodedInputStream in, int bytes) throws SerializationException {
+    int remaining = in.getBytesUntilLimit();
+    if (bytes < 0 || remaining < 0 || bytes > remaining) {
+      throw invalid("Truncated analysis record");
+    }
+  }
+
+  static boolean readBoolean(CodedInputStream in) throws SerializationException, IOException {
+    int value = in.readRawByte() & 255;
+    if (value > 1) {
+      throw invalid("Noncanonical analysis boolean");
+    }
+    return value != 0;
+  }
+
+  private static PathFragment canonicalPath(String value) throws SerializationException {
+    PathFragment path = PathFragment.create(value);
+    if (!path.getPathString().equals(value)) {
+      throw invalid("Noncanonical analysis path");
+    }
+    return path;
+  }
+
+  static <T> T enumValue(T[] values, int index) throws SerializationException {
+    if (index < 0 || index >= values.length) {
+      throw invalid("Unknown analysis enum value");
+    }
+    return values[index];
+  }
+
+  static <T> T read(DeserializationContext c, CodedInputStream in, Class<T> type)
+      throws SerializationException, IOException {
+    T result = nullable(c, in, type);
+    if (result == null) {
+      throw invalid("Null analysis field: " + type.getName());
+    }
+    return result;
+  }
+
+  @Nullable
+  static <T> T nullable(DeserializationContext c, CodedInputStream in, Class<T> type)
+      throws SerializationException, IOException {
+    Object result = c.deserialize(in);
+    if (result != null && !type.isInstance(result)) {
+      throw invalid("Unexpected analysis field type: " + result.getClass().getName());
+    }
+    return type.cast(result);
+  }
+
+  private static Object nonnull(Object value) throws SerializationException {
+    if (value == null) {
+      throw invalid("Null immutable analysis collection element");
+    }
+    return value;
+  }
+
+  private static void requireListElement(Object value) throws SerializationException {
+    if (value instanceof PackageGroupContents) {
+      return;
+    }
+    requireHashSafeLeaf(value);
+  }
+
+  /** Reject recursively hashed containers before Guava builders can call their hashCode. */
+  private static void requireHashSafeLeaf(Object value) throws SerializationException {
+    if (value instanceof String
+        || value instanceof Label
+        || value instanceof PackageIdentifier
+        || value instanceof RepositoryName
+        || value instanceof PathFragment
+        || value instanceof ConfiguredTargetKey
+        || value instanceof BuildConfigurationKey
+        || value instanceof ActionLookupData
+        || value instanceof Artifact
+        || value instanceof Root
+        || value instanceof RootedPath
+        || value instanceof ArtifactRoot
+        || value instanceof Package.Metadata
+        || value instanceof NestedSet<?>) {
+      return;
+    }
+    throw invalid("Unsupported recursive or unknown analysis collection element");
+  }
+
+  @SuppressWarnings("unchecked")
+  static <T> ImmutableList<T> checkedList(ImmutableList<?> value, Class<T> type)
+      throws SerializationException {
+    for (Object item : value) {
+      if (!type.isInstance(item)) {
+        throw invalid("Analysis list element type");
+      }
+    }
+    return (ImmutableList<T>) value;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> ImmutableSet<T> checkedSet(ImmutableSet<?> value, Class<T> type)
+      throws SerializationException {
+    for (Object item : value) {
+      if (!type.isInstance(item)) {
+        throw invalid("Analysis set element type");
+      }
+    }
+    return (ImmutableSet<T>) value;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <K, V> ImmutableMap<K, V> checkedMap(
+      ImmutableMap<?, ?> value, Class<K> keyType, Class<V> valueType)
+      throws SerializationException {
+    for (var entry : value.entrySet()) {
+      if (!keyType.isInstance(entry.getKey()) || !valueType.isInstance(entry.getValue())) {
+        throw invalid("Analysis map element type");
+      }
+    }
+    return (ImmutableMap<K, V>) value;
+  }
+
+  static SerializationException invalid(String message) {
+    return new SerializationException(message);
+  }
+
+  @FunctionalInterface
+  interface Encoder<T> {
+    void write(SerializationContext c, T value, CodedOutputStream out)
+        throws SerializationException, IOException;
+  }
+
+  @FunctionalInterface
+  interface Decoder<T> {
+    T read(DeserializationContext c, CodedInputStream in)
+        throws SerializationException, IOException;
+  }
+
+  static <T> ObjectCodec<T> typed(Class<T> type, Encoder<T> encoder, Decoder<T> decoder) {
+    return new ObjectCodec<>() {
+      @Override
+      public Class<T> getEncodedClass() {
+        return type;
+      }
+
+      @Override
+      public boolean autoRegister() {
+        return false;
+      }
+
+      @Override
+      public void serialize(SerializationContext c, T value, CodedOutputStream out)
+          throws SerializationException, IOException {
+        admission(c);
+        try {
+          encoder.write(c, value, out);
+        } catch (RuntimeException e) {
+          throw new SerializationException("Invalid native analysis " + type.getName(), e);
+        }
+      }
+
+      @Override
+      public T deserialize(DeserializationContext c, CodedInputStream in)
+          throws SerializationException, IOException {
+        admission(c);
+        try {
+          return decoder.read(c, in);
+        } catch (RuntimeException e) {
+          throw new SerializationException("Invalid native analysis " + type.getName(), e);
+        }
+      }
+    };
+  }
+}

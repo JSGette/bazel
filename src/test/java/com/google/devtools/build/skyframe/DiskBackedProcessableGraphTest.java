@@ -2309,6 +2309,129 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void discardedPreparationFencesNewOriginalScopesAndPreservesAnIssuedScope()
+      throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    startNode("scoped-preparation");
+    var original = new FakeReference("persisted");
+    original.scoped = true;
+    var prepared =
+        disk.prepareExternalValue(key("scoped-preparation"), original).get(10, TimeUnit.SECONDS);
+    assertThat(prepared.usesReadScopes()).isTrue();
+    var reader = prepared.openReadScope();
+    prepared.close();
+    assertThrows(SkyValueReference.UnavailableException.class, prepared::openReadScope);
+    try (var lease = reader.acquireResident()) {
+      assertThat(lease.value()).isEqualTo(new StringValue("persisted"));
+    }
+    reader.closeAsync().get(10, TimeUnit.SECONDS);
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    assertThat(values.owners).isEmpty();
+  }
+
+  @Test
+  public void scopedFailedDecodedCloseRemainsOwnedAfterAllCallerWrappersAreCollected()
+      throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("failed-scoped-reader");
+    node.setValue(
+        disk.prepareExternalValue(key("failed-scoped-reader"), new FakeReference("persisted"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    values.failRestoredLease.set(true);
+    var weak = failScopedReadAndForget(node);
+    GcFinalization.awaitClear(weak.get(0));
+    GcFinalization.awaitClear(weak.get(1));
+    assertThat(weak.get(2).get()).isNotNull();
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(1);
+    assertThat(values.restoredReleases.get()).isEqualTo(0);
+    assertThrows(
+        java.util.concurrent.ExecutionException.class,
+        () -> disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS));
+    values.failRestoredLease.set(false);
+    disk.retryExternalCleanup().get(10, TimeUnit.SECONDS);
+    GcFinalization.awaitClear(weak.get(2));
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThat(values.restoredReleases.get()).isEqualTo(1);
+  }
+
+  private static List<WeakReference<?>> failScopedReadAndForget(NodeEntry node) throws Exception {
+    var descriptor = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var scope = descriptor.openReadScope();
+    scope.requestResident().get(10, TimeUnit.SECONDS);
+    var lease = scope.acquireResident();
+    assertThrows(IllegalStateException.class, lease::close);
+    var retiring = scope.closeAsync();
+    assertThat(retiring.isDone()).isTrue();
+    return List.of(
+        new WeakReference<>(descriptor), new WeakReference<>(scope), new WeakReference<>(lease));
+  }
+
+  @Test
+  public void successfulScopeCleanupRetryCannotEraseUnreportedAsynchronousFailure()
+      throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("unreported-scoped-reader");
+    node.setValue(
+        disk.prepareExternalValue(key("unreported-scoped-reader"), new FakeReference("persisted"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var descriptor = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var scope = descriptor.openReadScope();
+    scope.requestResident().get(10, TimeUnit.SECONDS);
+    var release = SettableFuture.<Void>create();
+    values.restoredRelease = release;
+    var failedClose = scope.closeAsync();
+    GcFinalization.awaitDone(() -> values.restoredReleases.get() == 1);
+    release.setException(new IOException("unreported scoped cleanup"));
+    GcFinalization.awaitDone(failedClose::isDone);
+    values.restoredRelease = Futures.immediateVoidFuture();
+    scope.closeAsync().get(10, TimeUnit.SECONDS);
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThrows(
+        java.util.concurrent.ExecutionException.class,
+        () -> disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS));
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void refusedScopeAcquisitionRetiresItsPartialOwnerWithoutGc() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("scope-capacity-reader");
+    node.setValue(
+        disk.prepareExternalValue(key("scope-capacity-reader"), new FakeReference("persisted"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var descriptor = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    values.retainGate = SettableFuture.create();
+    var pending = new ArrayList<ListenableFuture<DiskBackedProcessableGraph.PreparedValue>>();
+    for (int i = 0; i < 32; i++) {
+      String name = "blocked-prepare-" + i;
+      startNode(name);
+      pending.add(disk.prepareExternalValue(key(name), new FakeReference("blocked")));
+    }
+    var scope = descriptor.openReadScope();
+    assertThrows(
+        java.util.concurrent.ExecutionException.class,
+        () -> scope.requestResident().get(10, TimeUnit.SECONDS));
+    scope.closeAsync().get(10, TimeUnit.SECONDS);
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThat(values.restores.get()).isEqualTo(0);
+    values.retainGate.set("blocked".getBytes(UTF_8));
+    for (var prepared : pending) {
+      prepared.get(10, TimeUnit.SECONDS).close();
+    }
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+  }
+
+  @Test
   public void fullUnpublishedCleanupQueueFailsFenceAndRetainsRequiredRetryOwnership()
       throws Exception {
     FakeExternalValues values = new FakeExternalValues();
@@ -2352,9 +2475,44 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     final StringValue value;
     boolean published;
     boolean closed;
+    boolean scoped;
+    final AtomicBoolean failLease;
 
     FakeReference(String value) {
+      this(value, new AtomicBoolean());
+    }
+
+    FakeReference(String value, AtomicBoolean failLease) {
       this.value = new StringValue(value);
+      this.failLease = failLease;
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return scoped;
+    }
+
+    @Override
+    public ReadScope openReadScope() {
+      if (!scoped) {
+        return null;
+      }
+      return new ReadScope() {
+        @Override
+        public Lease acquireResident() {
+          return FakeReference.this.acquireResident();
+        }
+
+        @Override
+        public ListenableFuture<Void> requestResident() {
+          return FakeReference.this.requestResident();
+        }
+
+        @Override
+        public ListenableFuture<Void> closeAsync() {
+          return Futures.immediateVoidFuture();
+        }
+      };
     }
 
     @Override
@@ -2370,7 +2528,11 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
         }
 
         @Override
-        public void close() {}
+        public void close() {
+          if (failLease.get()) {
+            throw new IllegalStateException("injected scoped decoded lease cleanup");
+          }
+        }
       };
     }
 
@@ -2401,9 +2563,13 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     final AtomicInteger releases = new AtomicInteger();
     final AtomicInteger discards = new AtomicInteger();
     final AtomicInteger publications = new AtomicInteger();
+    final AtomicInteger restoredReleases = new AtomicInteger();
+    final AtomicBoolean failRestoredLease = new AtomicBoolean();
+    volatile ListenableFuture<Void> restoredRelease = Futures.immediateVoidFuture();
     boolean failRetainAfterCommit;
     boolean failDiscard;
     SettableFuture<SkyValueReference> restoreGate;
+    SettableFuture<byte[]> retainGate;
 
     @Override
     public UUID runtimeEpoch() {
@@ -2436,6 +2602,9 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       retains.incrementAndGet();
       StringValue value = ((FakeReference) reference).value;
       owners.put(owner, value);
+      if (retainGate != null) {
+        return retainGate;
+      }
       return failRetainAfterCommit
           ? Futures.immediateFailedFuture(new IOException("injected failure after retain commit"))
           : Futures.immediateFuture(value.getValue().getBytes(UTF_8));
@@ -2448,13 +2617,20 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
       assertThat(owners.get(owner).getValue()).isEqualTo(new String(descriptor, UTF_8));
       return restoreGate != null
           ? restoreGate
-          : Futures.immediateFuture(new FakeReference(new String(descriptor, UTF_8)));
+          : Futures.immediateFuture(
+              new FakeReference(new String(descriptor, UTF_8), failRestoredLease));
     }
 
     @Override
     public ListenableFuture<Void> releaseRestored(SkyValueReference reference) {
-      ((FakeReference) reference).close();
-      return Futures.immediateVoidFuture();
+      restoredReleases.incrementAndGet();
+      return Futures.transform(
+          restoredRelease,
+          unused -> {
+            ((FakeReference) reference).close();
+            return null;
+          },
+          MoreExecutors.directExecutor());
     }
 
     @Override

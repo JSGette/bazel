@@ -53,6 +53,9 @@ final class ExternalValueRestorationRegistry {
   private SettableFuture<Void> terminated = SettableFuture.create();
   @Nullable private Thread dispatcher;
   @Nullable private IOException dispatcherFailure;
+  // One bounded error certificate survives a successful retry until a graph fence delivers it.
+  // A scope close future alone is not an acknowledgement: compatibility callers may drop it.
+  @Nullable private IOException unreportedFailure;
   private boolean closing;
   private boolean dispatcherExited;
 
@@ -160,7 +163,7 @@ final class ExternalValueRestorationRegistry {
   }
 
   synchronized boolean isTerminal() {
-    return closing && owners.isEmpty() && dispatcherExited;
+    return closing && owners.isEmpty() && dispatcherExited && unreportedFailure == null;
   }
 
   synchronized int ownerCountForTesting() {
@@ -177,6 +180,9 @@ final class ExternalValueRestorationRegistry {
 
   @Nullable
   synchronized IOException failure() {
+    if (unreportedFailure != null) {
+      return unreportedFailure;
+    }
     if (dispatcherFailure != null) {
       return dispatcherFailure;
     }
@@ -188,12 +194,25 @@ final class ExternalValueRestorationRegistry {
     return null;
   }
 
+  synchronized void acknowledgeFailure(IOException failure) {
+    if (unreportedFailure == failure) {
+      unreportedFailure = null;
+    }
+  }
+
+  private void recordFailure(IOException failure) {
+    if (unreportedFailure == null) {
+      unreportedFailure = failure;
+    }
+  }
+
   ListenableFuture<Void> whenIdle() {
     List<ListenableFuture<?>> pending = new ArrayList<>();
     synchronized (this) {
       collectLocked();
       IOException failure = failure();
       if (failure != null) {
+        acknowledgeFailure(failure);
         return Futures.immediateFailedFuture(failure);
       }
       for (Owner owner : owners) {
@@ -213,7 +232,20 @@ final class ExternalValueRestorationRegistry {
         pending.add(terminated);
       }
     }
-    return Futures.whenAllSucceed(pending).call(() -> null, MoreExecutors.directExecutor());
+    var result =
+        Futures.whenAllSucceed(pending).call(() -> (Void) null, MoreExecutors.directExecutor());
+    result.addListener(
+        () -> {
+          try {
+            Futures.getDone(result);
+          } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException failure) {
+              acknowledgeFailure(failure);
+            }
+          }
+        },
+        MoreExecutors.directExecutor());
+    return Futures.nonCancellationPropagating(result);
   }
 
   @Nullable
@@ -327,6 +359,7 @@ final class ExternalValueRestorationRegistry {
   private FailureNotification failDispatcherLocked(IOException failure) {
     List<SettableFuture<Void>> failed = new ArrayList<>();
     dispatcherFailure = failure;
+    recordFailure(failure);
     failed.add(terminated);
     for (Owner owner : owners) {
       failed.add(owner.cleanupAttempt);
@@ -535,6 +568,7 @@ final class ExternalValueRestorationRegistry {
                 cleanupStarted = false;
                 cleanupFailure = new IOException("Cannot release restored graph read-pin owner", e);
                 failure = cleanupFailure;
+                recordFailure(failure);
                 completion = cleanupAttempt;
                 ExternalValueRestorationRegistry.this.notifyAll();
               }
@@ -556,6 +590,21 @@ final class ExternalValueRestorationRegistry {
       }
       if (failure != null) {
         failure.deliver();
+      }
+    }
+
+    /** One reader's nonblocking retirement attempt; the registry retains any unfinished work. */
+    ListenableFuture<Void> closeAsync() {
+      boolean retry;
+      synchronized (ExternalValueRestorationRegistry.this) {
+        retry = retiring && (failure() != null || dispatcherFailure != null);
+      }
+      if (retry) {
+        ExternalValueRestorationRegistry.this.retry();
+      }
+      close();
+      synchronized (ExternalValueRestorationRegistry.this) {
+        return Futures.nonCancellationPropagating(cleanupAttempt);
       }
     }
 
@@ -753,6 +802,9 @@ final class ExternalValueRestorationRegistry {
           }
           failure = new IOException("Cannot close restored decoded lease", cause);
           reported = failure;
+          if (retryClaimed) {
+            recordFailure(reported);
+          }
           attempt = cleanupAttempt;
           ExternalValueRestorationRegistry.this.notifyAll();
         }

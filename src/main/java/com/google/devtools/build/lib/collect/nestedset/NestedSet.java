@@ -105,10 +105,15 @@ public abstract sealed class NestedSet<E> {
     return new Nested<>(order, depth, deserializationFuture, /* owner= */ null, /* index= */ 0);
   }
 
-  /** Constructs a deserialized NestedSet with the owner and index it was serialized with. */
+  /**
+   * Constructs a deserialized NestedSet with the owner and index it was serialized with.
+   *
+   * <p>Audited local codecs may use this factory to retain backing-array aliasing without builder
+   * normalization. Such codecs must validate their materialized DAG and metadata before calling it.
+   */
   @AutoCodec.Instantiator
   @VisibleForSerialization
-  static <E> NestedSet<E> forDeserialization(
+  public static <E> NestedSet<E> forDeserialization(
       Order order, int approxDepth, Object children, @Nullable Object owner, int index) {
     Preconditions.checkState(!(children instanceof ListenableFuture), children);
     // Deserialization does it own interning, so we don't need to intern here.

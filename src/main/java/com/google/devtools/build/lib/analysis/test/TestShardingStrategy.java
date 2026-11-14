@@ -19,8 +19,39 @@ import com.google.devtools.common.options.Converters.IntegerConverter;
 import com.google.devtools.common.options.OptionsParsingException;
 
 /** A strategy for running the same tests in many processes. */
-interface TestShardingStrategy {
+public interface TestShardingStrategy {
   int getNumberOfShards(int shardCountFromAttr);
+
+  /** Exact finite wire representation: -1 explicit, -2 disabled, nonnegative forced count. */
+  static int serializationCode(TestShardingStrategy strategy) {
+    if (strategy == TestShardingStrategyNotForced.EXPLICIT) {
+      return -1;
+    }
+    if (strategy == TestShardingStrategyNotForced.DISABLED) {
+      return -2;
+    }
+    if (strategy instanceof TestShardingStrategyForced forced) {
+      int count = forced.getNumberOfShards(0);
+      if (count >= 0) {
+        return count;
+      }
+    }
+    throw new IllegalArgumentException("Unsupported test sharding strategy");
+  }
+
+  /** Reconstructs a native strategy without changing its implementation's equality semantics. */
+  static TestShardingStrategy fromSerializationCode(int code) {
+    return switch (code) {
+      case -1 -> TestShardingStrategyNotForced.EXPLICIT;
+      case -2 -> TestShardingStrategyNotForced.DISABLED;
+      default -> {
+        if (code < 0) {
+          throw new IllegalArgumentException("Invalid test sharding strategy code");
+        }
+        yield new TestShardingStrategyForced(code);
+      }
+    };
+  }
 
   /** Converts to {@link TestShardingStrategy}. */
   final class ShardingStrategyConverter extends Converter.Contextless<TestShardingStrategy> {
