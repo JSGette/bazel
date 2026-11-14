@@ -1211,7 +1211,7 @@ public final class SkyframeBuildView {
     for (SkyValue value : evaluationResult.values()) {
       if (value instanceof ExclusiveTestBuildDriverValue) {
         exclusiveTests.add(
-            ((ExclusiveTestBuildDriverValue) value).getExclusiveTestConfiguredTarget());
+            ((ExclusiveTestBuildDriverValue) value).readExclusiveTestConfiguredTargetForResult());
       }
     }
     return exclusiveTests.build();
@@ -1312,7 +1312,7 @@ public final class SkyframeBuildView {
       if (value == null) {
         continue;
       }
-      ConfiguredTargetValue ctValue = (ConfiguredTargetValue) value.getWrappedSkyValue();
+      ConfiguredTargetValue ctValue = (ConfiguredTargetValue) value.readWrappedValueForResult();
       cts.add(ctValue.getConfiguredTarget());
 
       BuildConfigurationKey configurationKey = ctValue.getConfiguredTarget().getConfigurationKey();

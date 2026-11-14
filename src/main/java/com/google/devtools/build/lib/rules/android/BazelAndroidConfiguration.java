@@ -62,6 +62,16 @@ public class BazelAndroidConfiguration extends Fragment {
     this.mergeAndroidManifestPermissions = options.getMergeAndroidManifestPermissions();
   }
 
+  private BazelAndroidConfiguration(boolean mergeAndroidManifestPermissions) {
+    this.mergeAndroidManifestPermissions = mergeAndroidManifestPermissions;
+  }
+
+  /** Restores the exact stored scalar without constructing or consulting options. */
+  public static BazelAndroidConfiguration fromSerialization(
+      boolean mergeAndroidManifestPermissions) {
+    return new BazelAndroidConfiguration(mergeAndroidManifestPermissions);
+  }
+
   @StarlarkMethod(
       name = "merge_android_manifest_permissions",
       structField = true,

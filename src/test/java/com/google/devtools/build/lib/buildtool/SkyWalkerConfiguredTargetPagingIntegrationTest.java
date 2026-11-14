@@ -8,6 +8,7 @@ import static com.google.devtools.build.lib.skyframe.serialization.Serialization
 import static com.google.devtools.build.lib.skyframe.serialization.SerializationRegistrySetupHelpers.makeReferenceConstants;
 import static com.google.devtools.build.lib.skyframe.serialization.testutils.RoundTripping.fromBytesWithSkyframe;
 import static com.google.devtools.build.lib.skyframe.serialization.testutils.RoundTripping.toBytesMemoizedAndBlocking;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.collect.ImmutableList;
@@ -38,6 +39,8 @@ import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.RuleClassProvider;
 import com.google.devtools.build.lib.pkgcache.PackagePathCodecDependencies;
+import com.google.devtools.build.lib.skyframe.BuildDriverKey;
+import com.google.devtools.build.lib.skyframe.BuildDriverValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
@@ -338,6 +341,117 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
             "Native configured-target discard gate failed", discardFailure.get());
       }
       assertThat(discardCalls.get()).isEqualTo(1);
+    } finally {
+      getSkyframeExecutor().setConfiguredTargetValueDecoratorForTesting(null);
+      getSkyframeExecutor().resetEvaluator();
+      io.shutdown();
+      assertThat(Uninterruptibles.awaitTerminationUninterruptibly(io, 30, TimeUnit.SECONDS))
+          .isTrue();
+      if (reference.get() != null) {
+        reference.get().close();
+      }
+      store.close();
+      serializationExecutor.shutdownNow();
+      assertThat(serializationExecutor.awaitTermination(Duration.ofSeconds(30))).isTrue();
+    }
+  }
+
+  @Test(timeout = 180000)
+  public void completedTopLevelDriverReleasesOriginalValueAndRestoresOnlyForCoordinator()
+      throws Exception {
+    addOptions(
+        "--experimental_skywalker",
+        "--experimental_skywalker_target_window=1",
+        "--noenforce_project_configs",
+        "--trim_test_configuration",
+        "--experimental_retain_test_configuration_across_testonly",
+        "--spawn_strategy=standalone",
+        "--genrule_strategy=standalone");
+    writeFixture();
+    ExecutorService io = Executors.newSingleThreadExecutor();
+    var serializationExecutor = new SafeExecutorOwner(Executors.newFixedThreadPool(2));
+    var compression = new CompressionServiceImpl();
+    var reference = new AtomicReference<StoredConfiguredTarget>();
+    var store =
+        SqliteCompletionStore.open(
+            java.nio.file.Path.of(
+                getOutputBase().getRelative("configured-target-driver.sqlite").getPathString()),
+            8L << 20,
+            512);
+    try {
+      getSkyframeExecutor()
+          .setConfiguredTargetValueDecoratorForTesting(
+              (key, value) -> {
+                if (!key.getLabel().equals(FILES)) {
+                  return value;
+                }
+                try {
+                  assertThat(key).isEqualTo(value.getConfiguredTarget().getLookupKey());
+                  assertThat(reference.get()).isNull();
+                  var stored =
+                      new StoredConfiguredTarget(
+                          (RuleConfiguredTargetValue) value,
+                          staticCodecs(key),
+                          store,
+                          io,
+                          serializationExecutor,
+                          compression);
+                  reference.set(stored);
+                  stored.publishAsync();
+                  return stored;
+                } catch (Exception error) {
+                  throw new AssertionError("Cannot publish filegroup driver fixture", error);
+                }
+              });
+      assertThat(buildTarget(FILES.toString(), EARLY).getSuccess()).isTrue();
+      StoredConfiguredTarget stored = checkNotNull(reference.get());
+      stored.durable.get(30, TimeUnit.SECONDS);
+      var graph = getSkyframeExecutor().getEvaluator().getInMemoryGraph();
+      var driverEntry =
+          graph.getAllNodeEntries().stream()
+              .filter(InMemoryNodeEntry::isDone)
+              .filter(
+                  entry ->
+                      entry.getKey() instanceof BuildDriverKey key
+                          && key.getActionLookupKey().getLabel().equals(FILES))
+              .findFirst()
+              .orElseThrow();
+      var driver = (BuildDriverValue) driverEntry.getValue();
+      var observation = NodeObservation.of(driverEntry);
+      assertThat(driver.getConfiguredTargetKey()).isEqualTo(stored.canonicalKey);
+      assertThat(
+              graph.getAllNodeEntries().stream()
+                  .filter(InMemoryNodeEntry::isDone)
+                  .filter(
+                      entry ->
+                          entry.getKey() instanceof ConfiguredTargetKey key
+                              && key.getLabel().equals(FILES))
+                  .count())
+          .isGreaterThan(1);
+      assertThrows(IllegalStateException.class, driver::getWrappedSkyValue);
+      assertThat(stored.tryEvict()).isTrue();
+      // BuildResultListener and eager result collections still retain target/provider objects.
+      // This gate proves only that the completed driver no longer owns the original value wrapper.
+      GcFinalization.awaitClear(stored.originalClosure.get(0));
+      assertThat(stored.hydrations.get()).isEqualTo(0);
+      assertThat(driver.getConfiguredTargetKey()).isEqualTo(stored.canonicalKey);
+      assertThrows(IllegalStateException.class, driver::getWrappedSkyValue);
+      assertThat(stored.hydrations.get()).isEqualTo(0);
+
+      var restored = (ConfiguredTargetValue) driver.readWrappedValueForResult();
+      assertThat(restored.getConfiguredTarget().getLookupKey()).isEqualTo(stored.canonicalKey);
+      assertThat(
+              restored
+                  .getConfiguredTarget()
+                  .getProvider(FileProvider.class)
+                  .getFilesToBuild()
+                  .toList())
+          .hasSize(1);
+      assertThat(stored.hydrations.get()).isEqualTo(1);
+      assertThat(stored.synchronousColdReads.get()).isEqualTo(1);
+      assertThat(stored.readers).isEqualTo(0);
+      observation.assertUnchanged();
+      java.lang.ref.Reference.reachabilityFence(driver);
     } finally {
       getSkyframeExecutor().setConfiguredTargetValueDecoratorForTesting(null);
       getSkyframeExecutor().resetEvaluator();

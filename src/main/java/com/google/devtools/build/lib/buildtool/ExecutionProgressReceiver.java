@@ -21,7 +21,6 @@ import com.google.devtools.build.lib.actions.ActionChangePrunedEvent;
 import com.google.devtools.build.lib.actions.ActionExecutionInactivityEvent;
 import com.google.devtools.build.lib.actions.ActionExecutionStatusReporter;
 import com.google.devtools.build.lib.actions.ActionLookupData;
-import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.skyframe.ActionExecutionInactivityWatchdog;
 import com.google.devtools.build.lib.skyframe.AspectCompletionValue;
@@ -149,11 +148,7 @@ public final class ExecutionProgressReceiver
         return;
       }
 
-      eventBus.post(
-          TopLevelTargetBuiltEvent.create(
-              ConfiguredTargetKey.fromConfiguredTarget(
-                  ((ConfiguredTargetValue) buildDriverValue.getWrappedSkyValue())
-                      .getConfiguredTarget())));
+      eventBus.post(TopLevelTargetBuiltEvent.create(buildDriverValue.getConfiguredTargetKey()));
     }
   }
 

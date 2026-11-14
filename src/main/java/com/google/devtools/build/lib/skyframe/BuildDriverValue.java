@@ -13,20 +13,62 @@
 // limitations under the License.
 package com.google.devtools.build.lib.skyframe;
 
+import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import java.util.Objects;
+import javax.annotation.Nullable;
 
 /** The result of evaluating a {@link BuildDriverKey}. */
 public class BuildDriverValue implements SkyValue {
   private final SkyValue wrappedSkyValue;
+  @Nullable private final ConfiguredTargetKey configuredTargetKey;
   private final boolean skipped;
 
   BuildDriverValue(SkyValue wrappedSkyValue, boolean skipped) {
     this.wrappedSkyValue = wrappedSkyValue;
+    this.configuredTargetKey =
+        wrappedSkyValue instanceof ConfiguredTargetValue value
+            ? ConfiguredTargetKey.fromConfiguredTarget(
+                Objects.requireNonNull(value.getConfiguredTarget()))
+            : null;
     this.skipped = skipped;
   }
 
+  /** Captures the exact already-leased dependency and a payload-free worker event projection. */
+  BuildDriverValue(
+      ConfiguredTargetValue resolved, @Nullable SkyValueReference reference, boolean skipped) {
+    this.wrappedSkyValue = reference == null ? resolved : reference;
+    this.configuredTargetKey =
+        ConfiguredTargetKey.fromConfiguredTarget(
+            Objects.requireNonNull(resolved.getConfiguredTarget()));
+    this.skipped = skipped;
+  }
+
+  /** Borrowed-value access only. Evaluator callbacks must never hydrate a retained dependency. */
   public SkyValue getWrappedSkyValue() {
+    if (wrappedSkyValue instanceof SkyValueReference) {
+      throw new IllegalStateException("Retained build-driver value requires a coordinator read");
+    }
     return wrappedSkyValue;
+  }
+
+  /**
+   * The canonical returned target identity, including transitions, without touching its payload.
+   */
+  public ConfiguredTargetKey getConfiguredTargetKey() {
+    return Objects.requireNonNull(configuredTargetKey, "Build driver does not wrap a target");
+  }
+
+  /**
+   * Synchronous command-result handoff after evaluator workers quiesce. Retained values use the
+   * reference's read scope and decoded lease; native result collections own any returned objects.
+   * This does not bound the existing eager final-result collections.
+   */
+  public SkyValue readWrappedValueForResult() {
+    return wrappedSkyValue instanceof SkyValueReference reference
+        ? reference.readBlocking()
+        : wrappedSkyValue;
   }
 
   public boolean isSkipped() {

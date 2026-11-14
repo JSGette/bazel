@@ -30,4 +30,9 @@ public final class ConfigFeatureFlagConfiguration extends Fragment {
 
   @VisibleForTesting
   ConfigFeatureFlagConfiguration() {}
+
+  /** Restores this fieldless native fragment without constructing replacement options. */
+  public static ConfigFeatureFlagConfiguration fromSerialization() {
+    return new ConfigFeatureFlagConfiguration();
+  }
 }

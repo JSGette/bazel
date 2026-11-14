@@ -11,6 +11,21 @@ filegroup(
 )
 
 java_library(
+    name = "native_configuration_fragments_codec",
+    srcs = ["NativeConfigurationFragmentsCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:compilation_mode",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment",
+        "//src/main/java/com/google/devtools/build/lib/bazel/rules:bazel_rule_class_provider",
+        "//src/main/java/com/google/devtools/build/lib/rules/android",
+        "//src/main/java/com/google/devtools/build/lib/rules/config",
+        "//src/main/java/com/google/devtools/build/lib/rules/objc",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_configured_target_value_codec",
     srcs = ["NativeConfiguredTargetValueCodec.java"],
     deps = [

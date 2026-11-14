@@ -111,6 +111,13 @@ public class BazelRuleClassProvider {
   @RequiresOptions(options = {StrictActionEnvOptions.class})
   public static class StrictActionEnvConfiguration extends Fragment {
     public StrictActionEnvConfiguration(BuildOptions buildOptions) {}
+
+    private StrictActionEnvConfiguration() {}
+
+    /** Restores this fieldless native fragment without options or process environment reads. */
+    public static StrictActionEnvConfiguration fromSerialization() {
+      return new StrictActionEnvConfiguration();
+    }
   }
 
   @VisibleForTesting

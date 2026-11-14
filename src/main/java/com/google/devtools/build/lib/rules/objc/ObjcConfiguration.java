@@ -41,8 +41,7 @@ public class ObjcConfiguration extends Fragment implements ObjcConfigurationApi 
 
   @VisibleForTesting
   static final ImmutableList<String> OPT_COPTS =
-      ImmutableList.of(
-          "-Os", "-DNDEBUG=1", "-Wno-unused-variable", "-Winit-self", "-Wno-extra");
+      ImmutableList.of("-Os", "-DNDEBUG=1", "-Wno-unused-variable", "-Winit-self", "-Wno-extra");
 
   private final CompilationMode compilationMode;
   private final boolean deviceDebugEntitlements;
@@ -67,14 +66,53 @@ public class ObjcConfiguration extends Fragment implements ObjcConfigurationApi 
     this.disableObjcFragment = objcOptions.getDisableObjcFragment();
   }
 
+  private ObjcConfiguration(
+      CompilationMode compilationMode,
+      boolean deviceDebugEntitlements,
+      boolean disallowSdkFrameworksAttributes,
+      boolean alwayslinkByDefault,
+      boolean stripExecutableSafely,
+      boolean builtinObjcStripAction,
+      boolean disableObjcFragment) {
+    this.compilationMode = Preconditions.checkNotNull(compilationMode, "compilationMode");
+    this.deviceDebugEntitlements = deviceDebugEntitlements;
+    this.disallowSdkFrameworksAttributes = disallowSdkFrameworksAttributes;
+    this.alwayslinkByDefault = alwayslinkByDefault;
+    this.stripExecutableSafely = stripExecutableSafely;
+    this.builtinObjcStripAction = builtinObjcStripAction;
+    this.disableObjcFragment = disableObjcFragment;
+  }
+
+  /** Restores all stored scalar fields without options, caches, or derived-value normalization. */
+  public static ObjcConfiguration fromSerialization(
+      CompilationMode compilationMode,
+      boolean deviceDebugEntitlements,
+      boolean disallowSdkFrameworksAttributes,
+      boolean alwayslinkByDefault,
+      boolean stripExecutableSafely,
+      boolean builtinObjcStripAction,
+      boolean disableObjcFragment) {
+    return new ObjcConfiguration(
+        compilationMode,
+        deviceDebugEntitlements,
+        disallowSdkFrameworksAttributes,
+        alwayslinkByDefault,
+        stripExecutableSafely,
+        builtinObjcStripAction,
+        disableObjcFragment);
+  }
+
+  /** The stored flag, which {@link #useDeviceDebugEntitlements} masks in opt mode. */
+  public final boolean deviceDebugEntitlementsForSerialization() {
+    return deviceDebugEntitlements;
+  }
+
   @Override
   public boolean shouldInclude() {
     return !disableObjcFragment;
   }
 
-  /**
-   * Returns the current compilation mode.
-   */
+  /** Returns the current compilation mode. */
   public CompilationMode getCompilationMode() {
     return compilationMode;
   }

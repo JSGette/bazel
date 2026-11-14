@@ -14,21 +14,36 @@
 package com.google.devtools.build.lib.skyframe;
 
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
-import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.lib.analysis.ConfiguredTargetValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import java.util.Objects;
+import javax.annotation.Nullable;
 
 /** A subclass of BuildDriverValue, meant to represent an exclusive test. */
 public class ExclusiveTestBuildDriverValue extends BuildDriverValue {
 
-  private final ConfiguredTarget exclusiveTestConfiguredTarget;
+  @Nullable private final ConfiguredTarget exclusiveTestConfiguredTarget;
 
   ExclusiveTestBuildDriverValue(
-      SkyValue wrappedSkyValue, ConfiguredTarget exclusiveTestConfiguredTarget) {
+      ConfiguredTargetValue resolved, @Nullable SkyValueReference reference) {
     // If an exclusive test was run at all, it wasn't skipped.
-    super(wrappedSkyValue, /*skipped=*/ false);
-    this.exclusiveTestConfiguredTarget = exclusiveTestConfiguredTarget;
+    super(resolved, reference, /* skipped= */ false);
+    this.exclusiveTestConfiguredTarget = reference == null ? resolved.getConfiguredTarget() : null;
   }
 
+  /** Borrowed-value access only; retained targets require the named coordinator read. */
   public ConfiguredTarget getExclusiveTestConfiguredTarget() {
+    if (exclusiveTestConfiguredTarget == null) {
+      throw new IllegalStateException("Retained exclusive test requires a coordinator read");
+    }
     return exclusiveTestConfiguredTarget;
+  }
+
+  /** Called only by the coordinator that constructs the exclusive-test result set. */
+  public ConfiguredTarget readExclusiveTestConfiguredTargetForResult() {
+    return exclusiveTestConfiguredTarget != null
+        ? exclusiveTestConfiguredTarget
+        : Objects.requireNonNull(
+            ((ConfiguredTargetValue) readWrappedValueForResult()).getConfiguredTarget());
   }
 }

@@ -662,7 +662,11 @@ java_library(
         "BuildDriverValue.java",
     ],
     deps = [
+        ":configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target_value",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party/java/jsr305_annotations",
     ],
 )
 
@@ -1169,7 +1173,9 @@ java_library(
     deps = [
         ":build_driver_value",
         "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target_value",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party/java/jsr305_annotations",
     ],
 )
 

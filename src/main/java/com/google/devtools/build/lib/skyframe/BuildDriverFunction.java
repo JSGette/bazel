@@ -305,7 +305,8 @@ public class BuildDriverFunction implements SkyFunction {
             // We consider the evaluation of this BuildDriverKey successful at this point, even when
             // the target is skipped.
             removeStatesForKey(buildDriverKey);
-            return new BuildDriverValue(topLevelSkyValue, /* skipped= */ true);
+            return createBuildDriverValue(
+                env, actionLookupKey, topLevelSkyValue, /* skipped= */ true);
           }
         } catch (TargetCompatibilityCheckException e) {
           // The analysis of the target technically succeeded, just that it was incompatible and
@@ -398,11 +399,19 @@ public class BuildDriverFunction implements SkyFunction {
       Preconditions.checkState(topLevelSkyValue instanceof ConfiguredTargetValue);
       removeStatesForKey(buildDriverKey);
       return new ExclusiveTestBuildDriverValue(
-          topLevelSkyValue, ((ConfiguredTargetValue) topLevelSkyValue).getConfiguredTarget());
+          (ConfiguredTargetValue) topLevelSkyValue,
+          env.getDependencyValueReference(actionLookupKey, topLevelSkyValue));
     }
 
     removeStatesForKey(buildDriverKey);
-    return new BuildDriverValue(topLevelSkyValue, /* skipped= */ false);
+    return createBuildDriverValue(env, actionLookupKey, topLevelSkyValue, /* skipped= */ false);
+  }
+
+  private static BuildDriverValue createBuildDriverValue(
+      Environment env, ActionLookupKey key, SkyValue value, boolean skipped) {
+    return value instanceof ConfiguredTargetValue configured
+        ? new BuildDriverValue(configured, env.getDependencyValueReference(key, value), skipped)
+        : new BuildDriverValue(value, skipped);
   }
 
   /**
