@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.testing.GcFinalization;
+import com.google.common.util.concurrent.ForwardingListenableFuture.SimpleForwardingListenableFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -48,10 +49,13 @@ import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BuildEventStreamer;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.CountingArtifactGroupNamer;
+import com.google.devtools.build.lib.skyframe.BuildDriverKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ResultTargets;
+import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.TopLevelEntityAnalysisConcludedEvent;
+import com.google.devtools.build.lib.skyframe.TopLevelStatusEvents.TopLevelTargetAnalyzedEvent;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
@@ -129,6 +133,95 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                 }
               }
             });
+  }
+
+  @Test(timeout = 120000)
+  public void coldPackageAfterAnalysisRestartsBeforePostingAnnouncementExactlyOnce()
+      throws Exception {
+    enableLifecycleOptions();
+    // Let discovery exhaust its package cursor before the driver reaches the announcement gate.
+    addOptions("--experimental_skywalker_target_window=8", "--jobs=1");
+    writeFixture(PAYLOAD, false);
+    Label label = Label.parseCanonicalUnchecked("//payload:produce");
+    var announcementAttempts = new AtomicInteger();
+    var events = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    var originalVersion = new AtomicReference<Version>();
+    var originalDeps = new AtomicReference<ImmutableSet<SkyKey>>();
+    AtomicInteger spawns = countPayloadProducerSpawns();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void configured(TargetConfiguredEvent event) {
+            if (event.getEventId().equals(BuildEventIdUtil.targetConfigured(label))) {
+              events.add("configured");
+            }
+          }
+
+          @Subscribe
+          public void analyzed(TopLevelTargetAnalyzedEvent event) {
+            if (event.configuredTarget().getOriginalLabel().equals(label)) {
+              events.add("analyzed");
+            }
+          }
+
+          @Subscribe
+          public void concluded(TopLevelEntityAnalysisConcludedEvent event) {
+            if (event.getAnalyzedTopLevelKey() instanceof BuildDriverKey key
+                && key.getActionLookupKey().getLabel().equals(label)) {
+              events.add("concluded");
+            }
+          }
+        });
+    try (var session = new PackageTestSession()) {
+      session.enablePublications(true);
+      getSkyframeExecutor()
+          .setBeforeTargetAnnouncementForTesting(
+              observed -> {
+                if (!observed.equals(label)) {
+                  return;
+                }
+                int attempt = announcementAttempts.incrementAndGet();
+                StoredPackage stored = session.generation(0);
+                if (attempt != 1) {
+                  assertThat(stored.hydrations.get()).isEqualTo(1);
+                  assertThat(events).isEmpty();
+                  return;
+                }
+                try {
+                  stored.durable.get(30, TimeUnit.SECONDS);
+                  synchronized (stored) {
+                    // The native Environment must return missing before the readiness listener
+                    // starts the real SQLite read. This forces a restart without a timing race.
+                    stored.hydrateAfterReadinessListenerForTesting = true;
+                  }
+                  GcFinalization.awaitDone(stored::tryEvict);
+                  assertThat(stored.acquireResident()).isNull();
+                  assertThat(stored.hydrations.get()).isEqualTo(0);
+                  assertThat(events).isEmpty();
+                  originalVersion.set(payloadNode().getVersion());
+                  originalDeps.set(ImmutableSet.copyOf(payloadNode().getDirectDeps()));
+                } catch (Exception error) {
+                  throw new AssertionError("Could not make announcement metadata cold", error);
+                }
+              });
+      try {
+        buildTarget(label.toString());
+      } finally {
+        getSkyframeExecutor().setBeforeTargetAnnouncementForTesting(null);
+      }
+      assertThat(announcementAttempts.get()).isEqualTo(2);
+      assertThat(events).containsExactly("configured", "analyzed", "concluded").inOrder();
+      assertThat(session.generationCount()).isEqualTo(1);
+      assertThat(session.generation(0).hydrations.get()).isEqualTo(1);
+      assertThat(session.generation(0).synchronousColdReads.get()).isEqualTo(0);
+      assertThat(payloadNode().isDone()).isTrue();
+      assertThat(payloadNode().getVersion()).isEqualTo(originalVersion.get());
+      assertThat(ImmutableSet.copyOf(payloadNode().getDirectDeps())).isEqualTo(originalDeps.get());
+      assertThat(ValueWithMetadata.justValue(payloadNode().getValueMaybeWithMetadataNonBlocking()))
+          .isSameInstanceAs(session.generation(0));
+      assertThat(spawns.get()).isEqualTo(1);
+      assertOutput(label.toString(), "package-payload\n");
+    }
   }
 
   @Test(timeout = 120000)
@@ -1511,11 +1604,13 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     private final AtomicInteger synchronousColdReads = new AtomicInteger();
     @Nullable private PackageValue resident;
     @Nullable private SettableFuture<Void> loading;
+    @Nullable private ListenableFuture<Void> loadingView;
     @Nullable private ReadyResult retained;
     @Nullable private Throwable failure;
     private boolean graphPublished;
     private int readers;
     @Nullable private RuntimeException leaseCloseFailureForTesting;
+    private boolean hydrateAfterReadinessListenerForTesting;
 
     StoredPackage(
         PackageValue value, ObjectCodecs codecs, SqliteCompletionStore store, ExecutorService io) {
@@ -1619,9 +1714,24 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
       }
       if (loading == null) {
         loading = SettableFuture.create();
-        io.execute(this::hydrate);
+        loadingView = Futures.nonCancellationPropagating(loading);
+        if (hydrateAfterReadinessListenerForTesting) {
+          var scheduled = new AtomicBoolean();
+          loadingView =
+              new SimpleForwardingListenableFuture<Void>(loadingView) {
+                @Override
+                public void addListener(Runnable listener, java.util.concurrent.Executor executor) {
+                  super.addListener(listener, executor);
+                  if (scheduled.compareAndSet(false, true)) {
+                    io.execute(StoredPackage.this::hydrate);
+                  }
+                }
+              };
+        } else {
+          io.execute(this::hydrate);
+        }
       }
-      return Futures.nonCancellationPropagating(loading);
+      return checkNotNull(loadingView);
     }
 
     private void hydrate() {

@@ -80,6 +80,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -95,6 +96,7 @@ public class BuildDriverFunction implements SkyFunction {
       additionalPostAnalysisDepsRequestedAndAvailable;
 
   @Nullable private Supplier<Boolean> shouldCheckForConflictWithTraversal;
+  @Nullable private Consumer<Label> beforeTargetAnnouncementForTesting;
 
   // A set of BuildDriverKeys that have been checked for conflicts.
   // This gets cleared after each build.
@@ -147,6 +149,12 @@ public class BuildDriverFunction implements SkyFunction {
     this.shouldCheckForConflictWithTraversal = shouldCheckForConflictWithTraversal;
   }
 
+  /** Installs a test-only scheduling gate after analysis and before announcement metadata reads. */
+  @VisibleForTesting
+  public void setBeforeTargetAnnouncementForTesting(@Nullable Consumer<Label> observer) {
+    beforeTargetAnnouncementForTesting = observer;
+  }
+
   /**
    * From the ConfiguredTarget/Aspect keys, get the top-level artifacts. Then evaluate them together
    * with the appropriate CompletionFunctions. This is the bridge between the conceptual analysis &
@@ -187,9 +195,16 @@ public class BuildDriverFunction implements SkyFunction {
     // before the TopLevelEntityAnalysisConcludedEvent: when the last of the analysis work is
     // concluded, we need to have the complete list of analyzed targets ready in
     // BuildResultListener.
-    if (topLevelSkyValue instanceof ConfiguredTargetValue) {
-      announceTopLevelConfiguredTargetAnalyzed(
-          env, (ConfiguredTargetValue) topLevelSkyValue, postedEventsTypes);
+    if (topLevelSkyValue instanceof ConfiguredTargetValue configuredTargetValue) {
+      if (!postedEventsTypes.contains(TopLevelStatusEvents.Type.TOP_LEVEL_TARGET_CONFIGURED)
+          && beforeTargetAnnouncementForTesting != null) {
+        beforeTargetAnnouncementForTesting.accept(
+            configuredTargetValue.getConfiguredTarget().getOriginalLabel());
+      }
+      if (!announceTopLevelConfiguredTargetAnalyzed(
+          env, configuredTargetValue, postedEventsTypes)) {
+        return null;
+      }
     } else {
       announceTopLevelAspectAnalyzed(
           env, (TopLevelAspectsValue) topLevelSkyValue, postedEventsTypes);
@@ -413,25 +428,30 @@ public class BuildDriverFunction implements SkyFunction {
    * {@link TopLevelTargetAnalyzedEvent}s should be sent out before conflict checking to be
    * consistent with the non-skymeld code path.
    */
-  private static void announceTopLevelConfiguredTargetAnalyzed(
+  private static boolean announceTopLevelConfiguredTargetAnalyzed(
       Environment env,
       ConfiguredTargetValue configuredTargetValue,
       Set<TopLevelStatusEvents.Type> postedEventsTypes)
       throws InterruptedException {
     ConfiguredTarget configuredTarget = configuredTargetValue.getConfiguredTarget();
-    if (postedEventsTypes.add(TopLevelStatusEvents.Type.TOP_LEVEL_TARGET_CONFIGURED)) {
+    if (!postedEventsTypes.contains(TopLevelStatusEvents.Type.TOP_LEVEL_TARGET_CONFIGURED)) {
       Target target;
       try {
         Label label = configuredTarget.getOriginalLabel();
-        target =
-            ((PackageValue) env.getValue(label.getPackageIdentifier()))
-                .getPackage()
-                .getTarget(label.getName());
+        target = getTarget(env, label);
       } catch (NoSuchTargetException e) {
         throw new IllegalStateException(
             "Target should already be verified and available for top level ConfiguredTarget: "
                 + configuredTarget,
             e);
+      }
+      if (target == null) {
+        return false;
+      }
+      BuildConfigurationValue configuration =
+          getConfigurationValue(env, configuredTarget.getConfigurationKey());
+      if (env.valuesMissing()) {
+        return false;
       }
 
       Label actual =
@@ -439,15 +459,14 @@ public class BuildDriverFunction implements SkyFunction {
               ? alias.getActual().getLabel()
               : null;
 
-      env.getListener()
-          .post(
-              new TargetConfiguredEvent(
-                  target,
-                  getConfigurationValue(env, configuredTarget.getConfigurationKey()),
-                  actual));
+      // A completed configured target does not imply its announcement metadata is resident. Keep
+      // the event guard unchanged across an asynchronous package/configuration restoration.
+      postedEventsTypes.add(TopLevelStatusEvents.Type.TOP_LEVEL_TARGET_CONFIGURED);
+      env.getListener().post(new TargetConfiguredEvent(target, configuration, actual));
     }
     postEventIfNecessary(
         postedEventsTypes, env, TopLevelTargetAnalyzedEvent.create(configuredTarget));
+    return true;
   }
 
   /**

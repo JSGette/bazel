@@ -839,6 +839,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     configuredTargetValueDecoratorForTesting = decorator;
   }
 
+  /** Installs a test-only gate that receives labels, never decoded announcement metadata. */
+  @VisibleForTesting
+  public void setBeforeTargetAnnouncementForTesting(@Nullable Consumer<Label> observer) {
+    buildDriverFunction.setBeforeTargetAnnouncementForTesting(observer);
+  }
+
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
