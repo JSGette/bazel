@@ -632,6 +632,20 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerPagePackageValues();
 
   @Option(
+      name = "experimental_skywalker_publish_native_filegroups",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Publish finite native filegroup configured targets through a bounded mutable store."
+              + " Requires SkyWalker and remote analysis caching OFF. Uses a fresh evaluator for"
+              + " each command, without cross-command reuse. Unsupported or oversized attempted"
+              + " filegroup publications fail. Other rules and prerequisite analysis remain native;"
+              + " this is not a total heap bound.")
+  public abstract boolean getSkyWalkerPublishNativeFilegroups();
+
+  @Option(
       name = "experimental_skywalker_package_payload_target_bytes",
       defaultValue = "9223372036854775807",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

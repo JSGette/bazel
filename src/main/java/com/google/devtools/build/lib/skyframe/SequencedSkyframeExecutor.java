@@ -273,6 +273,12 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
       String commandName,
       boolean commandExecutes)
       throws InterruptedException, AbruptExitException {
+    var finitePublication = options.getOptions(BuildRequestOptions.class);
+    if (finitePublication != null && finitePublication.getSkyWalkerPublishNativeFilegroups()) {
+      // The finite mutable publisher deliberately has no cross-command graph validity protocol.
+      // Reset before sync injects this command's precomputed inputs, never during BuildTool.
+      evaluatorNeedsReset = true;
+    }
     inconsistencyReceiver.setDelegate(getGraphInconsistencyReceiverForCommand(options));
 
     if (diffAwarenessManager != null) {

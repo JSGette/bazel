@@ -241,6 +241,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.ToolchainContextKey;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
+import com.google.devtools.build.lib.skywalker.NativeConfiguredTargetPublisher;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerPackageValuePager;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
@@ -849,6 +850,123 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
+  @Nullable private volatile NativeConfiguredTargetPublisher skyWalkerNativePublisher;
+  private volatile boolean skyWalkerNativePublicationActive;
+  @Nullable private SqliteCompletionStore skyWalkerNativePublisherStore;
+  @Nullable private ThreadPoolExecutor skyWalkerNativePublisherIo;
+  @Nullable private java.nio.file.Path skyWalkerNativePublisherDirectory;
+  @Nullable private NativeConfiguredTargetPublisher.Snapshot lastNativePublicationSnapshot;
+
+  /** Opens one finite, isolated command publisher after sync has installed a fresh evaluator. */
+  public void configureSkyWalkerNativeFilegroupPublishing(boolean enabled, String runtimeSessionId)
+      throws IOException {
+    skyWalkerNativePublicationActive = false;
+    if (skyWalkerNativePublisherStore != null || skyWalkerNativePublisherDirectory != null) {
+      throw new IOException("Previous finite native filegroup publisher has not retired");
+    }
+    if (!enabled) {
+      return;
+    }
+    java.nio.file.Path parent =
+        java.nio.file.Path.of(directories.getOutputBase().getRelative("skywalker").getPathString());
+    java.nio.file.Files.createDirectories(parent);
+    skyWalkerNativePublisherDirectory =
+        java.nio.file.Files.createTempDirectory(parent, "filegroups-");
+    skyWalkerNativePublisherIo =
+        new ThreadPoolExecutor(
+            2,
+            2,
+            0,
+            MILLISECONDS,
+            new ArrayBlockingQueue<>(64),
+            Thread.ofPlatform().daemon(true).name("skywalker-filegroup-store-", 0).factory(),
+            new ThreadPoolExecutor.AbortPolicy());
+    try {
+      skyWalkerNativePublisherStore =
+          SqliteCompletionStore.open(
+              skyWalkerNativePublisherDirectory.resolve("values.sqlite"), 4L << 20, 1024);
+      skyWalkerNativePublisher =
+          new NativeConfiguredTargetPublisher(
+              skyWalkerNativePublisherStore,
+              skyWalkerNativePublisherIo,
+              directories.getOutputBase().getFileSystem(),
+              ruleClassProvider.getFragmentRegistry().getOptionsClasses(),
+              new com.google.devtools.build.lib.util.Fingerprint()
+                  .addString("isolated-native-filegroup-publisher-v1")
+                  .addString(runtimeSessionId)
+                  .hexDigestAndReset(),
+              NativeConfiguredTargetPublisher.defaultLimits());
+      skyWalkerNativePublicationActive = true;
+    } catch (IOException | RuntimeException | Error failure) {
+      try {
+        retireSkyWalkerNativeFilegroupPublishing();
+      } catch (IOException | RuntimeException cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
+  }
+
+  /** Stops registration; final command observers still own their result leases. */
+  public void suspendSkyWalkerNativeFilegroupPublishing() {
+    skyWalkerNativePublicationActive = false;
+  }
+
+  @VisibleForTesting
+  @Nullable
+  public NativeConfiguredTargetPublisher getSkyWalkerNativePublisherForTesting() {
+    return skyWalkerNativePublisher;
+  }
+
+  @VisibleForTesting
+  @Nullable
+  public NativeConfiguredTargetPublisher.Snapshot getLastNativePublicationSnapshotForTesting() {
+    return lastNativePublicationSnapshot;
+  }
+
+  /** Coordinator-only retirement after graph discard and after the final native result observer. */
+  private void retireSkyWalkerNativeFilegroupPublishing() throws IOException {
+    skyWalkerNativePublicationActive = false;
+    IOException reportedFailure = null;
+    if (skyWalkerNativePublisher != null) {
+      try {
+        com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(
+            skyWalkerNativePublisher.closeAsync(), 30, SECONDS);
+      } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+        reportedFailure =
+            new IOException("Finite native filegroup retirement reported a failure", failure);
+        if (!skyWalkerNativePublisher.snapshot().storeClosed()) {
+          throw reportedFailure;
+        }
+        // A sticky publication error may be reported after successful physical closure. Release
+        // the already closed command owner too, while still reporting that original failure.
+      }
+      lastNativePublicationSnapshot = skyWalkerNativePublisher.snapshot();
+      skyWalkerNativePublisher = null;
+      skyWalkerNativePublisherStore = null; // The publisher closed its store after every pin.
+    } else if (skyWalkerNativePublisherStore != null) {
+      skyWalkerNativePublisherStore.close();
+      skyWalkerNativePublisherStore = null;
+    }
+    if (skyWalkerNativePublisherIo != null) {
+      skyWalkerNativePublisherIo.shutdown();
+      skyWalkerNativePublisherIo = null;
+    }
+    if (skyWalkerNativePublisherDirectory != null) {
+      // Only exact, owned files in the newly allocated command directory; never recursive deletion.
+      for (String name :
+          List.of(
+              "values.sqlite-wal", "values.sqlite-shm", "values.sqlite", "values.sqlite.owner")) {
+        java.nio.file.Files.deleteIfExists(skyWalkerNativePublisherDirectory.resolve(name));
+      }
+      java.nio.file.Files.delete(skyWalkerNativePublisherDirectory);
+      skyWalkerNativePublisherDirectory = null;
+    }
+    if (reportedFailure != null) {
+      throw reportedFailure;
+    }
+  }
+
   @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
 
   /** Installs a command-scoped optional observer; null performs no identity or clock work. */
@@ -1245,6 +1363,18 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         }
       }
     }
+    if (skyWalkerNativePublisherStore != null || skyWalkerNativePublisherDirectory != null) {
+      skyWalkerNativePublicationActive = false;
+      // No final observer can still own an alias after ResultTargets.close above succeeds.
+      // A failed discard retains the publisher and its I/O for the next retirement attempt.
+      resetEvaluator();
+      try {
+        retireSkyWalkerNativeFilegroupPublishing();
+      } catch (IOException failure) {
+        throw new IllegalStateException(
+            "Could not retire finite native filegroup publisher", failure);
+      }
+    }
   }
 
   @VisibleForTesting
@@ -1384,7 +1514,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             shouldUnblockCpuWorkWhenFetchingDeps,
             analysisProgress,
             this::getExistingPrerequisitePackage,
-            this::getRemoteAnalysisCacheReaderDepsProvider);
+            this::getRemoteAnalysisCacheReaderDepsProvider,
+            () -> skyWalkerNativePublicationActive ? skyWalkerNativePublisher : null);
     map.put(
         SkyFunctions.CONFIGURED_TARGET,
         new SkyFunction() {
@@ -2049,32 +2180,47 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     }
     if (discardType.discardsAnalysis()) {
       if (functionName.equals(SkyFunctions.CONFIGURED_TARGET)) {
-        ConfiguredTargetValue ctValue = (ConfiguredTargetValue) entry.getValue();
-        if (ctValue == null) {
-          return false; // Not successfully analyzed.
+        SkyValue raw = ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+        // Discard runs outside SkyFunction activations. Keep both the read scope and decoded
+        // lease alive through native clear: its bound MutationAccess persists the monotone clear
+        // state before mutating this exact wrapper. Never borrow a mutable reference payload.
+        try (SkyValueReference.Lease lease =
+            raw instanceof SkyValueReference reference ? reference.acquireBlocking() : null) {
+          ConfiguredTargetValue ctValue =
+              (ConfiguredTargetValue) (lease == null ? raw : lease.value());
+          if (ctValue == null) {
+            return false; // Not successfully analyzed.
+          }
+          ConfiguredTarget configuredTarget = ctValue.getConfiguredTarget();
+          if (configuredTarget == null) {
+            return false; // It was already cleared.
+          }
+          boolean topLevel =
+              topLevelTargetKeys.contains(
+                  ConfiguredTargetKey.fromConfiguredTarget(configuredTarget));
+          if (!topLevel
+              && !trackIncrementalState
+              && !remoteAnalysisCachingEnabled
+              && !hasActions(ctValue)) {
+            // If not tracking incremental state, removing these nodes doesn't hurt. Morally we
+            // should
+            // always be able to remove these, since they're not used for execution, but it leaves
+            // the
+            // graph inconsistent, and the --discard_analysis_cache with --track_incremental_state
+            // case isn't worth optimizing for.
+            return true;
+          }
+          if (isEmptyOptionsKey(configuredTarget.getConfigurationKey())) {
+            // Keep these to avoid the need to re-create them later, they are dependencies of the
+            // empty configuration key and will never change.
+            return false;
+          }
+          ctValue.clear(!topLevel && !remoteAnalysisCachingEnabled);
+        } catch (InterruptedException failure) {
+          Thread.currentThread().interrupt();
+          throw new SkyValueReference.UnavailableException(
+              "Interrupted while owning configured target for analysis-cache discard", failure);
         }
-        ConfiguredTarget configuredTarget = ctValue.getConfiguredTarget();
-        if (configuredTarget == null) {
-          return false; // It was already cleared.
-        }
-        boolean topLevel =
-            topLevelTargetKeys.contains(ConfiguredTargetKey.fromConfiguredTarget(configuredTarget));
-        if (!topLevel
-            && !trackIncrementalState
-            && !remoteAnalysisCachingEnabled
-            && !hasActions(ctValue)) {
-          // If not tracking incremental state, removing these nodes doesn't hurt. Morally we should
-          // always be able to remove these, since they're not used for execution, but it leaves the
-          // graph inconsistent, and the --discard_analysis_cache with --track_incremental_state
-          // case isn't worth optimizing for.
-          return true;
-        }
-        if (isEmptyOptionsKey(configuredTarget.getConfigurationKey())) {
-          // Keep these to avoid the need to re-create them later, they are dependencies of the
-          // empty configuration key and will never change.
-          return false;
-        }
-        ctValue.clear(!topLevel && !remoteAnalysisCachingEnabled);
       } else if (functionName.equals(SkyFunctions.ASPECT)) {
         AspectKey aspectKey = (AspectKey) key;
         AspectValue aspectValue = (AspectValue) entry.getValue();
@@ -4438,6 +4584,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       ActionLookupValuesTraversal alvTraversal = new ActionLookupValuesTraversal();
       if (!tracksStateForIncrementality()) {
         // For non-incremental builds, do a parallel sweep over the whole graph.
+        AtomicReference<InterruptedException> interrupted = new AtomicReference<>();
         memoizingEvaluator
             .getInMemoryGraph()
             .parallelForEach(
@@ -4445,12 +4592,21 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                   if (!isAnalysisPhaseActionLookupKey(e.getKey()) || !e.isDone()) {
                     return;
                   }
-                  SkyValue value = e.getValue();
+                  SkyValue value =
+                      ValueWithMetadata.justValue(e.getValueMaybeWithMetadataNonBlocking());
                   if (value == null) {
                     return; // Error.
                   }
-                  alvTraversal.accumulate((ActionLookupKey) e.getKey(), value);
+                  try {
+                    alvTraversal.accumulateWithOwnership((ActionLookupKey) e.getKey(), value);
+                  } catch (InterruptedException failure) {
+                    interrupted.compareAndSet(null, failure);
+                    Thread.currentThread().interrupt();
+                  }
                 });
+        if (interrupted.get() != null) {
+          throw interrupted.get();
+        }
       } else {
         // When incrementality is enabled, traverse the analysis graph top-down. This is slower, but
         // is necessary to avoid collecting nodes that are in the graph from a previous build, but
@@ -4935,6 +5091,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    */
   private static final class TransitiveActionLookupKeysCollector {
     private final WalkableGraph walkableGraph;
+    private final AtomicReference<InterruptedException> interrupted = new AtomicReference<>();
 
     private TransitiveActionLookupKeysCollector(WalkableGraph walkableGraph) {
       this.walkableGraph = walkableGraph;
@@ -4960,6 +5117,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       try {
         for (Future<?> future : futures) {
           future.get();
+        }
+        if (interrupted.get() != null) {
+          throw interrupted.get();
         }
       } catch (ExecutionException e) {
         throw new IllegalStateException("Error collecting transitive ActionLookupValues", e);
@@ -4987,22 +5147,28 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
       @Override
       public void compute() {
-        SkyValue value = null;
-        try {
-          value = walkableGraph.getValue(key);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-        if (value == null) { // The value failed to evaluate.
+        if (interrupted.get() != null) {
           return;
         }
-
-        alvTraversal.accumulate(key, value);
+        try {
+          SkyValue value = walkableGraph.getValueWithoutDereferencing(key);
+          if (value == null) { // The value failed to evaluate.
+            return;
+          }
+          // The traversal owns any scoped read only while copying scalar metrics. It never
+          // retains an action-free decoded value or holds its lease while joining child tasks.
+          alvTraversal.accumulateWithOwnership(key, value);
+        } catch (InterruptedException e) {
+          interrupted.compareAndSet(null, e);
+          Thread.currentThread().interrupt();
+          return;
+        }
 
         Iterable<SkyKey> directDeps;
         try {
           directDeps = walkableGraph.getDirectDeps(key);
         } catch (InterruptedException e) {
+          interrupted.compareAndSet(null, e);
           Thread.currentThread().interrupt();
           return;
         }

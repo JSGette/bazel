@@ -50,6 +50,15 @@ public class DelegatingWalkableGraph implements WalkableGraph {
 
   @Nullable
   @Override
+  public SkyValue getValueWithoutDereferencing(SkyKey key) throws InterruptedException {
+    NodeEntry entry = getEntryForValue(key);
+    return entry == null
+        ? null
+        : ValueWithMetadata.justValue(entry.getValueMaybeWithMetadataNonBlocking());
+  }
+
+  @Nullable
+  @Override
   public SkyValueReference.Lease acquireValue(SkyKey key) throws InterruptedException {
     NodeEntry entry = getEntryForValue(key);
     if (entry == null) {

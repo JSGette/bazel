@@ -77,7 +77,11 @@ public final class InvocationDependencyTest {
 
   @Test
   public void nativeControllerRetiresHistoryAndSurvivesCursorEviction(
-      @TestParameter({"8", "128"}) int size) throws Exception {
+      @TestParameter({"8", "128"}) int size, @TestParameter boolean keepsEdges) throws Exception {
+    InMemoryGraph activeGraph =
+        keepsEdges
+            ? graph
+            : new InMemoryGraphImpl.EdgelessInMemoryGraphImpl(/* usePooledInterning= */ false);
     try (FileLedger ledger = ledger()) {
       Controller key = new Controller(ledger.id, ledger, 2);
       AtomicInteger computes = new AtomicInteger();
@@ -102,7 +106,11 @@ public final class InvocationDependencyTest {
               evaluator.get().stateCache.invalidateAll();
             }
           });
-      evaluator.set(evaluator(EvaluationProgressReceiver.NULL));
+      evaluator.set(
+          evaluator(
+              EvaluationProgressReceiver.NULL,
+              activeGraph,
+              keepsEdges ? IntVersion.of(version++) : Version.constant()));
 
       EvaluationResult<SkyValue> result = evaluate(key, evaluator.get());
 
@@ -111,20 +119,39 @@ public final class InvocationDependencyTest {
       assertThat(computes.get()).isEqualTo(size);
       assertThat(ledger.records.get()).isEqualTo(size);
       assertThat(maxEdges.get()).isAtMost(2);
-      assertThat(entry(key).getDirectDeps()).isEmpty();
+      InMemoryNodeEntry controllerEntry = activeGraph.getIfPresent(key);
+      assertThat(controllerEntry.isDone()).isTrue();
+      assertThat(controllerEntry.keepsEdges()).isEqualTo(keepsEdges);
+      if (keepsEdges) {
+        assertThat(controllerEntry.getDirectDeps()).isEmpty();
+      } else {
+        assertThat(controllerEntry).isInstanceOf(NonIncrementalInMemoryNodeEntry.class);
+      }
       InvocationDependencyState state = evaluator.get().evaluatorContext.invocationController(key);
       assertThat(state.peakPendingForTesting()).isAtMost(2);
       assertThat(state.pendingCountForTesting()).isEqualTo(0);
       assertThat(state.retiredForTesting()).isEqualTo(size);
       for (SkyKey child : children) {
-        assertThat(entry(child).getReverseDepsForDoneEntry()).doesNotContain(key);
+        InMemoryNodeEntry childEntry = activeGraph.getIfPresent(child);
+        assertThat(childEntry.isDone()).isTrue();
+        assertThat(childEntry.keepsEdges()).isEqualTo(keepsEdges);
+        // DONE edgeless nodes deliberately reject inspection of their discarded reverse deps.
+        if (keepsEdges) {
+          assertThat(childEntry.getReverseDepsForDoneEntry()).doesNotContain(key);
+        } else {
+          assertThat(childEntry).isInstanceOf(NonIncrementalInMemoryNodeEntry.class);
+        }
       }
     }
   }
 
   @Test
   public void windowRefillsPastSlowFirstChildIncludingCachedDone(
-      @TestParameter boolean cachedSecond) throws Exception {
+      @TestParameter boolean cachedSecond, @TestParameter boolean keepsEdges) throws Exception {
+    InMemoryGraph activeGraph =
+        keepsEdges
+            ? graph
+            : new InMemoryGraphImpl.EdgelessInMemoryGraphImpl(/* usePooledInterning= */ false);
     try (FileLedger ledger = ledger()) {
       Controller key = new Controller(ledger.id, ledger, 2);
       SkyKey slow = GraphTester.skyKey("slow");
@@ -154,7 +181,15 @@ public final class InvocationDependencyTest {
                 return new StringValue("fast");
               });
       if (cachedSecond) {
-        assertThat(evaluate(fast, evaluator(EvaluationProgressReceiver.NULL)).hasError()).isFalse();
+        assertThat(
+                evaluate(
+                        fast,
+                        evaluator(
+                            EvaluationProgressReceiver.NULL,
+                            activeGraph,
+                            keepsEdges ? IntVersion.of(version++) : Version.constant()))
+                    .hasError())
+            .isFalse();
         events.clear();
       }
       tester
@@ -167,7 +202,12 @@ public final class InvocationDependencyTest {
               });
       controller(key, List.of(slow, fast, refill), unused -> {});
 
-      assertThat(evaluate(key, evaluator(EvaluationProgressReceiver.NULL)).hasError()).isFalse();
+      ParallelEvaluator activeEvaluator =
+          evaluator(
+              EvaluationProgressReceiver.NULL,
+              activeGraph,
+              keepsEdges ? IntVersion.of(version++) : Version.constant());
+      assertThat(evaluate(key, activeEvaluator).hasError()).isFalse();
       assertThat(fastCalls.get()).isEqualTo(1);
       assertThat(
               events.getEvents().stream()
@@ -181,6 +221,37 @@ public final class InvocationDependencyTest {
                   .count())
           .isEqualTo(cachedSecond ? 0 : 1);
       assertThat(ledger.records.get()).isEqualTo(3);
+      assertThat(activeEvaluator.evaluatorContext.invocationController(key).retiredForTesting())
+          .isEqualTo(3);
+    }
+  }
+
+  @Test
+  public void edgelessChildErrorIsPropagatedWithoutSuccessfulReceipt() throws Exception {
+    var edgeless = new InMemoryGraphImpl.EdgelessInMemoryGraphImpl(/* usePooledInterning= */ false);
+    try (FileLedger ledger = ledger()) {
+      Controller key = new Controller(ledger.id, ledger, 1);
+      SkyKey child = GraphTester.skyKey("edgeless-failed-child");
+      AtomicInteger computes = new AtomicInteger();
+      tester
+          .getOrCreate(child)
+          .setBuilder(
+              (unused, env) -> {
+                computes.incrementAndGet();
+                throw new TestFailure("edgeless child failure");
+              });
+      controller(key, List.of(child), unused -> {});
+
+      EvaluationResult<SkyValue> result =
+          evaluate(key, evaluator(EvaluationProgressReceiver.NULL, edgeless, Version.constant()));
+
+      assertThat(result.hasError()).isTrue();
+      assertThat(result.getError(key).getException())
+          .hasMessageThat()
+          .contains("edgeless child failure");
+      assertThat(computes.get()).isEqualTo(1);
+      assertThat(ledger.records.get()).isEqualTo(0);
+      assertThat(ledger.contains(child).get()).isFalse();
     }
   }
 
@@ -952,9 +1023,14 @@ public final class InvocationDependencyTest {
   }
 
   private ParallelEvaluator evaluator(EvaluationProgressReceiver receiver, ProcessableGraph graph) {
+    return evaluator(receiver, graph, IntVersion.of(version++));
+  }
+
+  private ParallelEvaluator evaluator(
+      EvaluationProgressReceiver receiver, ProcessableGraph graph, Version graphVersion) {
     return new ParallelEvaluator(
         graph,
-        IntVersion.of(version++),
+        graphVersion,
         Version.minimal(),
         tester.getSkyFunctionMap(),
         events,

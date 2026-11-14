@@ -56,6 +56,7 @@ import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.Package;
+import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.RuleClassProvider;
 import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.rules.AliasConfiguredTarget;
@@ -72,6 +73,7 @@ import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnaly
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheReaderDepsProvider;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainException;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
+import com.google.devtools.build.lib.skywalker.NativeConfiguredTargetPublisher;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.OrderedSetMultimap;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -140,6 +142,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
   private final boolean shouldUnblockCpuWorkWhenFetchingDeps;
 
   private final Supplier<RemoteAnalysisCacheReaderDepsProvider> cachingDependenciesSupplier;
+  private final Supplier<NativeConfiguredTargetPublisher> nativePublisherSupplier;
 
   /**
    * Packages of prerequisites.
@@ -162,7 +165,8 @@ public final class ConfiguredTargetFunction implements SkyFunction {
       boolean shouldUnblockCpuWorkWhenFetchingDeps,
       @Nullable AnalysisProgressReceiver analysisProgress,
       PrerequisitePackageFunction prerequisitePackages,
-      Supplier<RemoteAnalysisCacheReaderDepsProvider> cachingDependenciesSupplier) {
+      Supplier<RemoteAnalysisCacheReaderDepsProvider> cachingDependenciesSupplier,
+      Supplier<NativeConfiguredTargetPublisher> nativePublisherSupplier) {
     this.buildViewProvider = buildViewProvider;
     this.ruleClassProvider = ruleClassProvider;
     this.cpuBoundSemaphore = cpuBoundSemaphore;
@@ -171,6 +175,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
     this.analysisProgress = analysisProgress;
     this.prerequisitePackages = prerequisitePackages;
     this.cachingDependenciesSupplier = cachingDependenciesSupplier;
+    this.nativePublisherSupplier = nativePublisherSupplier;
   }
 
   private void maybeAcquireSemaphoreWithLogging(SkyKey key) throws InterruptedException {
@@ -264,6 +269,13 @@ public final class ConfiguredTargetFunction implements SkyFunction {
 
     RemoteAnalysisCacheReaderDepsProvider remoteCachingDependencies =
         cachingDependenciesSupplier.get();
+    NativeConfiguredTargetPublisher nativePublisher = nativePublisherSupplier.get();
+    if (nativePublisher != null
+        && remoteCachingDependencies.mode() != RemoteAnalysisCacheMode.OFF) {
+      throw new UnreportedException(
+          new IOException(
+              "Finite native filegroup publication requires remote analysis caching to be OFF"));
+    }
     if (remoteCachingDependencies.mode().isRetrievalEnabled()) {
       switch (retrieveRemoteSkyValue(
           configuredTargetKey, env, remoteCachingDependencies, stateSupplier)) {
@@ -302,6 +314,12 @@ public final class ConfiguredTargetFunction implements SkyFunction {
     configuredTargetKey = (ConfiguredTargetKey) state.targetAndConfigurationResult;
     DependencyResolver prereqs =
         new DependencyResolver(computeDependenciesState.targetAndConfiguration);
+    boolean publishNativeFilegroup =
+        nativePublisher != null
+            && computeDependenciesState.targetAndConfiguration.getTarget() instanceof Rule rule
+            && rule.getRuleClass().equals("filegroup");
+    NativeConfiguredTargetPublisher.Ticket publication = null;
+    boolean transferred = false;
     try {
       // Perform all analysis through dependency evaluation.
       if (!prereqs.evaluate(
@@ -326,6 +344,10 @@ public final class ConfiguredTargetFunction implements SkyFunction {
               prereqs.getPlatformInfo(),
               computeDependenciesState.transitiveState);
       if (incompatibleTarget.isPresent()) {
+        if (publishNativeFilegroup) {
+          throw new IOException(
+              "Finite native filegroup publication does not support incompatible targets");
+        }
         return incompatibleTarget.get();
       }
 
@@ -369,6 +391,11 @@ public final class ConfiguredTargetFunction implements SkyFunction {
       }
 
       // Run this target's rule logic to create its actions and return its ConfiguredTargetValue.
+      // This reservation precedes the factory. Dependency analysis above is outside this finite
+      // publication budget, as are native allocations beyond the codec's declared working set.
+      if (publishNativeFilegroup) {
+        publication = nativePublisher.begin(configuredTargetKey);
+      }
       ConfiguredTargetValue ans =
           createConfiguredTarget(
               view,
@@ -389,9 +416,19 @@ public final class ConfiguredTargetFunction implements SkyFunction {
         }
         SkyValueRetrieverUtils.tryUploadAsync(
             remoteCachingDependencies, configuredTargetKey, ans, env);
+        if (publication != null) {
+          SkyValueReference reference = publication.publish(ans);
+          transferred = true;
+          return reference;
+        }
       }
       return ans;
     } catch (IncompatibleTargetChecker.IncompatibleTargetException e) {
+      if (publishNativeFilegroup) {
+        throw new UnreportedException(
+            new IOException(
+                "Finite native filegroup publication does not support incompatible targets", e));
+      }
       return e.target();
     } catch (ConfiguredValueCreationException e) {
       if (!e.getMessage().isEmpty()) {
@@ -414,6 +451,9 @@ public final class ConfiguredTargetFunction implements SkyFunction {
     } catch (IOException e) {
       throw new UnreportedException(e);
     } finally {
+      if (publication != null && !transferred) {
+        publication.close();
+      }
       maybeReleaseSemaphore();
     }
   }

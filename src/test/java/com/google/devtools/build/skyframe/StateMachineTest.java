@@ -20,6 +20,9 @@ import static com.google.devtools.build.skyframe.EvaluationResultSubjectFactory.
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
@@ -39,6 +42,7 @@ import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -106,6 +110,88 @@ public final class StateMachineTest {
 
   private static final SkyValue DONE_VALUE = new StringValue("DONE");
   private static final StringValue SUCCESS_VALUE = new StringValue("SUCCESS");
+
+  @Test
+  public void pendingLookupsDoNotRedeliverCompletedCallbacks(
+      @TestParameter boolean completedWithHandledException) throws InterruptedException {
+    var available = new HashMap<SkyKey, ValueOrUntypedException>();
+    var result =
+        new SimpleSkyframeLookupResult(
+            () -> {}, key -> available.getOrDefault(key, ValueOrUntypedException.ofNull()));
+    var env = mock(LookupEnvironment.class);
+    when(env.getValuesAndExceptions(any())).thenReturn(result);
+    when(env.getLookupHandleForPreviouslyRequestedDeps()).thenReturn(result);
+    var first = new AtomicInteger();
+    var second = new AtomicInteger();
+    var completed = new AtomicInteger();
+    var expectedError = new SomeErrorException("handled before another dependency is ready");
+    var driver =
+        new Driver(
+            tasks -> {
+              tasks.lookUp(
+                  KEY_A1,
+                  SomeErrorException.class,
+                  (value, error) -> {
+                    first.incrementAndGet();
+                    assertThat(value)
+                        .isSameInstanceAs(completedWithHandledException ? null : VALUE_A1);
+                    assertThat(error)
+                        .isSameInstanceAs(completedWithHandledException ? expectedError : null);
+                  });
+              tasks.lookUp(KEY_B1, value -> second.incrementAndGet());
+              return unused -> {
+                completed.incrementAndGet();
+                return StateMachine.DONE;
+              };
+            });
+    assertThat(driver.drive(env)).isFalse();
+    available.put(
+        KEY_A1,
+        completedWithHandledException
+            ? ValueOrUntypedException.ofExn(expectedError)
+            : ValueOrUntypedException.ofValueUntyped(VALUE_A1));
+    assertThat(driver.drive(env)).isFalse();
+    assertThat(first.get()).isEqualTo(1);
+    assertThat(driver.drive(env)).isFalse();
+    assertThat(first.get()).isEqualTo(1);
+    assertThat(second.get()).isEqualTo(0);
+    assertThat(completed.get()).isEqualTo(0);
+    available.put(KEY_B1, ValueOrUntypedException.ofValueUntyped(VALUE_B1));
+    assertThat(driver.drive(env)).isTrue();
+    assertThat(first.get()).isEqualTo(1);
+    assertThat(second.get()).isEqualTo(1);
+    assertThat(completed.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void pendingLookupsRetireCompletedCallbacksBeforeInterruptedObservation()
+      throws InterruptedException {
+    var available = new HashMap<SkyKey, ValueOrUntypedException>();
+    var result =
+        new SimpleSkyframeLookupResult(
+            () -> {}, key -> available.getOrDefault(key, ValueOrUntypedException.ofNull()));
+    var env = mock(LookupEnvironment.class);
+    when(env.getValuesAndExceptions(any())).thenReturn(result);
+    when(env.getLookupHandleForPreviouslyRequestedDeps()).thenReturn(result);
+    var first = new AtomicInteger();
+    var second = new AtomicInteger();
+    var driver =
+        new Driver(
+            tasks -> {
+              tasks.lookUp(KEY_A1, value -> first.incrementAndGet());
+              tasks.lookUp(KEY_B1, value -> second.incrementAndGet());
+              return StateMachine.DONE;
+            });
+    assertThat(driver.drive(env)).isFalse();
+    available.put(KEY_A1, ValueOrUntypedException.ofValueUntyped(VALUE_A1));
+    when(env.getValue(KEY_B1)).thenThrow(new InterruptedException("pending lookup interruption"));
+    assertThrows(InterruptedException.class, () -> driver.drive(env));
+    assertThat(first.get()).isEqualTo(1);
+    available.put(KEY_B1, ValueOrUntypedException.ofValueUntyped(VALUE_B1));
+    assertThat(driver.drive(env)).isTrue();
+    assertThat(first.get()).isEqualTo(1);
+    assertThat(second.get()).isEqualTo(1);
+  }
 
   @Before
   public void predefineCommonEntries() {

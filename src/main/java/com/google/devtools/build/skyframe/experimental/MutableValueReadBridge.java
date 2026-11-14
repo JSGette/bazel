@@ -74,6 +74,102 @@ public final class MutableValueReadBridge<V extends SkyValue> {
     return new Reference(identity, declaredResidentBytes);
   }
 
+  /**
+   * Creates an initially cold descriptor whose producer still owns publication. The supplied
+   * readiness must succeed only after durable materialized admission and native binding. It carries
+   * identity, never a decoded payload. Each reader admits its bounded owner before waiting; closing
+   * a reader cannot cancel the producer, and a late acquisition remains owned until retired.
+   */
+  public SkyValueReference referenceWhenPublished(
+      ListenableFuture<MutableGeneration> published,
+      long declaredResidentBytes,
+      int maximumIdentityCharacters) {
+    Objects.requireNonNull(published);
+    if (declaredResidentBytes <= 0
+        || maximumIdentityCharacters < 1
+        || maximumIdentityCharacters > 65536) {
+      throw new IllegalArgumentException("Invalid deferred mutable read bounds");
+    }
+    if (closing) {
+      throw new IllegalStateException("Mutable read bridge is retiring");
+    }
+    return new SkyValueReference() {
+      @Override
+      public boolean usesReadScopes() {
+        return true;
+      }
+
+      @Override
+      public Residency residencyForDiagnostics() {
+        return closing ? Residency.UNAVAILABLE : Residency.UNKNOWN;
+      }
+
+      @Override
+      public ReadScope openReadScope() {
+        var owner = reads.admit(1024L + 2L * maximumIdentityCharacters);
+        var scope = new OwnedReadScope(owner);
+        try {
+          var unused =
+              owner.start(
+                  () -> {
+                    var result = SettableFuture.<SkyValueReference>create();
+                    published.addListener(
+                        () -> {
+                          try {
+                            MutableGeneration identity =
+                                Objects.requireNonNull(Futures.getDone(published));
+                            var key = identity.candidate().key();
+                            long characters =
+                                key.semanticKey().length()
+                                    + (long) key.snapshot().length()
+                                    + key.codec().length();
+                            if (characters > maximumIdentityCharacters) {
+                              throw new IOException(
+                                  "Published mutable identity exceeds its declared bound");
+                            }
+                            result.setFuture(
+                                new ReadAcquisition(identity, declaredResidentBytes).start());
+                          } catch (ExecutionException failure) {
+                            result.setException(failure.getCause());
+                          } catch (IOException | RuntimeException | Error failure) {
+                            result.setException(failure);
+                          }
+                        },
+                        admissionContinuations);
+                    return result;
+                  });
+        } catch (RuntimeException | Error failure) {
+          owner.schedulingFailed(failure);
+          var unused = owner.closeAsync();
+          throw failure;
+        }
+        return scope;
+      }
+
+      @Override
+      public Lease acquireResident() {
+        throw new IllegalStateException("Mutable values require an independent read scope");
+      }
+
+      @Override
+      public ListenableFuture<Void> requestResident() {
+        throw new IllegalStateException("Mutable values require an independent read scope");
+      }
+
+      @Override
+      public SkyValue readBlocking() {
+        throw new IllegalStateException(
+            "Mutable values require acquireBlocking and an owned lease");
+      }
+
+      @Override
+      public void graphPublished(SkyKey key, Version version) {
+        Objects.requireNonNull(key);
+        Objects.requireNonNull(version);
+      }
+    };
+  }
+
   /** Retries retained read cleanup only; generation I/O repair belongs to the shared authority. */
   public void retry() {
     reads.retry();

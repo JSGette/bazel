@@ -30,9 +30,9 @@ import java.util.ArrayList;
  * results from the {@link StateMachine} will be readily retrievable from the {@link SkyFunction}
  * state.
  */
-// TODO(shahan); this is incompatible with partial re-evaluation, which causes the assumption that
-// an unavailable previously requested dependency implies an error to no longer be true. This can be
-// fixed by integrating with the partial re-evaluation mailbox.
+// TODO(shahan): integrate the partial re-evaluation mailbox. Handling a completed dependency's
+// temporarily cold payload below does not establish support for arbitrary partially evaluated
+// semantic dependency sets.
 public final class Driver {
   private final ArrayDeque<TaskTreeNode> ready = new ArrayDeque<>();
 
@@ -53,31 +53,39 @@ public final class Driver {
    */
   public boolean drive(LookupEnvironment env) throws InterruptedException {
     if (!pending.isEmpty()) {
-      // If pending is non-empty, it means there was a Skyframe restart. Either everything that was
-      // pending is available now or we are in error bubbling. In the latter case, this method
-      // returns early when it either observes an error or missing value.
-      //
-      // NB: this assumption does not hold under partial re-evaluation and likewise the inference
-      // below about unavailable values being errors.
+      // A completed semantic dependency may still be restoring its payload. A restart therefore
+      // need not make every pending lookup available. Deliver each completed callback once and
+      // keep only unresolved lookups for the next drive, including across an interrupted probe.
       SkyframeLookupResult result = env.getLookupHandleForPreviouslyRequestedDeps();
       boolean hasExceptionOrMissingValue = false;
-      for (var lookup : pending) {
-        if (!result.queryDep(lookup.key(), lookup)) {
-          // Since the key was previously requested, unavailability here could be an unhandled
-          // exception or a missing value during error bubbling. It's not possible to determine
-          // which here. Requests the key to ensure that if it is an error, the environment
-          // instance knows that the failure is due to child error.
+      try {
+        for (int i = 0; i < pending.size(); i++) {
+          Lookup lookup = pending.get(i);
+          if (result.queryDep(lookup.key(), lookup)) {
+            pending.set(i, null);
+            continue;
+          }
+          // Missing payloads and unhandled errors both remain pending. Request the key so error
+          // bubbling can still tell the environment that a child error caused the failure.
           var unusedNull = env.getValue(lookup.key());
-          // Failing fast here would make behavior dependent on element ordering and possibly miss
-          // errors in error bubbling, so instead, flags the exception and fails after all lookups
-          // have been processed.
+          // Visit every lookup: failing fast would make error observation depend on element order.
           hasExceptionOrMissingValue = true;
         }
+      } finally {
+        // Compact in place in linear time; repeated ArrayList removals would be quadratic for a
+        // broad dependency batch. Unvisited entries survive an interrupted observation unchanged.
+        int unresolved = 0;
+        for (int i = 0; i < pending.size(); i++) {
+          Lookup lookup = pending.get(i);
+          if (lookup != null) {
+            pending.set(unresolved++, lookup);
+          }
+        }
+        pending.subList(unresolved, pending.size()).clear();
       }
       if (hasExceptionOrMissingValue) {
         return false;
       }
-      pending.clear();
     }
 
     while (true) {

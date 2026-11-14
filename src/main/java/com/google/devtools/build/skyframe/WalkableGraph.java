@@ -46,6 +46,19 @@ public interface WalkableGraph {
   SkyValue getValue(SkyKey key) throws InterruptedException;
 
   /**
+   * Returns a done node's plain value or its raw payload descriptor, without dereferencing it. This
+   * permits an inspection consumer to distinguish scoped values before exposing any aliases. A
+   * returned reference must be acquired under its own read contract before inspecting its value.
+   *
+   * <p>The default is for graphs containing directly owned values. Graphs storing references must
+   * override this method, just as they must override {@link #acquireValue}.
+   */
+  @Nullable
+  default SkyValue getValueWithoutDereferencing(SkyKey key) throws InterruptedException {
+    return getValue(key);
+  }
+
+  /**
    * Acquires ownership of a done node's plain value until the returned lease is closed, or returns
    * null under the same conditions as {@link #getValue}. A caller that retains objects reachable
    * from the value must keep the lease open until all of those aliases have been discarded.

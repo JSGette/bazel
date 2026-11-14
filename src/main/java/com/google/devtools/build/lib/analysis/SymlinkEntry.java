@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.analysis;
 
 import com.google.common.base.Preconditions;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.starlarkbuildapi.SymlinkEntryApi;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import net.starlark.java.eval.Printer;
@@ -56,6 +57,12 @@ public final class SymlinkEntry implements SymlinkEntryApi {
   SymlinkEntry(PathFragment path, Artifact artifact) {
     this.path = Preconditions.checkNotNull(path);
     this.artifact = Preconditions.checkNotNull(artifact);
+  }
+
+  /** Restores one distinct entry; the caller preserves repeated references through memoization. */
+  @VisibleForSerialization
+  public static SymlinkEntry fromSerialization(PathFragment path, Artifact artifact) {
+    return new SymlinkEntry(path, artifact);
   }
 
   @Override

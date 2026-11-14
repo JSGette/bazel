@@ -3,10 +3,12 @@
 package com.google.devtools.build.lib.skywalker;
 
 import com.google.common.collect.ImmutableClassToInstanceMap;
+import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.ArtifactSerializationContext;
+import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
@@ -15,6 +17,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.BuildOptions.OptionsChecksumCache;
+import com.google.devtools.build.lib.pkgcache.PackagePathCodecDependencies;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
@@ -25,6 +28,7 @@ import com.google.devtools.build.lib.skyframe.serialization.SerializationDepende
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -53,6 +57,11 @@ final class ActionExecutionValuePageCodec {
       };
   private static final Class<?> REGULAR_METADATA_CLASS =
       FileArtifactValue.createForNormalFile(new byte[0], null, 0).getClass();
+  private static final Class<?> RESOLVED_METADATA_CLASS =
+      FileArtifactValue.createFromExistingWithResolvedPath(
+              FileArtifactValue.createForNormalFile(new byte[0], null, 0),
+              PathFragment.create("/skywalker-metadata-class"))
+          .getClass();
   private final FileSystem fileSystem;
   private final ObjectCodecRegistry registry;
   private final String identity;
@@ -66,7 +75,7 @@ final class ActionExecutionValuePageCodec {
             .computeChecksum(true)
             .build();
     identity =
-        "action-execution-local-files-trees-v2:" + HexFormat.of().formatHex(registry.getChecksum());
+        "action-execution-local-files-trees-v3:" + HexFormat.of().formatHex(registry.getChecksum());
   }
 
   String identity() {
@@ -99,7 +108,8 @@ final class ActionExecutionValuePageCodec {
     }
     for (var entry : value.getAllFileValues().entrySet()) {
       Artifact artifact = entry.getKey();
-      if (artifact.getClass() != DerivedArtifact.class) {
+      if (artifact.getClass() != DerivedArtifact.class
+          && artifact.getClass() != ConstantMetadataArtifact.class) {
         return "nonordinary derived artifact";
       }
       if (!((DerivedArtifact) artifact).getGeneratingActionKey().equals(key)) {
@@ -109,7 +119,8 @@ final class ActionExecutionValuePageCodec {
         return "output belongs to another filesystem";
       }
       FileArtifactValue metadata = entry.getValue();
-      if (metadata.getClass() != REGULAR_METADATA_CLASS) {
+      if (metadata.getClass() != REGULAR_METADATA_CLASS
+          && !isResolvedLocalRegularMetadata(metadata)) {
         return "nonlocal or nonregular output metadata";
       }
       if (metadata.getDigest() == null || metadata.getSize() < 0) {
@@ -181,6 +192,33 @@ final class ActionExecutionValuePageCodec {
         && metadata.getSize() >= 0;
   }
 
+  private static boolean isResolvedLocalRegularMetadata(FileArtifactValue metadata) {
+    if (metadata.getClass() != RESOLVED_METADATA_CLASS) {
+      return false;
+    }
+    // The native wrapper's delegate is private and has no public accessor. Its other getters
+    // delegate, so scalar checks alone cannot distinguish regular, remote, inline or custom data.
+    // Compare with a native regular wrapper on the LEFT: ResolvedSymlinkArtifactValue.equals
+    // calls that known delegate's equals, and the final RegularFileArtifactValue class first
+    // checks the other delegate's exact type, then digest, contents proxy and size. Reversing
+    // equality would allow an unknown delegate's equals implementation to claim compatibility.
+    try {
+      PathFragment resolved = metadata.getResolvedPath();
+      byte[] digest = metadata.getDigest();
+      long size = metadata.getSize();
+      if (resolved == null || !resolved.isAbsolute() || digest == null || size < 0) {
+        return false;
+      }
+      var regular =
+          FileArtifactValue.createForNormalFile(digest, metadata.getContentsProxy(), size);
+      return FileArtifactValue.createFromExistingWithResolvedPath(regular, resolved)
+          .equals(metadata);
+    } catch (RuntimeException unsupportedDelegate) {
+      // Unknown delegates may reject even these scalar reads. They are outside this finite codec.
+      return false;
+    }
+  }
+
   byte[] encode(ActionLookupData key, ActionExecutionValue value, int maximumBytes)
       throws IOException {
     String reason = unsupportedReason(key, value);
@@ -244,6 +282,12 @@ final class ActionExecutionValuePageCodec {
             .put(FileSystem.class, fileSystem)
             .put(OptionsChecksumCache.class, ENCODE_ONLY_OPTIONS)
             .put(RootCodecDependencies.class, new RootCodecDependencies())
+            // This pager is bound to one native runtime/filesystem. The native resolved-symlink
+            // codec can preserve the exact absolute path using AbsoluteRoot, without a package
+            // lookup, filesystem I/O, source-root assumptions or captured source artifacts.
+            .put(
+                PackagePathCodecDependencies.class,
+                () -> ImmutableList.of(Root.absoluteRoot(fileSystem)))
             .put(ArtifactSerializationContext.class, artifactContext)
             .build());
   }

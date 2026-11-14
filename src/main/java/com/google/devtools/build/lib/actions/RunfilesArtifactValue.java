@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.FileArtifactValue.ConstantMetadataValue;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.util.HashCodes;
@@ -56,6 +57,24 @@ public final class RunfilesArtifactValue implements RichArtifactData {
   // Parallel lists
   private final ImmutableList<Artifact> filesets;
   private final ImmutableList<FilesetOutputTree> filesetValues;
+
+  /** Exact existing fields for a codec which separately admits native reconstruction work. */
+  @VisibleForSerialization
+  public record SerializationData(
+      RunfilesTree runfilesTree,
+      ImmutableList<Artifact> files,
+      ImmutableList<FileArtifactValue> fileValues,
+      ImmutableList<Artifact> trees,
+      ImmutableList<TreeArtifactValue> treeValues,
+      ImmutableList<Artifact> filesets,
+      ImmutableList<FilesetOutputTree> filesetValues) {}
+
+  /** Reads existing references without callbacks, mapping computation, or nested-set flattening. */
+  @VisibleForSerialization
+  public SerializationData serializationData() {
+    return new SerializationData(
+        runfilesTree, files, fileValues, trees, treeValues, filesets, filesetValues);
+  }
 
   public RunfilesArtifactValue(
       RunfilesTree runfilesTree,

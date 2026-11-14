@@ -44,6 +44,8 @@ import com.google.devtools.build.lib.skyframe.ArtifactConflictFinder.ActionConfl
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import com.google.devtools.build.skyframe.ValueWithMetadata;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import java.util.Collection;
 import java.util.Iterator;
@@ -86,20 +88,31 @@ public final class IncrementalArtifactConflictFinder {
 
   public IncrementalArtifactConflictFinder(
       MutableActionGraph threadSafeMutableActionGraph, WalkableGraph walkableGraph) {
-    this.threadSafeMutableActionGraph = threadSafeMutableActionGraph;
-    this.pathFragmentTrieRoot = new ConcurrentHashMap<>();
-    this.walkableGraph = walkableGraph;
-    this.exclusivePool =
+    this(
+        threadSafeMutableActionGraph,
+        walkableGraph,
         AbstractQueueVisitor.createWithExecutorService(
             Executors.newFixedThreadPool(
                 NUM_JOBS, new ThreadFactoryBuilder().setNameFormat("ALV collector %d").build()),
             ExceptionHandlingMode.KEEP_GOING,
-            ErrorClassifier.DEFAULT);
-    this.freeForAllPool =
+            ErrorClassifier.DEFAULT),
         MoreExecutors.listeningDecorator(
             Executors.newFixedThreadPool(
                 NUM_JOBS,
-                new ThreadFactoryBuilder().setNameFormat("Action conflict finder %d").build()));
+                new ThreadFactoryBuilder().setNameFormat("Action conflict finder %d").build())));
+  }
+
+  // Package-private executor seam for deterministic traversal interruption/rejection tests.
+  IncrementalArtifactConflictFinder(
+      MutableActionGraph actionGraph,
+      WalkableGraph graph,
+      QuiescingExecutor traversal,
+      ListeningExecutorService actionChecks) {
+    threadSafeMutableActionGraph = actionGraph;
+    pathFragmentTrieRoot = new ConcurrentHashMap<>();
+    walkableGraph = graph;
+    exclusivePool = traversal;
+    freeForAllPool = actionChecks;
   }
 
   public int getOutputArtifactCount() {
@@ -488,32 +501,38 @@ public final class IncrementalArtifactConflictFinder {
     public void run() {
       SkyValue value = null;
       try {
-        value = walkableGraph.getValue(key);
+        value = walkableGraph.getValueWithoutDereferencing(key);
+        if (value instanceof SkyValueReference reference) {
+          if (reference.usesReadScopes()) {
+            // The finite mutable filegroup profile has no actions. Inspect under ownership and
+            // schedule only graph keys while that ownership is live. No decoded alias escapes.
+            try (var lease = reference.acquireBlocking()) {
+              if (lease.value() instanceof ActionLookupValue lookup
+                  && !lookup.getActions().isEmpty()) {
+                throw new IllegalStateException(
+                    "Scoped action-bearing values are unsupported by incremental conflict checking:"
+                        + " "
+                        + key);
+              }
+              enqueueDependencies();
+            }
+            return;
+          }
+          // Preserve the existing immutable borrowed-reference compatibility path. These values
+          // already permit caller-owned aliases after readBlocking; this is not scoped admission.
+          value = ValueWithMetadata.justValue(ValueWithMetadata.resolveReferences(reference));
+          if (value instanceof SkyValueReference) {
+            throw new IllegalStateException(
+                "Nested value references are unsupported by incremental conflict checking: " + key);
+          }
+        }
+        if (value == null) { // The value failed to evaluate.
+          return;
+        }
+        enqueueDependencies();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-      }
-      if (value == null) { // The value failed to evaluate.
         return;
-      }
-
-      Iterable<SkyKey> directDeps;
-      try {
-        directDeps = walkableGraph.getDirectDeps(key);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return;
-      }
-      for (SkyKey dep : directDeps) {
-        if (!(dep instanceof ActionLookupKey depKey)) {
-          // The subgraph of dependencies of ActionLookupKeys never has a non-ActionLookupKey
-          // depending on an ActionLookupKey. So we can skip any non-ActionLookupKeys in the
-          // traversal as an optimization.
-          continue;
-        }
-        if (dedupSet.add(depKey)) {
-          exclusivePool.execute(
-              new CheckForConflictsUnderKey(depKey, actionCheckingFutures, badActionMap, dedupSet));
-        }
       }
       var finalValue = value;
       // The value can be a non ActionLookupValue e.g. NonRuleConfiguredTargetValue.
@@ -533,6 +552,19 @@ public final class IncrementalArtifactConflictFinder {
       } catch (RejectedExecutionException e) {
         // Some other thread shut down the executor, exit now. This can happen in the case of an
         // analysis error.
+      }
+    }
+
+    private void enqueueDependencies() throws InterruptedException {
+      for (SkyKey dep : walkableGraph.getDirectDeps(key)) {
+        if (!(dep instanceof ActionLookupKey depKey)) {
+          // ActionLookupKey dependency paths never pass through a non-ActionLookupKey.
+          continue;
+        }
+        if (dedupSet.add(depKey)) {
+          exclusivePool.execute(
+              new CheckForConflictsUnderKey(depKey, actionCheckingFutures, badActionMap, dedupSet));
+        }
       }
     }
   }

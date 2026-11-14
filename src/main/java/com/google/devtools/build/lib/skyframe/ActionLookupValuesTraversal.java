@@ -26,6 +26,8 @@ import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos;
 import com.google.devtools.build.lib.concurrent.Sharder;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.SkyValueReference;
+import com.google.devtools.build.skyframe.ValueWithMetadata;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -47,6 +49,40 @@ public final class ActionLookupValuesTraversal {
 
   @ThreadSafe
   void accumulate(ActionLookupKey key, SkyValue value) {
+    accumulate(key, value, /* retainActionLookupValue= */ true);
+  }
+
+  /** Inspects scoped values without retaining decoded aliases after their read lease closes. */
+  @ThreadSafe
+  void accumulateWithOwnership(ActionLookupKey key, SkyValue value) throws InterruptedException {
+    if (!(value instanceof SkyValueReference reference)) {
+      accumulate(key, value);
+      return;
+    }
+    boolean scoped = reference.usesReadScopes();
+    try (SkyValueReference.Lease lease = scoped ? reference.acquireBlocking() : null) {
+      SkyValue decoded =
+          lease == null
+              ? ValueWithMetadata.justValue(ValueWithMetadata.resolveReferences(reference))
+              : lease.value();
+      if (decoded == null) { // Preserve the ordinary graph's error-value filtering.
+        return;
+      }
+      if (decoded instanceof SkyValueReference) {
+        throw new IllegalStateException(
+            "Nested value references are unsupported by action lookup collection: " + key);
+      }
+      if (scoped && decoded instanceof ActionLookupValue alv && !alv.getActions().isEmpty()) {
+        // Conflict checking retains the shards and their action aliases beyond this traversal.
+        // The finite native filegroup profile has no actions and needs only scalar metrics.
+        throw new IllegalStateException(
+            "Scoped action-bearing values are unsupported by action lookup collection: " + key);
+      }
+      accumulate(key, decoded, /* retainActionLookupValue= */ !scoped);
+    }
+  }
+
+  private void accumulate(ActionLookupKey key, SkyValue value, boolean retainActionLookupValue) {
     boolean isConfiguredTarget = value instanceof ConfiguredTargetValue;
     boolean isActionLookupValue = value instanceof ActionLookupValue;
     if (!isConfiguredTarget && !isActionLookupValue) {
@@ -72,7 +108,9 @@ public final class ActionLookupValuesTraversal {
       if (isConfiguredTarget) {
         actionCountNotIncludingAspects.add(numActions);
       }
-      actionLookupValueShards.add(alv);
+      if (retainActionLookupValue) {
+        actionLookupValueShards.add(alv);
+      }
       return;
     }
     ConfiguredTarget configuredTarget;

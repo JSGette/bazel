@@ -3420,6 +3420,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/buildeventstream/proto:build_event_stream_java_proto",
         "//src/main/java/com/google/devtools/build/lib/concurrent",
         "//src/main/java/com/google/devtools/build/lib/concurrent:thread_safety",
+        "//src/main/java/com/google/devtools/build/skyframe",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
     ],
 )
@@ -4192,6 +4193,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skywalker:action_value_pager",
         "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
         "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_publisher",
         "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
         "//src/main/java/com/google/devtools/build/lib/util",
         "//src/main/java/com/google/devtools/build/lib/util:TestType",

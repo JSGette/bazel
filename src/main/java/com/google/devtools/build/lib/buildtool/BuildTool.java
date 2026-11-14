@@ -109,8 +109,10 @@ import com.google.devtools.build.lib.skyframe.serialization.SkycacheMetadataPara
 import com.google.devtools.build.lib.skyframe.serialization.analysis.FrontierSerializer;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheClient;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheFactory;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheMode;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheReaderDepsProvider;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingDependenciesProvider;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingOptions;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServicesSupplier;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisMetadataWriter;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.SerializationDependenciesProvider;
@@ -294,6 +296,15 @@ public class BuildTool {
                 + " requires --experimental_skywalker_page_package_values");
       }
 
+      if (request.getBuildOptions().getSkyWalkerPublishNativeFilegroups()
+          && (!request.getBuildOptions().getSkyWalker()
+              || request.getOptions(RemoteAnalysisCachingOptions.class).getMode()
+                  != RemoteAnalysisCacheMode.OFF)) {
+        throw new OptionsParsingException(
+            "Finite native filegroup publication requires SkyWalker and remote analysis caching"
+                + " OFF");
+      }
+
       TargetPatternPhaseValue targetPatternPhaseValue;
       if (request.getBuildOptions().getSkyWalker()) {
         if (request.getBuildOptions().getEnforceProjectConfigs()) {
@@ -350,6 +361,10 @@ public class BuildTool {
                   skyWalkerTestCommand);
           env.getSkyframeExecutor().setSkyWalkerRequest(skyWalkerRequest);
           try {
+            env.getSkyframeExecutor()
+                .configureSkyWalkerNativeFilegroupPublishing(
+                    request.getBuildOptions().getSkyWalkerPublishNativeFilegroups(),
+                    env.getCommandId().toString());
             env.getSkyframeExecutor()
                 .configureSkyWalkerActionValuePaging(
                     request.getBuildOptions().getSkyWalkerPageActionValues(),
@@ -564,6 +579,7 @@ public class BuildTool {
             "SkyWalker package-payload reporting failed after ownership release");
       }
       // The command root carries a traversal cursor and must never be reused by another command.
+      env.getSkyframeExecutor().suspendSkyWalkerNativeFilegroupPublishing();
       SkyWalkerRequest skyWalkerRequest = env.getSkyframeExecutor().getSkyWalkerRequest();
       env.getSkyframeExecutor().setSkyWalkerRequest(null);
       if (skyWalkerRequest != null && !catastrophe) {

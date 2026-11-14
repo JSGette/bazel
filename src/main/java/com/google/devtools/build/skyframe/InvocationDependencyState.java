@@ -214,8 +214,11 @@ final class InvocationDependencyState implements AutoCloseable {
           checkState(
               child.getErrorInfo() == null, "Cannot acknowledge an error: %s", receipt.child);
           // Child first: on exceptional abort, parent cleanup still knows every removed edge.
-          // Native bulk reverse-dep deletion tolerates an edge that was already removed.
-          child.removeReverseDep(key);
+          // DONE edgeless nodes already discarded their reverse deps and cannot mutate them.
+          // Keep the completion/error checks above and retire the parent's temporary edge below.
+          if (!(child instanceof InMemoryNodeEntry inMemoryChild) || inMemoryChild.keepsEdges()) {
+            child.removeReverseDep(key);
+          }
           completedChildren.add(receipt.child);
         }
         entry.retireInvocationDependencies(completedChildren);

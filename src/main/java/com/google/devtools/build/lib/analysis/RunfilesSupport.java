@@ -46,6 +46,7 @@ import com.google.devtools.build.lib.concurrent.ThreadSafety.Immutable;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.TargetUtils;
 import com.google.devtools.build.lib.packages.Types;
+import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -149,6 +150,43 @@ public final class RunfilesSupport {
           /* buildRunfileLinks= */ false,
           /* cacheMapping= */ false,
           RunfileSymlinksMode.CREATE);
+    }
+
+    /** Semantic fields, excluding the optional weak mapping referent. */
+    @VisibleForSerialization
+    public record SerializationData(
+        PathFragment execPath,
+        Runfiles runfiles,
+        @Nullable Artifact repoMappingManifest,
+        @Nullable ArtifactRoot originatingTargetRoot,
+        boolean buildRunfileLinks,
+        boolean cacheMapping,
+        RunfileSymlinksMode runfileSymlinksMode) {}
+
+    /** Reads existing fields without computing a mapping or invoking a runfiles supplier. */
+    @VisibleForSerialization
+    public SerializationData serializationData() {
+      return new SerializationData(
+          execPath,
+          runfiles,
+          repoMappingManifest,
+          originatingTargetRoot,
+          buildRunfileLinks,
+          cachedMapping != null,
+          runfileSymlinksMode);
+    }
+
+    /** Restores the mapping-cache policy with no retained or eagerly computed mapping. */
+    @VisibleForSerialization
+    public static RunfilesTreeImpl fromSerializationData(SerializationData data) {
+      return new RunfilesTreeImpl(
+          checkNotNull(data.execPath()),
+          checkNotNull(data.runfiles()),
+          data.repoMappingManifest(),
+          data.originatingTargetRoot(),
+          data.buildRunfileLinks(),
+          data.cacheMapping(),
+          checkNotNull(data.runfileSymlinksMode()));
     }
 
     @Override

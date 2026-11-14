@@ -10,6 +10,7 @@ import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.ArchivedTreeArtifact;
+import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
@@ -17,6 +18,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
+import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
@@ -25,6 +27,7 @@ import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.ActionTemplateExpansionValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
+import com.google.devtools.build.lib.skyframe.WorkspaceStatusValue;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
@@ -41,10 +44,12 @@ import com.google.devtools.build.skyframe.RetainedGraphInventory;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -180,6 +185,225 @@ public final class SkyWalkerActionValuePagerTest {
                     .orElseThrow())
             .isNotSameInstanceAs(decodedArtifact);
       }
+    }
+  }
+
+  @Test
+  public void constantMetadataArtifactRetainsSubtypeAndUnshareableOwnerThroughPaging()
+      throws Exception {
+    // Match WorkspaceStatusFunction, including its singleton BUILD_INFO owner and action index.
+    var key = ActionLookupData.createUnshareable(WorkspaceStatusValue.BUILD_INFO_KEY, 0);
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    assertThat(codec.encodeKey(key, PAGE_LIMIT)).isNotEmpty();
+    var volatileStatus =
+        ConstantMetadataArtifact.create(
+            outputRoot,
+            outputRoot.getExecPath().getRelative("volatile-status.txt"),
+            key.getActionLookupKey());
+    volatileStatus.setGeneratingActionKey(key);
+    var original =
+        ActionExecutionValue.create(
+            ImmutableMap.of(
+                output(key, "stable-status.txt"), metadata(1), volatileStatus, metadata(2)),
+            ImmutableMap.of(),
+            null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    var handle = pager.register(key, original);
+    assertThat(handle).isNotNull();
+    handle.graphPublished(key, IntVersion.of(1));
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    assertThat(handle.tryEvict()).isTrue();
+    var ready = handle.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var lease = handle.acquireResident()) {
+      var restored = lease.value();
+      assertThat(restored).isEqualTo(original);
+      var artifact =
+          (DerivedArtifact)
+              restored.getAllFileValues().keySet().stream()
+                  .filter(volatileStatus::equals)
+                  .findFirst()
+                  .orElseThrow();
+      assertThat(artifact.getClass()).isEqualTo(ConstantMetadataArtifact.class);
+      assertThat(artifact).isNotSameInstanceAs(volatileStatus);
+      assertThat(artifact.isConstantMetadata()).isTrue();
+      assertThat(artifact.valueIsShareable()).isFalse();
+      assertThat(artifact.getGeneratingActionKey()).isSameInstanceAs(key);
+      assertThat(artifact.getGeneratingActionKey().valueIsShareable()).isFalse();
+      assertThat(restored.getExistingFileArtifactValue(artifact)).isEqualTo(metadata(2));
+    }
+    assertThat(pager.snapshot().unsupportedValues()).isEqualTo(0);
+    assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+  }
+
+  @Test
+  public void resolvedLocalFilesRetainAbsolutePathsAndNativeMetadataWithoutFilesystemReads()
+      throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var data = ImmutableMap.<Artifact, FileArtifactValue>builder();
+    for (int i = 0; i < 2; i++) {
+      var resolved = PathFragment.create(i == 0 ? "/outside-execroot/sdk/go" : "/source/MANIFEST");
+      assertThat(scratch.getFileSystem().getPath(resolved).exists()).isFalse();
+      var regular =
+          i == 0 ? metadata(i) : FileArtifactValue.createForNormalFile(new byte[] {7, 8}, null, 19);
+      var wrapped = FileArtifactValue.createFromExistingWithResolvedPath(regular, resolved);
+      // The native constructor normalizes another wrapper with the same path to its delegate.
+      data.put(
+          output(KEY, "resolved" + i),
+          FileArtifactValue.createFromExistingWithResolvedPath(wrapped, resolved));
+    }
+    var original = fileValue(data.buildOrThrow());
+    assertThat(codec.unsupportedReason(KEY, original)).isNull();
+    byte[] encoded = codec.encode(KEY, original, PAGE_LIMIT);
+    for (var restored : List.of(codec.decode(KEY, encoded), codec.decode(KEY, encoded))) {
+      assertThat(restored).isEqualTo(original);
+      assertThat(restored.hashCode()).isEqualTo(original.hashCode());
+      for (var entry : original.getAllFileValues().entrySet()) {
+        var metadata = restored.getExistingFileArtifactValue(entry.getKey());
+        assertThat(metadata).isNotSameInstanceAs(entry.getValue());
+        assertThat(metadata.getClass()).isEqualTo(entry.getValue().getClass());
+        assertThat(metadata.getResolvedPath()).isEqualTo(entry.getValue().getResolvedPath());
+        assertThat(metadata.getContentsProxy()).isEqualTo(entry.getValue().getContentsProxy());
+        assertThat(metadata.getDigest()).isEqualTo(entry.getValue().getDigest());
+        assertThat(metadata.getSize()).isEqualTo(entry.getValue().getSize());
+        assertThat(metadata.couldBeModifiedSince(entry.getValue())).isFalse();
+        assertThat(metadata.isRemote()).isFalse();
+        assertThat(metadata.isInline()).isFalse();
+      }
+    }
+    var handle = published(original);
+    assertThat(handle.tryEvict()).isTrue();
+    var ready = handle.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var lease = handle.acquireResident()) {
+      assertThat(lease.value()).isEqualTo(original);
+    }
+    assertThat(pager.snapshot().unsupportedValues()).isEqualTo(0);
+  }
+
+  @Test
+  public void resolvedUnknownRemoteInlineAndDirectoryDelegatesStayOutsidePager() throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var resolved = PathFragment.create("/unsupported/resolved");
+    var ordinary = metadata(1);
+    var dishonest = new RegularLookingMetadata(ordinary);
+    var dishonestWrapper =
+        FileArtifactValue.createFromExistingWithResolvedPath(dishonest, resolved);
+    var regularWrapper = FileArtifactValue.createFromExistingWithResolvedPath(ordinary, resolved);
+    assertThat(dishonestWrapper.equals(regularWrapper)).isTrue();
+    assertThat(regularWrapper.equals(dishonestWrapper)).isFalse();
+    for (var delegate :
+        List.of(
+            dishonest,
+            FileArtifactValue.createForRemoteFile(ordinary.getDigest(), ordinary.getSize(), 2),
+            FileArtifactValue.createForRemoteFileWithMaterializationData(
+                ordinary.getDigest(), ordinary.getSize(), 2, null, true),
+            FileArtifactValue.createForInlineFile(
+                new byte[] {1, 2, 3},
+                scratch.getFileSystem().getDigestFunction().getHashFunction()),
+            FileArtifactValue.createForDirectoryWithHash(new byte[] {1}),
+            FileArtifactValue.createForDirectoryWithMtime(123))) {
+      var value =
+          fileValue(
+              ImmutableMap.of(
+                  output(KEY, "unsupported"),
+                  FileArtifactValue.createFromExistingWithResolvedPath(delegate, resolved)));
+      assertThat(codec.unsupportedReason(KEY, value))
+          .isEqualTo("nonlocal or nonregular output metadata");
+      assertThat(pager.register(KEY, value)).isNull();
+      assertThrows(IOException.class, () -> codec.encode(KEY, value, PAGE_LIMIT));
+    }
+    assertThat(pager.snapshot().unsupportedValues()).isEqualTo(6);
+    assertThat(executor.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void resolvedPayloadRejectsMalformedAndTruncatedNativeRecords() throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var original =
+        fileValue(
+            ImmutableMap.of(
+                output(KEY, "resolved"),
+                FileArtifactValue.createFromExistingWithResolvedPath(
+                    metadata(1), PathFragment.create("/external/target"))));
+    byte[] bytes = codec.encode(KEY, original, PAGE_LIMIT);
+    assertThrows(IOException.class, () -> codec.decode(KEY, new byte[0]));
+    assertThrows(
+        IOException.class, () -> codec.decode(KEY, Arrays.copyOf(bytes, bytes.length - 1)));
+    assertThrows(
+        IOException.class, () -> codec.decode(KEY, Arrays.copyOf(bytes, bytes.length + 1)));
+    // Native ResolvedSymlinkArtifactValueCodec writes the path followed by its one-byte root
+    // index. AbsoluteRoot must reject a relative path, and the sole registered root is index 0.
+    String encodedText = new String(bytes, StandardCharsets.ISO_8859_1);
+    int pathOffset = encodedText.indexOf("/external/target");
+    assertThat(pathOffset).isAtLeast(0);
+    assertThat(encodedText.lastIndexOf("/external/target")).isEqualTo(pathOffset);
+    byte[] relativePath = bytes.clone();
+    relativePath[pathOffset] = 'x';
+    assertThrows(IOException.class, () -> codec.decode(KEY, relativePath));
+    int rootIndexOffset = pathOffset + "/external/target".length();
+    assertThat(bytes[rootIndexOffset]).isEqualTo((byte) 0);
+    byte[] missingRoot = bytes.clone();
+    missingRoot[rootIndexOffset] = 1;
+    assertThrows(IOException.class, () -> codec.decode(KEY, missingRoot));
+    assertThat(codec.decode(KEY, bytes)).isEqualTo(original);
+    assertThrows(IOException.class, () -> codec.encode(KEY, original, bytes.length - 1));
+  }
+
+  private static ActionExecutionValue fileValue(ImmutableMap<Artifact, FileArtifactValue> data) {
+    return ActionExecutionValue.create(
+        data, ImmutableMap.of(), null, NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+  }
+
+  /** Same public scalars as regular metadata, but an unrecognized class with dishonest equality. */
+  private static final class RegularLookingMetadata extends FileArtifactValue {
+    private final FileArtifactValue regular;
+
+    RegularLookingMetadata(FileArtifactValue regular) {
+      this.regular = regular;
+    }
+
+    @Override
+    public FileStateType getType() {
+      return FileStateType.REGULAR_FILE;
+    }
+
+    @Override
+    public byte[] getDigest() {
+      return regular.getDigest();
+    }
+
+    @Override
+    public FileContentsProxy getContentsProxy() {
+      return regular.getContentsProxy();
+    }
+
+    @Override
+    public long getSize() {
+      return regular.getSize();
+    }
+
+    @Override
+    public long getModifiedTime() {
+      throw new AssertionError("No filesystem metadata lookup is allowed");
+    }
+
+    @Override
+    public boolean wasModifiedSinceDigest(com.google.devtools.build.lib.vfs.Path path) {
+      throw new AssertionError("No filesystem access is allowed");
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return true;
+    }
+
+    @Override
+    public int hashCode() {
+      return regular.hashCode();
     }
   }
 
@@ -611,7 +835,7 @@ public final class SkyWalkerActionValuePagerTest {
   public void nativeCodecPreservesEmptyMixedAndArchivedTreesWithExactParentAliases()
       throws Exception {
     var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
-    assertThat(codec.identity()).startsWith("action-execution-local-files-trees-v2:");
+    assertThat(codec.identity()).startsWith("action-execution-local-files-trees-v3:");
     for (boolean archive : new boolean[] {false, true}) {
       for (int children : new int[] {0, 2}) {
         var parent = treeOutput(KEY, "tree");
@@ -676,6 +900,13 @@ public final class SkyWalkerActionValuePagerTest {
             .build());
     cases.add(
         TreeArtifactValue.newBuilder(parent)
+            .putChild(
+                child,
+                FileArtifactValue.createFromExistingWithResolvedPath(
+                    metadata(1), PathFragment.create("/another/child")))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
             .putChild(child, metadata(1))
             .setResolvedPath(PathFragment.create("/another/tree"))
             .build());
@@ -685,6 +916,14 @@ public final class SkyWalkerActionValuePagerTest {
             .setArchivedRepresentation(
                 ArchivedTreeArtifact.createForTree(parent),
                 FileArtifactValue.createForRemoteFile(new byte[] {1}, 3, 2))
+            .build());
+    cases.add(
+        TreeArtifactValue.newBuilder(parent)
+            .putChild(child, metadata(1))
+            .setArchivedRepresentation(
+                ArchivedTreeArtifact.createForTree(parent),
+                FileArtifactValue.createFromExistingWithResolvedPath(
+                    metadata(1), PathFragment.create("/another/archive")))
             .build());
     cases.add(
         TreeArtifactValue.newBuilder(parent)

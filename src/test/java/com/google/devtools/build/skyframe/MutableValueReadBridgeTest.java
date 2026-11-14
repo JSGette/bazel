@@ -6,6 +6,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.skywalker.MutableGenerationRegistry;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
@@ -175,6 +176,62 @@ public final class MutableValueReadBridgeTest {
 
   private static <T> T await(ListenableFuture<T> future) throws Exception {
     return future.get(10, TimeUnit.SECONDS);
+  }
+
+  @Test(timeout = 30000)
+  public void deferredPublicationAdmitsReaderBeforeWaitingAndCannotBorrow() throws Exception {
+    try (var f = new Fixture()) {
+      var ready = SettableFuture.<MutableGeneration>create();
+      var reference = f.bridge.referenceWhenPublished(ready, RESIDENT_BYTES, 256);
+      assertThrows(IllegalStateException.class, reference::acquireResident);
+      assertThrows(IllegalStateException.class, reference::requestResident);
+      assertThrows(IllegalStateException.class, reference::readBlocking);
+      var scope = reference.openReadScope();
+      f.scopes.add(scope);
+      assertThat(f.readers.snapshot().usedBytes()).isGreaterThan(0);
+      assertThat(f.generations.snapshot().cells()).isEqualTo(0);
+      assertThat(scope.acquireResident()).isNull();
+      var requested = scope.requestResident();
+      assertThat(requested.isDone()).isFalse();
+      ready.set(f.identity);
+      await(requested);
+      try (var lease = scope.acquireResident()) {
+        assertThat(((Value) lease.value()).target()).isEqualTo("target");
+      }
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void closingDeferredReaderOwnsLateAcquisitionWithoutCancelingProducer() throws Exception {
+    try (var f = new Fixture()) {
+      var ready = SettableFuture.<MutableGeneration>create();
+      var scope = f.bridge.referenceWhenPublished(ready, RESIDENT_BYTES, 256).openReadScope();
+      var retired = scope.closeAsync();
+      assertThat(ready.isCancelled()).isFalse();
+      ready.set(f.identity);
+      await(retired);
+      assertThat(f.readers.snapshot().usedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void failedAndCanceledPublicationCannotProduceAValue() throws Exception {
+    try (var f = new Fixture()) {
+      for (boolean cancel : List.of(false, true)) {
+        var ready = SettableFuture.<MutableGeneration>create();
+        var scope = f.bridge.referenceWhenPublished(ready, RESIDENT_BYTES, 256).openReadScope();
+        var requested = scope.requestResident();
+        if (cancel) {
+          ready.cancel(false);
+        } else {
+          ready.setException(new IOException("durable publication failed"));
+        }
+        assertThrows(ExecutionException.class, () -> await(requested));
+        await(scope.closeAsync());
+        assertThat(f.generations.snapshot().cells()).isEqualTo(0);
+        assertThat(f.readers.snapshot().usedBytes()).isEqualTo(0);
+      }
+    }
   }
 
   @Test(timeout = 30000)

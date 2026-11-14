@@ -117,6 +117,27 @@ public class NonIncrementalInMemoryNodeEntry
   }
 
   @Override
+  public final synchronized void retireInvocationDependencies(Set<SkyKey> completed) {
+    checkState(getKey() instanceof InvocationControllerKey, "Not an invocation controller");
+    InvocationControllerKey controller = (InvocationControllerKey) getKey();
+    checkState(
+        completed.stream().allMatch(controller::isCompletionOnlyDependency),
+        "Cannot retire ordinary semantic dependencies");
+    checkState(
+        dirtyBuildingState != null
+            && !(dirtyBuildingState instanceof RewoundNonIncrementalBuildingState)
+            && (dirtyBuildingState.reverseDeps == null || dirtyBuildingState.reverseDeps.isEmpty())
+            && getLifecycleState() == LifecycleState.REBUILDING,
+        "Invocation retirement requires a fresh rebuilding root");
+    GroupedDeps deps = getTemporaryDirectDeps();
+    checkState(deps instanceof GroupedDeps.Invocation, "Invocation dependency storage required");
+    checkState(
+        completed.stream().allMatch(deps::contains), "Retirement of undeclared invocation child");
+    dirtyBuildingState.retireInvocationSignals(completed.size());
+    deps.remove(completed);
+  }
+
+  @Override
   public final synchronized void resetEvaluationFromScratch() {
     checkState(!hasUnsignaledDeps(), this);
     SkyValue rewoundValue = dirtyBuildingState.getLastBuildValue();
@@ -254,7 +275,10 @@ public class NonIncrementalInMemoryNodeEntry
 
     final GroupedDeps getTemporaryDirectDeps(NonIncrementalInMemoryNodeEntry entry) {
       if (directDeps == null) {
-        directDeps = entry.newGroupedDeps();
+        directDeps =
+            entry.getKey() instanceof InvocationControllerKey
+                ? new GroupedDeps.Invocation()
+                : entry.newGroupedDeps();
       }
       return directDeps;
     }
