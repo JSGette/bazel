@@ -6,6 +6,19 @@ package(
 )
 
 java_test(
+    name = "MutableGenerationRegistryTest",
+    srcs = ["MutableGenerationRegistryTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:mutable_generation_registry",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "NativeJavaOptionsCollectionsCodecTest",
     srcs = ["NativeJavaOptionsCollectionsCodecTest.java"],
     deps = [

@@ -69,6 +69,7 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private final Map<CandidateKey, Integer> pins = new HashMap<>();
   private final HashSet<Batch> batches = new HashSet<>();
   private boolean closed;
+  @Nullable private MutableAuthority mutableAuthority;
   private Consumer<CommitPoint> commitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphSequenceCommitHook = unused -> {};
@@ -364,6 +365,38 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   private record MutableState(ClearState initial, ClearState current, boolean retired) {}
 
+  /** One live canonical-replica authority per store; no process-global generation registry. */
+  synchronized MutableAuthority claimMutableAuthority() throws IOException {
+    checkOpen();
+    if (mutableAuthority != null) {
+      throw new IOException("mutable generation authority already owns this store");
+    }
+    mutableAuthority = new MutableAuthority();
+    return mutableAuthority;
+  }
+
+  final class MutableAuthority implements AutoCloseable {
+    private MutableAuthority() {}
+
+    ClearState advance(MutableGeneration identity, ClearState requested) throws IOException {
+      synchronized (SqliteCompletionStore.this) {
+        if (mutableAuthority != this) {
+          throw new IOException("mutable generation authority is retired");
+        }
+        return advanceClearStateInternal(identity, requested);
+      }
+    }
+
+    @Override
+    public void close() {
+      synchronized (SqliteCompletionStore.this) {
+        if (mutableAuthority == this) {
+          mutableAuthority = null;
+        }
+      }
+    }
+  }
+
   /**
    * Reads metadata only. A separate exact candidate pin must protect subsequent payload access.
    * Missing, retired, corrupt, or differently bound generations fail closed. Store recovery of this
@@ -383,6 +416,14 @@ public final class SqliteCompletionStore implements AutoCloseable {
    * request never replaces a stronger state. No handle-local flag is authoritative.
    */
   public synchronized ClearState advanceClearState(MutableGeneration expected, ClearState requested)
+      throws IOException {
+    if (mutableAuthority != null) {
+      throw new IOException("mutable clear must pass through the live generation authority");
+    }
+    return advanceClearStateInternal(expected, requested);
+  }
+
+  private ClearState advanceClearStateInternal(MutableGeneration expected, ClearState requested)
       throws IOException {
     checkOpen();
     java.util.Objects.requireNonNull(requested);
@@ -1644,6 +1685,9 @@ public final class SqliteCompletionStore implements AutoCloseable {
     synchronized (this) {
       if (closed) {
         return;
+      }
+      if (mutableAuthority != null) {
+        throw new IOException("mutable generation authority must drain before closing its store");
       }
       closed = true;
       abandoned = List.copyOf(batches);

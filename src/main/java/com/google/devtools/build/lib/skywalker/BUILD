@@ -11,6 +11,17 @@ filegroup(
 )
 
 java_library(
+    name = "mutable_generation_registry",
+    srcs = ["MutableGenerationRegistry.java"],
+    deps = [
+        ":byte_budget",
+        ":completion_store",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/jsr305_annotations",
+    ],
+)
+
+java_library(
     name = "native_java_configuration_codec",
     srcs = ["NativeJavaConfigurationCodec.java"],
     deps = [
