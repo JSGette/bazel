@@ -701,11 +701,19 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
     if (!(ValueWithMetadata.justValue(value) instanceof SkyValueReference reference)) {
       return value;
     }
-    try {
+    var owner = reference.usesReadScopes() ? evaluatorContext.newResultValueOwner() : null;
+    try (SilentCloseable cleanup =
+        owner == null ? null : () -> evaluatorContext.closeResultValueOwner(owner)) {
+      SkyValueReference.ReadScope scope = owner == null ? null : owner.readScope(reference);
       while (true) {
-        SkyValueReference.Lease lease = reference.acquireResident();
+        SkyValueReference.Lease lease =
+            scope == null ? reference.acquireResident() : scope.acquireResident();
         if (lease != null) {
-          try (SilentCloseable cleanup = () -> evaluatorContext.closeResultLease(lease)) {
+          if (owner != null) {
+            owner.put(reference, lease);
+          }
+          try (SilentCloseable borrowedCleanup =
+              owner != null ? null : () -> evaluatorContext.closeResultLease(lease)) {
             return value instanceof ValueWithMetadata
                 ? ValueWithMetadata.normal(
                     lease.value(),
@@ -714,7 +722,8 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
                 : lease.value();
           }
         }
-        ListenableFuture<Void> ready = reference.requestResident();
+        ListenableFuture<Void> ready =
+            scope == null ? reference.requestResident() : scope.requestResident();
         try {
           ready.get();
         } catch (InterruptedException e) {
@@ -795,13 +804,19 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       throw failure;
     } finally {
       RuntimeException cleanupFailure = null;
+      InterruptedException cleanupInterrupted = null;
       try {
         evaluatorContext.closeInvocationController();
       } catch (RuntimeException | Error failure) {
         cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
       }
       try {
-        evaluatorContext.releaseAllValueLeases();
+        evaluatorContext.releaseAllValueLeases(
+            !(primaryFailure instanceof InterruptedException)
+                && !Thread.currentThread().isInterrupted());
+      } catch (InterruptedException failure) {
+        cleanupInterrupted = failure;
+        Thread.currentThread().interrupt();
       } catch (RuntimeException | Error failure) {
         cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
       }
@@ -813,6 +828,16 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         cleanupFailure = ParallelEvaluatorContext.appendCleanupFailure(cleanupFailure, failure);
       } finally {
         evaluatorContext.endValueLeaseEvaluation();
+      }
+      if (cleanupInterrupted != null) {
+        if (primaryFailure != null) {
+          primaryFailure.addSuppressed(cleanupInterrupted);
+        } else {
+          if (cleanupFailure != null) {
+            cleanupInterrupted.addSuppressed(cleanupFailure);
+          }
+          throw cleanupInterrupted;
+        }
       }
       if (cleanupFailure != null) {
         if (primaryFailure != null) {

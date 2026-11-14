@@ -34,6 +34,20 @@ public final class ConfiguredTargetValueReferenceTest {
   private static final ConfiguredTargetKey ALIAS = key("alias");
 
   @Test
+  public void aliasForwardsTheExactIndependentScopeAndItsCapability() {
+    var parent = mock(SkyValueReference.class);
+    var scope = mock(SkyValueReference.ReadScope.class);
+    var alias = new ConfiguredTargetValueReference(ALIAS, CANONICAL, parent);
+    assertThat(alias.usesReadScopes()).isFalse();
+    when(parent.usesReadScopes()).thenReturn(true);
+    when(parent.openReadScope()).thenReturn(scope);
+    assertThat(alias.usesReadScopes()).isTrue();
+    assertThat(alias.openReadScope()).isSameInstanceAs(scope);
+    verify(parent).openReadScope();
+    verifyNoMoreInteractions(scope);
+  }
+
+  @Test
   public void publicationValidatesAliasWithoutAcknowledgingCanonicalPage() {
     var parent = new ParentReference();
     var alias = new ConfiguredTargetValueReference(ALIAS, CANONICAL, parent);

@@ -25,6 +25,38 @@ final class TreeArtifactValueReference implements SkyValueReference {
   }
 
   @Override
+  public boolean usesReadScopes() {
+    return actionReference.usesReadScopes();
+  }
+
+  @Override
+  @Nullable
+  public ReadScope openReadScope() {
+    ReadScope parent = actionReference.openReadScope();
+    if (parent == null) {
+      return null;
+    }
+    return new ReadScope() {
+      @Override
+      @Nullable
+      public Lease acquireResident() {
+        Lease lease = parent.acquireResident();
+        return lease == null ? null : new TreeLease(lease, artifact);
+      }
+
+      @Override
+      public ListenableFuture<Void> requestResident() {
+        return parent.requestResident();
+      }
+
+      @Override
+      public ListenableFuture<Void> closeAsync() {
+        return parent.closeAsync();
+      }
+    };
+  }
+
+  @Override
   public Residency residencyForDiagnostics() {
     return actionReference.residencyForDiagnostics();
   }
@@ -104,9 +136,9 @@ final class TreeArtifactValueReference implements SkyValueReference {
     @Override
     public void close() {
       Lease owned = actionLease;
-      actionLease = null;
       if (owned != null) {
         owned.close();
+        actionLease = null;
       }
     }
   }

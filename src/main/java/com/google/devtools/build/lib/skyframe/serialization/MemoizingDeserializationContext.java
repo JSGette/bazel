@@ -28,6 +28,7 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import javax.annotation.Nullable;
 
 /**
  * {@link DeserializationContext} that performs memoization, see {@link
@@ -43,6 +44,7 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
   private final Int2ObjectOpenHashMap<Object> memoTable = new Int2ObjectOpenHashMap<>();
   private int tagForMemoizedBefore = -1;
   private final Deque<Object> memoizedBeforeStackForSanityChecking = new ArrayDeque<>();
+  @Nullable private final SerializationLimits.Admission admission;
 
   @VisibleForTesting // private
   static MemoizingDeserializationContext createForTesting(
@@ -53,6 +55,7 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
   MemoizingDeserializationContext(
       ObjectCodecRegistry registry, ImmutableClassToInstanceMap<Object> dependencies) {
     super(registry, dependencies);
+    admission = dependencies.getInstance(SerializationLimits.Admission.class);
   }
 
   static Object deserializeMemoized(
@@ -79,6 +82,9 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
   public final <T> T deserializeLeaf(CodedInputStream codedIn, LeafObjectCodec<T> codec)
       throws IOException, SerializationException {
     int typedTag = codedIn.readRawVarint32();
+    if (admission != null && typedTag < 0) {
+      throw new SerializationException("Negative bounded serialization tag");
+    }
     if (typedTag == 0) {
       return null;
     }
@@ -95,13 +101,26 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
     // See comments in MemoizingSerializationContext.serializeLeaf. We use the UNSTABLE codec
     // to signal an immediate value. The UNSTABLE codec is not used for deserialization. It is
     // simply unambiguous in this context.
+    if (admission != null && typedTag != WireType.CodecWireType.UNSTABLE.getTypedTagNumber(1)) {
+      throw new SerializationException("Invalid bounded leaf tag");
+    }
     checkState(
         typedTag == WireType.CodecWireType.UNSTABLE.getTypedTagNumber(1),
         "Unexpected typedTag for immediate value; %s",
         typedTag);
-    T value = codec.deserialize((LeafDeserializationContext) this, codedIn);
-    memoize(memoTable.size(), value);
-    return value;
+    if (admission != null) {
+      admission.reserveMemoEntry();
+      admission.enterValue();
+    }
+    try {
+      T value = codec.deserialize((LeafDeserializationContext) this, codedIn);
+      memoize(memoTable.size(), value);
+      return value;
+    } finally {
+      if (admission != null) {
+        admission.exitValue();
+      }
+    }
   }
 
   @Override
@@ -116,10 +135,16 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
 
   @Override
   final Object getMemoizedBackReference(int memoIndex) throws SerializationException {
+    if (admission != null && (memoIndex < 0 || memoIndex >= memoTable.size())) {
+      throw new SerializationException("Invalid bounded serialization backreference");
+    }
     Object value = memoTable.get(memoIndex);
     if (value == null) {
       throw new SerializationException(
           "got backreference " + memoIndex + " without corresponding entry");
+    }
+    if (admission != null && value == INITIAL_VALUE_PLACEHOLDER) {
+      throw new SerializationException("Bounded backreference before value registration");
     }
     checkState(
         value != INITIAL_VALUE_PLACEHOLDER,
@@ -136,10 +161,20 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
         "non-null memoized-before tag %s (%s)",
         tagForMemoizedBefore,
         codec);
-    return switch (codec.getMemoizationTiming()) {
-      case BEFORE -> deserializeMemoBeforeContent(codec, codedIn);
-      case AFTER -> deserializeMemoAfterContent(codec, codedIn);
-    };
+    if (admission != null) {
+      admission.reserveMemoEntry();
+      admission.enterValue();
+    }
+    try {
+      return switch (codec.getMemoizationTiming()) {
+        case BEFORE -> deserializeMemoBeforeContent(codec, codedIn);
+        case AFTER -> deserializeMemoAfterContent(codec, codedIn);
+      };
+    } finally {
+      if (admission != null) {
+        admission.exitValue();
+      }
+    }
   }
 
   /**
@@ -164,6 +199,9 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
   private final Object deserializeMemoBeforeContent(ObjectCodec<?> codec, CodedInputStream codedIn)
       throws SerializationException, IOException {
     int tag = memoTable.size();
+    if (admission != null) {
+      admission.checkMemoEntry(tag);
+    }
     // During serialization, the top-level object is the first object to be memoized regardless of
     // the codec implementation. During deserialization, the top-level object only becomes
     // available after `registerInitialValue` is called and some codecs may perform deserialization
@@ -210,13 +248,26 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
     Object value =
         combineValueWithReadFutures(deserializeAndMaybeHandleDeferredValues(codec, codedIn));
     int typedTag = codedIn.readRawVarint32();
+    if (admission != null
+        && (typedTag < 0 || WireType.getWireTypeIndex(typedTag) != WireType.BACKREFERENCE_VALUE)) {
+      throw new SerializationException("Invalid bounded memo-after tag");
+    }
     // If deserializing the children caused the parent object itself to be deserialized due to
     // a cycle, then there's now a memo entry for the parent. Reuse that object, discarding
     // the one we were trying to construct here, so as to avoid creating duplicate objects in
     // the object graph.
     int memIdx = WireType.getTagNumber(typedTag);
+    if (admission != null && (memIdx < 0 || memIdx > memoTable.size())) {
+      throw new SerializationException("Nonsequential bounded memo index");
+    }
     Object cyclicallyCreatedObject = memoTable.get(memIdx);
     if (cyclicallyCreatedObject != null) {
+      if (admission != null && cyclicallyCreatedObject == INITIAL_VALUE_PLACEHOLDER) {
+        throw new SerializationException("Bounded memo-after index references an unfinished value");
+      }
+      if (admission != null) {
+        return codec.safeCast(cyclicallyCreatedObject);
+      }
       return cyclicallyCreatedObject;
     }
     memoize(memIdx, value);
@@ -238,7 +289,13 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
    *
    * <p>It is an error if the value is already be present.
    */
-  private final void memoize(int id, Object value) {
+  private final void memoize(int id, Object value) throws SerializationException {
+    if (admission != null) {
+      if (id != memoTable.size()) {
+        throw new SerializationException("Nonsequential bounded memo index");
+      }
+      admission.checkMemoEntry(id);
+    }
     Object prev = memoTable.put(id, checkNotNull(value));
     if (prev != null) { // Avoid boxing int with checkArgument.
       throw new IllegalArgumentException(
@@ -263,6 +320,10 @@ abstract class MemoizingDeserializationContext extends DeserializationContext {
 
     @Override
     public MemoizingDeserializationContext getFreshContext() {
+      if (getDependencies().containsKey(SerializationLimits.Admission.class)) {
+        throw new UnsupportedOperationException(
+            "Bounded local deserialization cannot fork context");
+      }
       return new MemoizingDeserializationContextImpl(getRegistry(), getDependencies());
     }
 

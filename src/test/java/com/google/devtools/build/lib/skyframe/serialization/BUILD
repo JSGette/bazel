@@ -99,6 +99,18 @@ java_test(
 )
 
 java_test(
+    name = "SerializationLimitsTest",
+    size = "small",
+    srcs = ["SerializationLimitsTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/junit",
+        "//third_party/java/protobuf:protobuf_lite",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "RecursivePkgKeyCodecTest",
     size = "small",
     srcs = ["RecursivePkgKeyCodecTest.java"],

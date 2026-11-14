@@ -21,7 +21,6 @@ import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecRegistry.CodecDescriptor;
 import com.google.devtools.build.skyframe.SkyKey;
-
 import com.google.errorprone.annotations.ForOverride;
 import com.google.protobuf.CodedInputStream;
 import java.io.IOException;
@@ -153,6 +152,9 @@ public abstract class DeserializationContext implements AsyncDeserializationCont
   final Object processTagAndDeserialize(CodedInputStream codedIn)
       throws SerializationException, IOException {
     int typedTag = codedIn.readRawVarint32();
+    if (typedTag < 0 && dependencies.containsKey(SerializationLimits.Admission.class)) {
+      throw new SerializationException("Negative bounded serialization tag");
+    }
     if (typedTag == 0) {
       return null;
     }

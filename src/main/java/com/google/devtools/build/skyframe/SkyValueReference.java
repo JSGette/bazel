@@ -29,6 +29,38 @@ import javax.annotation.Nullable;
  * computation, including its missing-dependency restarts, until commit/reset or evaluation exit.
  */
 public interface SkyValueReference extends SkyValue {
+  /**
+   * One consumer's independent read-pin lifetime. Readiness carries no decoded payload. Closing
+   * fences new reads immediately and never blocks a worker; its future completes only after the pin
+   * is actually retired. Existing leases remain valid until closed. Implementations retain
+   * unfinished or failed cleanup independently of this Java object's reachability, and repeated
+   * close calls retry failure without releasing another generation's ownership.
+   */
+  interface ReadScope {
+    @Nullable
+    Lease acquireResident();
+
+    ListenableFuture<Void> requestResident();
+
+    ListenableFuture<Void> closeAsync();
+  }
+
+  /** Pure capability check; false preserves the borrowed path without allocating scope state. */
+  default boolean usesReadScopes() {
+    return false;
+  }
+
+  /**
+   * Opens a nonblocking, independently owned read session, or null for existing borrowed-handle
+   * semantics. Callers must retain a returned scope even before its first decoded lease exists. A
+   * failed call must retain or retire any partial acquisition internally. Implementations whose
+   * {@link #usesReadScopes} returns true must return a non-null scope.
+   */
+  @Nullable
+  default ReadScope openReadScope() {
+    return null;
+  }
+
   /** Observational state only; it does not identify a distinct persisted page or decoded value. */
   enum Residency {
     UNKNOWN,

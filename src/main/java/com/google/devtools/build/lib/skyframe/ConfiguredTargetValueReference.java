@@ -34,6 +34,17 @@ final class ConfiguredTargetValueReference implements SkyValueReference {
   }
 
   @Override
+  public boolean usesReadScopes() {
+    return reference.usesReadScopes();
+  }
+
+  @Override
+  @Nullable
+  public ReadScope openReadScope() {
+    return reference.openReadScope();
+  }
+
+  @Override
   public Residency residencyForDiagnostics() {
     return reference.residencyForDiagnostics();
   }

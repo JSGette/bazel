@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetVisitor;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.concurrent.MultiThreadPoolsQuiescingExecutor;
@@ -39,6 +40,8 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
@@ -202,11 +205,139 @@ class ParallelEvaluatorContext {
     return controller != null && controller.key().isCompletionOnlyDependency(child);
   }
 
+  /** Adopts a possibly late scope before any caller can lose its cleanup ownership. */
+  private static final class ReadScopeOwner {
+    private final Runnable changed;
+    @Nullable private SkyValueReference.ReadScope scope;
+    private boolean opened;
+    private boolean closing;
+    private boolean attemptActive;
+    private boolean terminal;
+    @Nullable private Throwable failure;
+    @Nullable private Throwable unreportedFailure;
+    private SettableFuture<Void> completion = SettableFuture.create();
+
+    ReadScopeOwner(Runnable changed) {
+      this.changed = changed;
+    }
+
+    void open(SkyValueReference reference) {
+      SkyValueReference.ReadScope acquired;
+      try {
+        acquired = checkNotNull(reference.openReadScope(), "Scoped reference returned no scope");
+      } catch (RuntimeException | Error error) {
+        synchronized (this) {
+          opened = true;
+          terminal = true;
+        }
+        completion.set(null);
+        changed.run();
+        throw error;
+      }
+      boolean retire;
+      synchronized (this) {
+        scope = acquired;
+        opened = true;
+        retire = closing;
+      }
+      if (retire) {
+        close();
+      }
+    }
+
+    synchronized SkyValueReference.ReadScope scope() {
+      checkState(opened, "Read scope has not been opened");
+      if (closing) {
+        throw new SkyValueReference.UnavailableException("Read scope is retiring", null);
+      }
+      return checkNotNull(scope);
+    }
+
+    void close() {
+      SkyValueReference.ReadScope owned;
+      SettableFuture<Void> attempt;
+      synchronized (this) {
+        closing = true;
+        if (!opened || terminal || attemptActive) {
+          return;
+        }
+        if (failure != null) {
+          completion = SettableFuture.create();
+          failure = null;
+        }
+        attemptActive = true;
+        owned = checkNotNull(scope);
+        attempt = completion;
+      }
+      ListenableFuture<Void> pending;
+      try {
+        pending = checkNotNull(owned.closeAsync());
+      } catch (RuntimeException | Error error) {
+        pending = Futures.immediateFailedFuture(error);
+      }
+      var result = pending;
+      result.addListener(
+          () -> {
+            Throwable failed = null;
+            try {
+              Futures.getDone(result);
+            } catch (ExecutionException | RuntimeException | Error error) {
+              failed = error;
+            }
+            synchronized (this) {
+              attemptActive = false;
+              failure = failed;
+              if (failed != null) {
+                unreportedFailure =
+                    appendCleanupFailure(
+                        unreportedFailure == null
+                            ? null
+                            : appendCleanupFailure(null, unreportedFailure),
+                        failed);
+              }
+              if (failed == null) {
+                terminal = true;
+                scope = null;
+              }
+            }
+            if (failed == null) {
+              attempt.set(null);
+            } else {
+              attempt.setException(failed);
+            }
+            changed.run();
+          },
+          MoreExecutors.directExecutor());
+    }
+
+    synchronized boolean isTerminal() {
+      return terminal && unreportedFailure == null;
+    }
+
+    synchronized ListenableFuture<Void> completion() {
+      return Futures.nonCancellationPropagating(completion);
+    }
+
+    @Nullable
+    synchronized Throwable failure() {
+      return failure;
+    }
+
+    @Nullable
+    synchronized Throwable takeCleanupFailure() {
+      Throwable result = unreportedFailure;
+      unreportedFailure = null;
+      return result;
+    }
+  }
+
   /** Identity of one in-flight evaluation generation and its decoded dependency working set. */
   static final class ValueLeaseOwner implements AutoCloseable {
     private final ValueLeaseRetirement retirement;
     private final Map<SkyValueReference, SkyValueReference.Lease> leases = new IdentityHashMap<>();
     private final Map<SkyValueReference.Lease, Boolean> closingLeases = new IdentityHashMap<>();
+    private final Map<SkyValueReference, ReadScopeOwner> readScopes = new IdentityHashMap<>();
+    private final Map<ReadScopeOwner, Boolean> closingScopes = new IdentityHashMap<>();
     @Nullable private PendingValuePublication publication;
     private boolean closing;
     private boolean closingLeaseCallbacks;
@@ -233,6 +364,35 @@ class ParallelEvaluatorContext {
       return leases.get(reference);
     }
 
+    @Nullable
+    SkyValueReference.ReadScope readScope(SkyValueReference reference) {
+      if (!reference.usesReadScopes()) {
+        return null;
+      }
+      ReadScopeOwner owner;
+      boolean open;
+      synchronized (this) {
+        checkState(!closing, "Lease generation is retiring");
+        owner = readScopes.get(reference);
+        open = owner == null;
+        if (open) {
+          owner = new ReadScopeOwner(this::scopeChanged);
+          readScopes.put(reference, owner);
+        }
+      }
+      if (open) {
+        owner.open(reference);
+      }
+      return owner.scope();
+    }
+
+    private void scopeChanged() {
+      synchronized (this) {
+        closingScopes.keySet().removeIf(ReadScopeOwner::isTerminal);
+      }
+      retirement.publicationChanged(this);
+    }
+
     synchronized void put(SkyValueReference reference, SkyValueReference.Lease lease) {
       checkState(!closing, "Lease generation is retiring");
       leases.put(reference, lease);
@@ -240,25 +400,30 @@ class ParallelEvaluatorContext {
 
     void release(SkyValue value) {
       synchronized (this) {
-        var iterator = leases.values().iterator();
+        var iterator = leases.entrySet().iterator();
         while (iterator.hasNext()) {
-          SkyValueReference.Lease lease = iterator.next();
+          var entry = iterator.next();
+          SkyValueReference.Lease lease = entry.getValue();
           if (lease.value() == value) {
             closingLeases.put(lease, Boolean.TRUE);
+            ReadScopeOwner scope = readScopes.remove(entry.getKey());
+            if (scope != null) {
+              closingScopes.put(scope, Boolean.TRUE);
+            }
             iterator.remove();
           }
         }
       }
       // A close may trigger eviction or another callback. Remove every matching association
       // before any close, so a subsequent read can only acquire a fresh pin.
-      closeLeases(null);
+      closeResources(null);
     }
 
     void releaseLease(SkyValueReference.Lease lease) {
       synchronized (this) {
         closingLeases.put(lease, Boolean.TRUE);
       }
-      closeLeases(null);
+      closeResources(null);
     }
 
     @Override
@@ -270,6 +435,8 @@ class ParallelEvaluatorContext {
         pending = publication;
         leases.values().forEach(lease -> closingLeases.put(lease, Boolean.TRUE));
         leases.clear();
+        readScopes.values().forEach(scope -> closingScopes.put(scope, Boolean.TRUE));
+        readScopes.clear();
       }
       try {
         RuntimeException failure = null;
@@ -287,11 +454,38 @@ class ParallelEvaluatorContext {
             }
           }
         }
-        closeLeases(failure);
+        closeResources(failure);
       } finally {
         synchronized (this) {
           activeCloseAttempts--;
         }
+      }
+    }
+
+    private void closeResources(@Nullable RuntimeException failure) {
+      try {
+        closeLeases(failure);
+      } catch (RuntimeException | Error error) {
+        failure = appendCleanupFailure(null, error);
+      }
+      ArrayList<ReadScopeOwner> snapshot;
+      synchronized (this) {
+        snapshot = new ArrayList<>(closingScopes.keySet());
+      }
+      for (ReadScopeOwner scope : snapshot) {
+        failure = appendCleanupFailure(failure, scope.takeCleanupFailure());
+        scope.close();
+        failure = appendCleanupFailure(failure, scope.takeCleanupFailure());
+      }
+      scopeChanged();
+      if (failure != null) {
+        throw failure;
+      }
+    }
+
+    synchronized void addScopeCompletions(ArrayList<ListenableFuture<?>> pending) {
+      for (ReadScopeOwner scope : closingScopes.keySet()) {
+        pending.add(scope.completion());
       }
     }
 
@@ -334,6 +528,8 @@ class ParallelEvaluatorContext {
       return closing
           && leases.isEmpty()
           && closingLeases.isEmpty()
+          && readScopes.isEmpty()
+          && closingScopes.isEmpty()
           && !closingLeaseCallbacks
           && activeCloseAttempts == 0
           && (publication == null
@@ -342,7 +538,16 @@ class ParallelEvaluatorContext {
 
     @Nullable
     synchronized Throwable publicationCleanupFailure() {
-      return publication == null ? null : publication.cleanupFailure();
+      Throwable failure = publication == null ? null : publication.cleanupFailure();
+      if (failure != null) {
+        return failure;
+      }
+      for (ReadScopeOwner scope : closingScopes.keySet()) {
+        if (scope.failure() != null) {
+          return scope.failure();
+        }
+      }
+      return null;
     }
   }
 
@@ -403,7 +608,7 @@ class ParallelEvaluatorContext {
       }
     }
 
-    void retryAll() {
+    void requestCleanup() {
       ArrayList<ValueLeaseOwner> snapshot;
       synchronized (this) {
         snapshot = new ArrayList<>(owners.keySet());
@@ -416,16 +621,41 @@ class ParallelEvaluatorContext {
           failure = appendCleanupFailure(failure, e);
         }
       }
-      synchronized (this) {
-        if (!owners.isEmpty()) {
-          failure =
-              appendCleanupFailure(
-                  failure,
-                  new IllegalStateException("Unresolved value lease retirement: " + owners.size()));
-        }
-      }
       if (failure != null) {
         throw failure;
+      }
+    }
+
+    /** Only the quiescent evaluator caller may await already admitted asynchronous read cleanup. */
+    void awaitReadScopes(long timeout, TimeUnit unit) throws InterruptedException {
+      ArrayList<ValueLeaseOwner> snapshot;
+      synchronized (this) {
+        snapshot = new ArrayList<>(owners.keySet());
+      }
+      ArrayList<ListenableFuture<?>> pending = new ArrayList<>();
+      for (ValueLeaseOwner owner : snapshot) {
+        owner.addScopeCompletions(pending);
+      }
+      if (pending.isEmpty()) {
+        return;
+      }
+      // One aggregate deadline, never a timeout per owner. Cancelling this wait would not cancel
+      // any underlying pin retirement; all ownership remains rooted here across failure/interrupt.
+      try {
+        Futures.whenAllSucceed(pending)
+            .call(() -> null, MoreExecutors.directExecutor())
+            .get(timeout, unit);
+      } catch (ExecutionException | TimeoutException | CancellationException failure) {
+        throw new IllegalStateException("Read-scope retirement did not complete", failure);
+      }
+    }
+
+    void retryAll() {
+      requestCleanup();
+      synchronized (this) {
+        if (!owners.isEmpty()) {
+          throw new IllegalStateException("Unresolved value lease retirement: " + owners.size());
+        }
       }
     }
 
@@ -765,6 +995,14 @@ class ParallelEvaluatorContext {
     }
   }
 
+  ValueLeaseOwner newResultValueOwner() {
+    return new ValueLeaseOwner(valueLeaseRetirement);
+  }
+
+  void closeResultValueOwner(ValueLeaseOwner owner) {
+    valueLeaseRetirement.closeOwner(owner);
+  }
+
   @Nullable
   ValueLeaseOwner existingValueLeases(SkyKey key) {
     return valueLeases.get(key);
@@ -800,6 +1038,15 @@ class ParallelEvaluatorContext {
   /** Releases unfinished generations after evaluator workers and error bubbling have stopped. */
   void releaseAllValueLeases() {
     valueLeases.forEach(this::detachValueLeases);
+    valueLeaseRetirement.retryAll();
+  }
+
+  void releaseAllValueLeases(boolean awaitReadScopes) throws InterruptedException {
+    valueLeases.forEach(this::detachValueLeases);
+    if (awaitReadScopes) {
+      valueLeaseRetirement.requestCleanup();
+      valueLeaseRetirement.awaitReadScopes(30, TimeUnit.SECONDS);
+    }
     valueLeaseRetirement.retryAll();
   }
 

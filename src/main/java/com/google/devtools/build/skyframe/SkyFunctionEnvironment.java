@@ -1096,9 +1096,12 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       return existing.value();
     }
     try {
-      SkyValueReference.Lease lease = reference.acquireResident();
+      SkyValueReference.ReadScope scope = valueLeases.readScope(reference);
+      SkyValueReference.Lease lease =
+          scope == null ? reference.acquireResident() : scope.acquireResident();
       while (lease == null) {
-        ListenableFuture<Void> ready = reference.requestResident();
+        ListenableFuture<Void> ready =
+            scope == null ? reference.requestResident() : scope.requestResident();
         if (!ready.isDone()) {
           dependOnFuture(ready);
           // dependOnFuture may observe an already-completed future after the check above. In that
@@ -1109,7 +1112,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
           }
         }
         Futures.getDone(ready);
-        lease = reference.acquireResident();
+        lease = scope == null ? reference.acquireResident() : scope.acquireResident();
       }
       valueLeases.put(reference, lease);
       return lease.value();

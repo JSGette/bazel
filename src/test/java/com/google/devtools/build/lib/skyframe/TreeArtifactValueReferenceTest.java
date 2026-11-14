@@ -52,6 +52,43 @@ public final class TreeArtifactValueReferenceTest {
   }
 
   @Test
+  public void failedProjectedLeaseCloseRetainsTheExactParentForRetry() {
+    TreeArtifact tree = tree("tree");
+    var parent = new ParentReference(value(tree));
+    var lease = new TreeArtifactValueReference(parent, tree).acquireResident();
+    parent.failClose = true;
+    assertThrows(IllegalStateException.class, lease::close);
+    assertThat(parent.readers).isEqualTo(1);
+    assertThat(lease.value()).isSameInstanceAs(parent.payload.getTreeArtifactValue(tree));
+    parent.failClose = false;
+    lease.close();
+    lease.close();
+    assertThat(parent.readers).isEqualTo(0);
+    assertThat(parent.closes).isEqualTo(1);
+  }
+
+  @Test
+  public void projectedReadScopeKeepsTypedLeaseAndParentRetirementFuture() throws Exception {
+    TreeArtifact tree = tree("tree");
+    var parent = new ParentReference(value(tree));
+    var projection = new TreeArtifactValueReference(parent, tree);
+    assertThat(projection.usesReadScopes()).isFalse();
+    parent.scoped = true;
+    assertThat(projection.usesReadScopes()).isTrue();
+    var scope = projection.openReadScope();
+    try (var lease = scope.acquireResident()) {
+      assertThat(lease.value()).isSameInstanceAs(parent.payload.getTreeArtifactValue(tree));
+      assertThat(parent.readers).isEqualTo(1);
+    }
+    var completion = scope.closeAsync();
+    assertThat(parent.scopeCloses).isEqualTo(1);
+    assertThat(completion.isDone()).isFalse();
+    parent.scopeRetired.set(null);
+    completion.get(1, TimeUnit.SECONDS);
+    assertThat(parent.readers).isEqualTo(0);
+  }
+
+  @Test
   public void treeAndActionReadinessShareParentHydrationWithoutCancellationPropagation()
       throws Exception {
     TreeArtifact tree = tree("tree");
@@ -192,9 +229,43 @@ public final class TreeArtifactValueReferenceTest {
     private int publications;
     private int compatibilityReads;
     private int coldCompatibilityReads;
+    private boolean failClose;
+    private boolean scoped;
+    private int scopeCloses;
+    private final SettableFuture<Void> scopeRetired = SettableFuture.create();
 
     ParentReference(ActionExecutionValue payload) {
       this.payload = payload;
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return scoped;
+    }
+
+    @Override
+    @Nullable
+    public ReadScope openReadScope() {
+      if (!scoped) {
+        return null;
+      }
+      return new ReadScope() {
+        @Override
+        public Lease acquireResident() {
+          return ParentReference.this.acquireResident();
+        }
+
+        @Override
+        public ListenableFuture<Void> requestResident() {
+          return ParentReference.this.requestResident();
+        }
+
+        @Override
+        public ListenableFuture<Void> closeAsync() {
+          scopeCloses++;
+          return Futures.nonCancellationPropagating(scopeRetired);
+        }
+      };
     }
 
     @Override
@@ -215,6 +286,9 @@ public final class TreeArtifactValueReferenceTest {
         @Override
         public void close() {
           if (!closed) {
+            if (failClose) {
+              throw new IllegalStateException("Injected parent lease close failure");
+            }
             closed = true;
             readers--;
             closes++;

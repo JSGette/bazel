@@ -194,6 +194,30 @@ public class ObjectCodecs {
         /* profileCollector= */ null);
   }
 
+  /**
+   * Local memoization with one caller-owned admission and output stream. The registry must contain
+   * only audited codecs that admit their internal allocations through the supplied dependency. The
+   * caller separately limits encoded output bytes. No shared-value service is available.
+   */
+  public void serializeMemoizedToStream(
+      Object subject, OutputStream output, int bufferSize, SerializationLimits.Admission admission)
+      throws SerializationException {
+    if (bufferSize <= 0) {
+      throw new IllegalArgumentException("serialization buffer size must be positive");
+    }
+    admission.claim();
+    admission.reserveBytes(bufferSize);
+    MemoizingSerializationContext.serializeToStream(
+        getCodecRegistry(),
+        overrideDependencies(
+            getDependencies(),
+            ImmutableClassToInstanceMap.of(SerializationLimits.Admission.class, admission)),
+        subject,
+        output,
+        bufferSize,
+        /* profileCollector= */ null);
+  }
+
   /** Serializes {@code subject} using a {@link SharedValueSerializationContext}. */
   public SerializationResult<ByteString> serializeMemoizedAndBlocking(
       CompressionService compressionService,
@@ -261,6 +285,18 @@ public class ObjectCodecs {
   public Object deserializeMemoized(byte[] data) throws SerializationException {
     return MemoizingDeserializationContext.deserializeMemoized(
         getCodecRegistry(), getDependencies(), data);
+  }
+
+  /** Local memoization with the same allocation obligations as the bounded writer overload. */
+  public Object deserializeMemoized(byte[] data, SerializationLimits.Admission admission)
+      throws SerializationException {
+    admission.claim();
+    return MemoizingDeserializationContext.deserializeMemoized(
+        getCodecRegistry(),
+        overrideDependencies(
+            getDependencies(),
+            ImmutableClassToInstanceMap.of(SerializationLimits.Admission.class, admission)),
+        data);
   }
 
   public Object deserializeMemoizedAndBlocking(

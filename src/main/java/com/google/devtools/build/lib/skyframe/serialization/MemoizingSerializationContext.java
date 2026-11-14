@@ -145,6 +145,7 @@ abstract class MemoizingSerializationContext extends SerializationContext {
   private final Object2IntOpenHashMap<Object> valueTable = new Object2IntOpenHashMap<>();
 
   private final Set<Class<?>> explicitlyAllowedClasses = new HashSet<>();
+  @Nullable private final SerializationLimits.Admission admission;
 
   @VisibleForTesting // private
   static MemoizingSerializationContext createForTesting(
@@ -155,6 +156,7 @@ abstract class MemoizingSerializationContext extends SerializationContext {
   MemoizingSerializationContext(
       ObjectCodecRegistry codecRegistry, ImmutableClassToInstanceMap<Object> dependencies) {
     super(codecRegistry, dependencies);
+    admission = dependencies.getInstance(SerializationLimits.Admission.class);
     referenceTable.defaultReturnValue(NO_VALUE);
     valueTable.defaultReturnValue(NO_VALUE);
   }
@@ -224,14 +226,26 @@ abstract class MemoizingSerializationContext extends SerializationContext {
     // immediate value.
     int tagWithType = WireType.CodecWireType.UNSTABLE.getTypedTagNumber(1);
     codedOut.writeUInt32NoTag(tagWithType);
-    codec.serialize((LeafSerializationContext) this, obj, codedOut);
-    // By necessity, a LeafCodec is treated like MEMOIZE_AFTER because when deserializing, the
-    // value will only be available as a backreference after its deserialization is complete.
-    int unusedId = memoize(obj, codec.getMemoizationEquality(obj));
+    if (admission != null) {
+      admission.reserveMemoEntry();
+      admission.enterValue();
+    }
+    try {
+      codec.serialize((LeafSerializationContext) this, obj, codedOut);
+      // A LeafCodec is MEMOIZE_AFTER: its decoded value only exists after deserialization.
+      int unusedId = memoize(obj, codec.getMemoizationEquality(obj));
+    } finally {
+      if (admission != null) {
+        admission.exitValue();
+      }
+    }
   }
 
   @Override
-  public final void addExplicitlyAllowedClass(Class<?> allowedClass) {
+  public final void addExplicitlyAllowedClass(Class<?> allowedClass) throws SerializationException {
+    if (admission != null && !explicitlyAllowedClasses.contains(allowedClass)) {
+      admission.reserveObjects(1);
+    }
     explicitlyAllowedClasses.add(allowedClass);
   }
 
@@ -250,6 +264,22 @@ abstract class MemoizingSerializationContext extends SerializationContext {
 
   @Override
   final void serializeWithCodec(ObjectCodec<Object> codec, Object obj, CodedOutputStream codedOut)
+      throws SerializationException, IOException {
+    if (admission != null) {
+      admission.reserveMemoEntry();
+      admission.enterValue();
+    }
+    try {
+      serializeWithCodecImpl(codec, obj, codedOut);
+    } finally {
+      if (admission != null) {
+        admission.exitValue();
+      }
+    }
+  }
+
+  private void serializeWithCodecImpl(
+      ObjectCodec<Object> codec, Object obj, CodedOutputStream codedOut)
       throws SerializationException, IOException {
     switch (codec.getMemoizationTiming()) {
       case BEFORE -> {
@@ -308,9 +338,13 @@ abstract class MemoizingSerializationContext extends SerializationContext {
    * <p>{@code value} must not already be present.
    */
   @CanIgnoreReturnValue // may be called for side effect
-  private int memoize(Object value, MemoizationEquality memoizationEquality) {
+  private int memoize(Object value, MemoizationEquality memoizationEquality)
+      throws SerializationException {
     // Ids count sequentially from 0.
     int newId = referenceTable.size() + valueTable.size();
+    if (admission != null) {
+      admission.checkMemoEntry(newId);
+    }
     int maybePrevious =
         switch (memoizationEquality) {
           case BY_REFERENCE -> referenceTable.put(value, newId);
@@ -361,6 +395,9 @@ abstract class MemoizingSerializationContext extends SerializationContext {
 
     @Override
     public MemoizingSerializationContext getFreshContext() {
+      if (getDependencies().containsKey(SerializationLimits.Admission.class)) {
+        throw new UnsupportedOperationException("Bounded local serialization cannot fork context");
+      }
       return new MemoizingSerializationContextImpl(getCodecRegistry(), getDependencies());
     }
 
@@ -385,6 +422,9 @@ abstract class MemoizingSerializationContext extends SerializationContext {
 
     @Override
     public MemoizingSerializationContext getFreshContext() {
+      if (getDependencies().containsKey(SerializationLimits.Admission.class)) {
+        throw new UnsupportedOperationException("Bounded local serialization cannot fork context");
+      }
       return new MemoizingSerializationProfilingContext(
           getCodecRegistry(), getDependencies(), profileRecorder.getProfileCollector());
     }
