@@ -667,6 +667,11 @@ public class BuildConfigurationValue
     return outputDirectories.getDirectories();
   }
 
+  /** Returns the exact materialized directory snapshot for an explicitly registered codec. */
+  public OutputDirectories getOutputDirectoriesForSerialization() {
+    return outputDirectories;
+  }
+
   public String platformCpu() {
     return platformCpu;
   }

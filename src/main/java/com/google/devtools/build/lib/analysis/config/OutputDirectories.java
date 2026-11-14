@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.analysis.config;
 
+import static java.util.Objects.requireNonNull;
 
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
@@ -98,6 +99,50 @@ public class OutputDirectories {
   private final ArtifactRoot testlogsDirectory;
 
   private final boolean mergeGenfilesDirectory;
+
+  /** Exact materialized roots and merge flag; restoration does not derive them from options. */
+  public record SerializationData(
+      BlazeDirectories directories,
+      String mnemonic,
+      ArtifactRoot outputDirectory,
+      ArtifactRoot binDirectory,
+      ArtifactRoot genfilesDirectory,
+      ArtifactRoot testlogsDirectory,
+      boolean mergeGenfilesDirectory) {
+    public SerializationData {
+      requireNonNull(directories);
+      requireNonNull(mnemonic);
+      requireNonNull(outputDirectory);
+      requireNonNull(binDirectory);
+      requireNonNull(genfilesDirectory);
+      requireNonNull(testlogsDirectory);
+    }
+  }
+
+  public SerializationData serializationData() {
+    return new SerializationData(
+        directories,
+        mnemonic,
+        outputDirectory,
+        binDirectory,
+        genfilesDirectory,
+        testlogsDirectory,
+        mergeGenfilesDirectory);
+  }
+
+  private OutputDirectories(SerializationData data) {
+    directories = data.directories();
+    mnemonic = data.mnemonic();
+    outputDirectory = data.outputDirectory();
+    binDirectory = data.binDirectory();
+    genfilesDirectory = data.genfilesDirectory();
+    testlogsDirectory = data.testlogsDirectory();
+    mergeGenfilesDirectory = data.mergeGenfilesDirectory();
+  }
+
+  public static OutputDirectories fromSerialization(SerializationData data) {
+    return new OutputDirectories(data);
+  }
 
   OutputDirectories(
       BlazeDirectories directories,

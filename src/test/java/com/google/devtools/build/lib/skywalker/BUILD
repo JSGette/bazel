@@ -6,6 +6,34 @@ package(
 )
 
 java_test(
+    name = "NativeConfigurationAuxiliaryCodecsTest",
+    srcs = ["NativeConfigurationAuxiliaryCodecsTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/actions:commandline_limits",
+        "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
+        "//src/main/java/com/google/devtools/build/lib/analysis:server_directories",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_options",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:core_options",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:feature_set",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_action_environment_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_build_options_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_configuration_auxiliary_codecs",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/common/options",
+        "//src/test/java/com/google/devtools/build/lib/analysis/util",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:testing",
+        "//third_party/java/junit",
+        "//third_party/java/protobuf",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "NativeDottedVersionCodecTest",
     srcs = ["NativeDottedVersionCodecTest.java"],
     deps = [

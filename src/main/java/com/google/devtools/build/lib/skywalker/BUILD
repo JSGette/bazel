@@ -11,6 +11,22 @@ filegroup(
 )
 
 java_library(
+    name = "native_configuration_auxiliary_codecs",
+    srcs = ["NativeConfigurationAuxiliaryCodecs.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/actions:commandline_limits",
+        "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:feature_set",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_apple_configuration_codec",
     srcs = ["NativeAppleConfigurationCodec.java"],
     deps = [
