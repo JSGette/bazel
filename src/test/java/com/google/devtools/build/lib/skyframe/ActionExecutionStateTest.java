@@ -171,10 +171,13 @@ public final class ActionExecutionStateTest {
     ActionExecutionValue value = outputValue(OWNER);
     when(delegate.getValueFromReference(reference)).thenReturn(value);
 
-    assertThat(new ProgressEventSuppressingEnvironment(delegate).getValueFromReference(reference))
-        .isSameInstanceAs(value);
+    ProgressEventSuppressingEnvironment forwarding =
+        new ProgressEventSuppressingEnvironment(delegate);
+    assertThat(forwarding.getValueFromReference(reference)).isSameInstanceAs(value);
+    forwarding.releaseValue(value);
 
     verify(delegate).getValueFromReference(reference);
+    verify(delegate).releaseValue(value);
     verifyNoInteractions(reference);
   }
 

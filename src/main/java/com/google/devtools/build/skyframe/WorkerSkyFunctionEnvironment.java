@@ -160,6 +160,11 @@ class WorkerSkyFunctionEnvironment
   }
 
   @Override
+  public void releaseValue(SkyValue value) {
+    delegate.releaseValue(value);
+  }
+
+  @Override
   public SkyframeLookupResult getLookupHandleForPreviouslyRequestedDeps() {
     return delegate.getLookupHandleForPreviouslyRequestedDeps();
   }

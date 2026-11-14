@@ -448,6 +448,20 @@ public interface SkyFunction {
     }
 
     /**
+     * Releases this computation's pins on exactly this decoded value, if any.
+     *
+     * <p>The caller must discard every alias it owns, including fields in compute state, and must
+     * not use the value after release. A later dependency read remains valid but may suspend for
+     * hydration. Dependency edges, versions and events are unchanged. All references in this
+     * evaluation generation that resolve to the same object identity are released; values that are
+     * merely equal and pins owned by other computations are unaffected.
+     *
+     * <p>This is an explicit ownership promise, not automatic alias tracking. Non-native
+     * environments default to a no-op. Forwarding environments must delegate to their owner.
+     */
+    default void releaseValue(SkyValue value) {}
+
+    /**
      * Returns a {@link QuiescingExecutor} object so that {@link SkyFunction#compute} can dispatch
      * some work to other parallel threads.
      *

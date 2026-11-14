@@ -35,13 +35,31 @@ import javax.annotation.Nullable;
 /** Event reporting about the configuration associated with a given target */
 public class TargetConfiguredEvent implements BuildEventWithConfiguration {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
-  private final Target target;
+  // Event delivery may outlive the package's active readers. Capture exact event data without
+  // retaining a Target/Rule, either of which keeps the entire Package alive.
+  private final Label label;
+  private final String targetName;
+  private final String targetKind;
+  private final ImmutableList<String> tags;
+  private final boolean testRule;
+  @Nullable private final TestSize testSize;
   @Nullable private final BuildConfigurationValue configuration;
   @Nullable private final Label actual;
 
   public TargetConfiguredEvent(
       Target target, @Nullable BuildConfigurationValue configuration, @Nullable Label actual) {
-    this.target = target;
+    this.label = target.getLabel();
+    this.targetName = target.getName();
+    this.targetKind = target.getTargetKind();
+    Rule rule = target.getAssociatedRule();
+    // Repository rules (including the external package) need not have a tags attribute.
+    this.tags =
+        rule != null && RawAttributeMapper.of(rule).has("tags")
+            ? ImmutableList.copyOf(
+                RawAttributeMapper.of(rule).getMergedValues("tags", Types.STRING_LIST))
+            : ImmutableList.of();
+    this.testRule = TargetUtils.isTestRule(target);
+    this.testSize = testRule ? TestSize.getTestSize(rule) : null;
     this.configuration = configuration;
     this.actual = actual;
   }
@@ -53,14 +71,14 @@ public class TargetConfiguredEvent implements BuildEventWithConfiguration {
 
   @Override
   public BuildEventId getEventId() {
-    return BuildEventIdUtil.targetConfigured(target.getLabel());
+    return BuildEventIdUtil.targetConfigured(label);
   }
 
   @Override
   public ImmutableList<BuildEventId> getChildrenEvents() {
     return ImmutableList.of(
         BuildEventIdUtil.targetCompleted(
-            target.getLabel(), BuildConfigurationValue.configurationId(configuration)));
+            label, BuildConfigurationValue.configurationId(configuration)));
   }
 
   private static BuildEventStreamProtos.TestSize bepTestSize(String targetName, TestSize size) {
@@ -79,16 +97,11 @@ public class TargetConfiguredEvent implements BuildEventWithConfiguration {
   @Override
   public BuildEventStreamProtos.BuildEvent asStreamProto(BuildEventContext converters) {
     BuildEventStreamProtos.TargetConfigured.Builder builder =
-        BuildEventStreamProtos.TargetConfigured.newBuilder().setTargetKind(target.getTargetKind());
-    Rule rule = target.getAssociatedRule();
-    if (rule != null && RawAttributeMapper.of(rule).has("tags")) {
-      // Not every rule has tags, as, due to the "external" package we also have to expect
-      // repository rules at this place.
-      builder.addAllTag(RawAttributeMapper.of(rule).getMergedValues("tags", Types.STRING_LIST));
-    }
-    if (TargetUtils.isTestRule(target)) {
-      builder.setTestSize(
-          bepTestSize(target.getName(), TestSize.getTestSize(target.getAssociatedRule())));
+        BuildEventStreamProtos.TargetConfigured.newBuilder()
+            .setTargetKind(targetKind)
+            .addAllTag(tags);
+    if (testRule) {
+      builder.setTestSize(bepTestSize(targetName, testSize));
     }
     if (actual != null) {
       builder.setActual(actual.toString());

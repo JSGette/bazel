@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reportable;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -80,6 +81,26 @@ class ParallelEvaluatorContext {
 
     void put(SkyValueReference reference, SkyValueReference.Lease lease) {
       leases.put(reference, lease);
+    }
+
+    void release(SkyValue value) {
+      ArrayList<SkyValueReference.Lease> released = null;
+      var iterator = leases.values().iterator();
+      while (iterator.hasNext()) {
+        SkyValueReference.Lease lease = iterator.next();
+        if (lease.value() == value) {
+          if (released == null) {
+            released = new ArrayList<>();
+          }
+          released.add(lease);
+          iterator.remove();
+        }
+      }
+      // A close may trigger eviction or another callback. Remove every matching association
+      // before any close, so a subsequent read can only acquire a fresh pin.
+      if (released != null) {
+        released.forEach(SkyValueReference.Lease::close);
+      }
     }
 
     @Override

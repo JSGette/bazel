@@ -577,6 +577,182 @@ public final class SkyValueReferenceTest {
     }
   }
 
+  @Test
+  public void explicitReleaseUsesIdentityAndLeavesAnotherParentsPinIntact() throws Exception {
+    SkyKey first = key("first");
+    SkyKey alias = key("alias");
+    SkyKey equal = key("equal");
+    SkyKey releaser = key("releaser");
+    SkyKey keeper = key("keeper");
+    SkyKey root = key("root");
+    StringValue payload = new StringValue("same contents");
+    StoredReference firstReference = install(first, new StoredReference(payload));
+    StoredReference aliasReference = install(alias, new StoredReference(payload));
+    StoredReference equalReference =
+        install(equal, new StoredReference(new StringValue("same contents")));
+    int firstCloses = firstReference.closeAttempts();
+    int aliasCloses = aliasReference.closeAttempts();
+    int equalCloses = equalReference.closeAttempts();
+    firstReference.evictAfterLastRelease();
+    aliasReference.evictAfterLastRelease();
+    equalReference.evictAfterLastRelease();
+    SettableFuture<Void> keeperPinned = SettableFuture.create();
+    SettableFuture<Void> released = SettableFuture.create();
+    AtomicReference<ParallelEvaluator> activeEvaluator = new AtomicReference<>();
+    AtomicReference<ParallelEvaluatorContext.ValueLeaseOwner> releaserOwner =
+        new AtomicReference<>();
+    Runnable observeRelease =
+        () -> {
+          // All aliases must be unregistered before the first close can trigger pressure/callbacks.
+          assertThat(releaserOwner.get().get(firstReference)).isNull();
+          assertThat(releaserOwner.get().get(aliasReference)).isNull();
+        };
+    firstReference.onLeaseClosed(observeRelease);
+    aliasReference.onLeaseClosed(observeRelease);
+    tester
+        .getOrCreate(keeper)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(read(env, first)).isNotNull();
+              keeperPinned.set(null);
+              if (!released.isDone()) {
+                env.dependOnFuture(released);
+                return null;
+              }
+              assertThat(firstReference.readers()).isEqualTo(1);
+              return new StringValue("keeper");
+            });
+    tester
+        .getOrCreate(releaser)
+        .setBuilder(
+            (unused, env) -> {
+              if (!keeperPinned.isDone()) {
+                env.dependOnFuture(keeperPinned);
+                return null;
+              }
+              SkyValue value = read(env, first);
+              assertThat(read(env, alias)).isSameInstanceAs(value);
+              assertThat(read(env, equal)).isEqualTo(value);
+              assertThat(read(env, equal)).isNotSameInstanceAs(value);
+              assertThat(firstReference.readers()).isEqualTo(2);
+              releaserOwner.set(
+                  activeEvaluator.get().evaluatorContext.existingValueLeases(releaser));
+              env.releaseValue(value);
+              assertThat(firstReference.readers()).isEqualTo(1);
+              assertThat(aliasReference.readers()).isEqualTo(0);
+              assertThat(equalReference.readers()).isEqualTo(1);
+              released.set(null);
+              return new StringValue("releaser");
+            });
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              SkyframeLookupResult deps =
+                  env.getValuesAndExceptions(ImmutableList.of(releaser, keeper));
+              return deps.get(releaser) == null || deps.get(keeper) == null
+                  ? null
+                  : new StringValue("root");
+            });
+    activeEvaluator.set(evaluator(false));
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(root, activeEvaluator.get());
+
+    assertThat(result.get(root)).isEqualTo(new StringValue("root"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(firstReference.readers()).isEqualTo(0);
+    assertThat(aliasReference.readers()).isEqualTo(0);
+    assertThat(equalReference.readers()).isEqualTo(0);
+    assertThat(firstReference.closeAttempts() - firstCloses).isEqualTo(2);
+    assertThat(aliasReference.closeAttempts() - aliasCloses).isEqualTo(1);
+    assertThat(equalReference.closeAttempts() - equalCloses).isEqualTo(1);
+  }
+
+  @Test
+  public void releasedDependencyRereadSuspendsWithoutReexecutingOrLosingEdges() throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey parent = key("parent");
+    SkyKey helper = key("helper");
+    StoredReference reference = install(leaf);
+    NodeEntry entry = graph.get(null, QueryableGraph.Reason.OTHER, leaf);
+    Version originalVersion = entry.getVersion();
+    int originalCloses = reference.closeAttempts();
+    reference.evictAfterLastRelease();
+    AtomicInteger calls = new AtomicInteger();
+    tester
+        .getOrCreate(helper)
+        .setBuilder(
+            (unused, env) -> {
+              assertThat(reference.readers()).isEqualTo(0);
+              assertThat(reference.requests()).isEqualTo(1);
+              reference.restore();
+              return new StringValue("restored");
+            });
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              int call = calls.incrementAndGet();
+              assertThat(call).isAtMost(2);
+              SkyValue value = read(env, leaf);
+              assertThat(value).isNotNull();
+              if (call == 1) {
+                env.releaseValue(value);
+                assertThat(reference.readers()).isEqualTo(0);
+                assertThat(read(env, leaf)).isNull();
+                env.getValue(helper);
+                return null;
+              }
+              assertThat(reference.readers()).isEqualTo(1);
+              return new StringValue("parent");
+            });
+
+    EvaluationResult<SkyValue> result = evalWithDeadline(parent, false);
+
+    assertThat(result.get(parent)).isEqualTo(new StringValue("parent"));
+    assertThat(result.hasError()).isFalse();
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(reference.requests()).isEqualTo(1);
+    assertThat(reference.publications()).isEqualTo(1);
+    assertThat(reference.readers()).isEqualTo(0);
+    assertThat(reference.closeAttempts() - originalCloses).isEqualTo(2);
+    assertThat(graph.get(null, QueryableGraph.Reason.OTHER, leaf)).isSameInstanceAs(entry);
+    assertThat(entry.isDone()).isTrue();
+    assertThat(entry.getVersion()).isEqualTo(originalVersion);
+    assertThat(graph.get(null, QueryableGraph.Reason.OTHER, parent).getDirectDeps())
+        .containsAtLeast(leaf, helper);
+  }
+
+  @Test
+  public void forwardingEnvironmentReleasesNativeOwner(
+      @TestParameter({"recording", "worker"}) String wrapper) throws Exception {
+    SkyKey leaf = key("leaf");
+    SkyKey parent = key("parent");
+    StoredReference reference = install(leaf);
+    reference.evictAfterLastRelease();
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              SkyValue value = read(env, leaf);
+              assertThat(value).isNotNull();
+              Environment forwarding =
+                  wrapper.equals("recording")
+                      ? new RecordingSkyFunctionEnvironment(env, key -> {}, keys -> {}, error -> {})
+                      : new WorkerSkyFunctionEnvironment(
+                          env,
+                          () -> {
+                            throw new AssertionError("release must not request a new environment");
+                          });
+              forwarding.releaseValue(value);
+              assertThat(reference.readers()).isEqualTo(0);
+              return new StringValue("parent");
+            });
+
+    assertThat(evalWithDeadline(parent, false).hasError()).isFalse();
+    assertThat(reference.readers()).isEqualTo(0);
+  }
+
   private void assertSuspendedWorkingSetReleased(boolean interrupt) throws Exception {
     SkyKey first = key("first");
     SkyKey second = key("second");
@@ -897,6 +1073,10 @@ public final class SkyValueReferenceTest {
 
   private StoredReference install(SkyKey leaf) throws Exception {
     StoredReference reference = new StoredReference(new StringValue("stored leaf"));
+    return install(leaf, reference);
+  }
+
+  private StoredReference install(SkyKey leaf, StoredReference reference) throws Exception {
     tester.set(leaf, reference);
     assertThat(evaluator(false).eval(ImmutableList.of(leaf)).hasError()).isFalse();
     assertThat(reference.publications()).isEqualTo(1);
@@ -995,6 +1175,8 @@ public final class SkyValueReferenceTest {
     private boolean resident = true;
     private boolean evictAfterLastRelease;
     private int readers;
+    private int closeAttempts;
+    @Nullable private Runnable leaseClosed;
     private int requests;
     private int publications;
     private SettableFuture<Void> ready = SettableFuture.create();
@@ -1041,6 +1223,14 @@ public final class SkyValueReferenceTest {
       return readers;
     }
 
+    synchronized int closeAttempts() {
+      return closeAttempts;
+    }
+
+    synchronized void onLeaseClosed(Runnable callback) {
+      leaseClosed = callback;
+    }
+
     synchronized int requests() {
       return requests;
     }
@@ -1077,14 +1267,20 @@ public final class SkyValueReferenceTest {
 
         @Override
         public void close() {
+          Runnable callback = null;
           synchronized (StoredReference.this) {
+            closeAttempts++;
             if (!closed) {
               readers--;
               closed = true;
               if (readers == 0 && evictAfterLastRelease) {
                 evict();
               }
+              callback = leaseClosed;
             }
+          }
+          if (callback != null) {
+            callback.run();
           }
         }
       };

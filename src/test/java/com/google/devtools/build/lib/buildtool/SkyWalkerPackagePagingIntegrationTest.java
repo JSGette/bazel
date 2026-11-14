@@ -17,6 +17,18 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
+import com.google.devtools.build.lib.analysis.TargetConfiguredEvent;
+import com.google.devtools.build.lib.buildeventservice.BuildEventServiceOptions.BesUploadMode;
+import com.google.devtools.build.lib.buildeventstream.ArtifactGroupNamer;
+import com.google.devtools.build.lib.buildeventstream.BuildEvent;
+import com.google.devtools.build.lib.buildeventstream.BuildEventArtifactUploader;
+import com.google.devtools.build.lib.buildeventstream.BuildEventContext;
+import com.google.devtools.build.lib.buildeventstream.BuildEventIdUtil;
+import com.google.devtools.build.lib.buildeventstream.BuildEventProtocolOptions;
+import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos;
+import com.google.devtools.build.lib.buildeventstream.BuildEventTransport;
+import com.google.devtools.build.lib.buildeventstream.PathConverter;
+import com.google.devtools.build.lib.buildeventstream.transports.BuildEventStreamOptions;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -26,6 +38,8 @@ import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.PackageCodecDependencies;
 import com.google.devtools.build.lib.packages.PackageCodecDependencies.SimplePackageCodecDependencies;
 import com.google.devtools.build.lib.packages.Rule;
+import com.google.devtools.build.lib.runtime.BuildEventStreamer;
+import com.google.devtools.build.lib.runtime.CountingArtifactGroupNamer;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.SkyWalkerRequest.ProgressEvent;
@@ -44,6 +58,7 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.ValueWithMetadata;
 import com.google.devtools.build.skyframe.Version;
+import com.google.devtools.common.options.Options;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
@@ -61,26 +76,45 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/**
- * A manual, test-only ownership proof for one dependency package; no production eviction policy.
- */
+/** Manual ownership proofs for native packages; no production eviction policy. */
 @RunWith(JUnit4.class)
 public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegrationTestCase {
   private static final PackageIdentifier PAYLOAD = PackageIdentifier.createInMainRepo("payload");
   private static final String EARLY = "//roots/a:early";
   private static final String LATE = "//roots/z:late";
-  private static final String SIBLING = "//payload:late_files";
 
   @Test(timeout = 180000)
   public void dependencyPackageClosureIsCollectedAndLateSiblingUsesHydratedGeneration()
       throws Exception {
+    runPackageLifetimeProbe(/* discoveredPackage= */ false, /* holdConfiguredEvent= */ false);
+  }
+
+  @Test(timeout = 180000)
+  public void discoveredPackageIsReleasedAfterCursorExhaustionAndLateSiblingHydrates()
+      throws Exception {
+    runPackageLifetimeProbe(/* discoveredPackage= */ true, /* holdConfiguredEvent= */ false);
+  }
+
+  @Test(timeout = 180000)
+  public void discoveredPackageIsCollectedWhileBepTransportRetainsConfiguredEvent()
+      throws Exception {
+    runPackageLifetimeProbe(/* discoveredPackage= */ true, /* holdConfiguredEvent= */ true);
+  }
+
+  private void runPackageLifetimeProbe(boolean discoveredPackage, boolean holdConfiguredEvent)
+      throws Exception {
+    PackageIdentifier packageId =
+        discoveredPackage ? PackageIdentifier.createInMainRepo("roots/a") : PAYLOAD;
+    String sibling = "//" + packageId.getPackageFragment() + ":late_files";
     addOptions(
         "--experimental_skywalker",
         "--experimental_skywalker_target_window=1",
         "--noenforce_project_configs",
         "--spawn_strategy=standalone",
         "--genrule_strategy=standalone");
-    writeFixture();
+    writeFixture(packageId, discoveredPackage);
+    HeldConfiguredEventTransport transport =
+        holdConfiguredEvent ? installHeldConfiguredEventTransport() : null;
     var serializer =
         new NativePackageSerializer(
             runtimeWrapper.getRuntime().getRuleClassProvider(), "native-package-lifetime-test-v1");
@@ -98,6 +132,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     var producerSpawns = new AtomicInteger();
     var earlyCompleted = new AtomicBoolean();
     var gateCount = new AtomicInteger();
+    var cursorPinChecks = new AtomicInteger();
     var callbackFailure = new AtomicReference<Throwable>();
     var originalNode = new AtomicReference<InMemoryNodeEntry>();
     var originalVersion = new AtomicReference<Version>();
@@ -113,7 +148,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
       getSkyframeExecutor()
           .setPackageValueDecoratorForTesting(
               (id, value) -> {
-                if (!id.equals(PAYLOAD)) {
+                if (!id.equals(packageId)) {
                   return value;
                 }
                 packagePublications.incrementAndGet();
@@ -128,7 +163,10 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
             public void spawned(SpawnExecutedEvent event) {
               if (event.getSpawn().getOutputFiles().stream()
                   .anyMatch(
-                      output -> output.getExecPathString().endsWith("/payload/produced.txt"))) {
+                      output ->
+                          output
+                              .getExecPathString()
+                              .endsWith("/" + packageId.getPackageFragment() + "/produced.txt"))) {
                 producerSpawns.incrementAndGet();
               }
             }
@@ -136,6 +174,17 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
             @Subscribe
             public void progress(ProgressEvent event) {
               try {
+                if (discoveredPackage
+                    && event.event().equals("package_loaded")
+                    && event.subject().equals(packageId.toString())) {
+                  StoredPackage stored = checkNotNull(reference.get());
+                  stored.durable.get(30, TimeUnit.SECONDS);
+                  // This callback precedes target admission, so discovery is the sole native
+                  // reader.
+                  assertThat(stored.residentReaders()).isEqualTo(1);
+                  assertThat(stored.tryEvict()).isFalse();
+                  cursorPinChecks.incrementAndGet();
+                }
                 if (event.event().equals("target_completed") && event.subject().equals(EARLY)) {
                   earlyCompleted.set(true);
                 }
@@ -145,7 +194,10 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                 }
                 gateCount.incrementAndGet();
                 assertThat(earlyCompleted.get()).isTrue();
-                assertThat(hasConfiguredSibling()).isFalse();
+                if (transport != null) {
+                  transport.assertHoldingEarlyEvent();
+                }
+                assertThat(hasConfiguredSibling(sibling)).isFalse();
                 StoredPackage stored = checkNotNull(reference.get());
                 stored.durable.get(30, TimeUnit.SECONDS);
                 InMemoryNodeEntry node =
@@ -153,7 +205,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                         getSkyframeExecutor()
                             .getEvaluator()
                             .getInMemoryGraph()
-                            .getIfPresent(PAYLOAD));
+                            .getIfPresent(packageId));
                 assertThat(node.isDone()).isTrue();
                 originalNode.set(node);
                 originalVersion.set(node.getVersion());
@@ -170,7 +222,8 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                 // A cold label lookup must preserve those identities without hydrating the package.
                 stored.originalLabels.forEach(
                     (name, label) ->
-                        assertThat(Label.createUnvalidated(PAYLOAD, name)).isSameInstanceAs(label));
+                        assertThat(Label.createUnvalidated(packageId, name))
+                            .isSameInstanceAs(label));
                 // Every entry is weak: retaining even one Rule would keep the whole package alive.
                 for (WeakReference<?> weak : stored.originalClosure) {
                   GcFinalization.awaitClear(weak);
@@ -183,6 +236,11 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
                 assertThat(ValueWithMetadata.getEvents(node.getValueMaybeWithMetadataNonBlocking()))
                     .isSameInstanceAs(originalEvents.get());
                 assertThat(stored.hydrations.get()).isEqualTo(0);
+                if (transport != null) {
+                  // The native streamer already forwarded this event, but the transport has not
+                  // converted it yet. Conversion must still produce exact fields after package GC.
+                  transport.releaseAndCheckEarlyEvent();
+                }
               } catch (Exception | AssertionError failure) {
                 callbackFailure.compareAndSet(null, failure);
               }
@@ -190,19 +248,28 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
           });
 
       try {
-        buildTarget("//roots/...");
+        if (discoveredPackage) {
+          buildTarget(EARLY, LATE);
+        } else {
+          buildTarget("//roots/...");
+        }
         if (callbackFailure.get() != null) {
           throw new AssertionError("Package lifetime gate failed", callbackFailure.get());
         }
         StoredPackage stored = checkNotNull(reference.get());
         assertThat(gateCount.get()).isEqualTo(1);
+        assertThat(cursorPinChecks.get()).isEqualTo(discoveredPackage ? 1 : 0);
+        if (transport != null) {
+          assertThat(transport.released.get()).isTrue();
+          assertThat(transport.failure.get()).isNull();
+        }
         assertThat(packagePublications.get()).isEqualTo(1);
         assertThat(producerSpawns.get()).isEqualTo(1);
         assertThat(stored.hydrations.get()).isEqualTo(1);
         assertThat(stored.synchronousColdReads.get()).isEqualTo(0);
-        assertThat(hasConfiguredSibling()).isTrue();
+        assertThat(hasConfiguredSibling(sibling)).isTrue();
         InMemoryNodeEntry node =
-            getSkyframeExecutor().getEvaluator().getInMemoryGraph().getIfPresent(PAYLOAD);
+            getSkyframeExecutor().getEvaluator().getInMemoryGraph().getIfPresent(packageId);
         assertThat(node).isSameInstanceAs(originalNode.get());
         assertThat(node.isDone()).isTrue();
         assertThat(node.getVersion()).isEqualTo(originalVersion.get());
@@ -247,43 +314,192 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     }
   }
 
-  private boolean hasConfiguredSibling() {
+  private boolean hasConfiguredSibling(String sibling) {
     return getSkyframeExecutor().getEvaluator().getInMemoryGraph().getAllNodeEntries().stream()
         .anyMatch(
             node ->
                 node.getKey() instanceof ConfiguredTargetKey key
-                    && key.getLabel().toString().equals(SIBLING)
+                    && key.getLabel().toString().equals(sibling)
                     && node.isDone());
   }
 
-  private void writeFixture() throws Exception {
-    write("payload/source.txt", "package-payload");
-    write(
-        "payload/BUILD",
+  private void writeFixture(PackageIdentifier packageId, boolean discoveredPackage)
+      throws Exception {
+    String path = packageId.getPackageFragment().getPathString();
+    write(path + "/source.txt", "package-payload");
+    String packageContents =
         """
         package(default_visibility = ["//visibility:public"])
         genrule(name = "produce", srcs = ["source.txt"], outs = ["produced.txt"], cmd = "cat $(SRCS) > $@")
         filegroup(name = "early_files", srcs = [":produce"])
         filegroup(name = "late_files", srcs = [":produce"])
-        """);
-    write(
-        "roots/a/BUILD",
-        "genrule(name='early', srcs=['//payload:early_files'], outs=['early.txt'], cmd='cat $(SRCS)"
-            + " > $@')");
+        """;
+    if (discoveredPackage) {
+      packageContents +=
+          "genrule(name='early', tags=['skywalker-observer', 'second-tag'], srcs=[':early_files'],"
+              + " outs=['early.txt'], cmd='cat $(SRCS) > $@')\n";
+    } else {
+      write(
+          "roots/a/BUILD",
+          "genrule(name='early', srcs=['//payload:early_files'], outs=['early.txt'], cmd='cat"
+              + " $(SRCS) > $@')");
+    }
+    write(path + "/BUILD", packageContents);
     write(
         "roots/z/BUILD",
-        "genrule(name='late', srcs=['//payload:late_files'], outs=['late.txt'], cmd='cat $(SRCS) >"
-            + " $@')");
+        "genrule(name='late', srcs=['//"
+            + path
+            + ":late_files'], outs=['late.txt'], cmd='cat $(SRCS) > $@')");
+  }
+
+  private HeldConfiguredEventTransport installHeldConfiguredEventTransport() {
+    var namer = new CountingArtifactGroupNamer();
+    var transport = new HeldConfiguredEventTransport(namer);
+    var streamer =
+        new BuildEventStreamer.Builder()
+            .artifactGroupNamer(namer)
+            .buildEventTransports(ImmutableSet.of(transport))
+            .besStreamOptions(Options.getDefaults(BuildEventStreamOptions.class))
+            .oomMessage("package lifetime test")
+            .build();
+    streamer.registerOutErrProvider(
+        new BuildEventStreamer.OutErrProvider() {
+          @Override
+          public Iterable<String> getOut() {
+            return ImmutableList.of();
+          }
+
+          @Override
+          public Iterable<String> getErr() {
+            return ImmutableList.of();
+          }
+        });
+    runtimeWrapper.registerSubscriber(streamer);
+    return transport;
+  }
+
+  /** A real native streamer sink that delays conversion of one event, without blocking a worker. */
+  private static final class HeldConfiguredEventTransport implements BuildEventTransport {
+    private final BuildEventContext context;
+    private final AtomicBoolean released = new AtomicBoolean();
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
+    private final SettableFuture<Void> closed = SettableFuture.create();
+    private boolean closeRequested;
+    @Nullable private TargetConfiguredEvent held;
+    private ImmutableList<BuildEventStreamProtos.BuildEventId> children;
+    private ImmutableList<BuildEventStreamProtos.BuildEventId> configurations;
+
+    HeldConfiguredEventTransport(CountingArtifactGroupNamer namer) {
+      context =
+          new BuildEventContext() {
+            @Override
+            public ArtifactGroupNamer artifactGroupNamer() {
+              return namer;
+            }
+
+            @Override
+            public PathConverter pathConverter() {
+              return path -> path.getPathString();
+            }
+
+            @Override
+            public BuildEventProtocolOptions getOptions() {
+              return Options.getDefaults(BuildEventProtocolOptions.class);
+            }
+          };
+    }
+
+    @Override
+    public String name() {
+      return "held-configured-event";
+    }
+
+    @Override
+    public boolean mayBeSlow() {
+      return false;
+    }
+
+    @Override
+    public BesUploadMode getBesUploadMode() {
+      return BesUploadMode.WAIT_FOR_UPLOAD_COMPLETE;
+    }
+
+    @Override
+    public BuildEventArtifactUploader getUploader() {
+      return null;
+    }
+
+    @Override
+    public synchronized ListenableFuture<Void> close() {
+      closeRequested = true;
+      if (held == null) {
+        closed.set(null);
+      }
+      return Futures.nonCancellationPropagating(closed);
+    }
+
+    @Override
+    public synchronized void sendBuildEvent(BuildEvent event) {
+      try {
+        if (event instanceof TargetConfiguredEvent configured
+            && event
+                .getEventId()
+                .equals(BuildEventIdUtil.targetConfigured(Label.parseCanonicalUnchecked(EARLY)))) {
+          assertThat(held).isNull();
+          assertThat(released.get()).isFalse();
+          held = configured;
+          children = configured.getChildrenEvents();
+          configurations =
+              configured.getConfigurations().stream()
+                  .map(BuildEvent::getEventId)
+                  .collect(ImmutableList.toImmutableList());
+          return;
+        }
+        // Do not introduce artificial retention of unrelated events or their native payloads.
+        event.asStreamProto(context);
+      } catch (Exception | AssertionError error) {
+        failure.compareAndSet(null, error);
+      }
+    }
+
+    synchronized void assertHoldingEarlyEvent() {
+      assertThat(failure.get()).isNull();
+      assertThat(held).isNotNull();
+      assertThat(released.get()).isFalse();
+    }
+
+    synchronized void releaseAndCheckEarlyEvent() {
+      TargetConfiguredEvent event = checkNotNull(held);
+      var proto = event.asStreamProto(context);
+      assertThat(proto.getId())
+          .isEqualTo(BuildEventIdUtil.targetConfigured(Label.parseCanonicalUnchecked(EARLY)));
+      assertThat(proto.getChildrenList()).containsExactlyElementsIn(children).inOrder();
+      assertThat(event.getConfigurations().stream().map(BuildEvent::getEventId).toList())
+          .containsExactlyElementsIn(configurations)
+          .inOrder();
+      assertThat(proto.getConfigured().getTargetKind()).isEqualTo("genrule rule");
+      // Native tags are orderIndependent and normalized before the event reads RawAttributeMapper.
+      assertThat(proto.getConfigured().getTagList())
+          .containsExactly("second-tag", "skywalker-observer")
+          .inOrder();
+      assertThat(proto.getConfigured().getActual()).isEmpty();
+      assertThat(proto.getConfigured().getTestSize())
+          .isEqualTo(BuildEventStreamProtos.TestSize.UNKNOWN);
+      held = null;
+      released.set(true);
+      if (closeRequested) {
+        closed.set(null);
+      }
+    }
   }
 
   /**
    * Manual reference scoped to this fixture: no queue, automatic eviction, or memory-bound claim.
    */
   private static final class StoredPackage implements SkyValueReference, AutoCloseable {
-    private static final CandidateKey KEY =
-        new CandidateKey("//payload", "test-generation-1", "native-package-v2");
-    private static final byte[] BINDING =
-        "//payload:test-generation-1:native-package-v2".getBytes(StandardCharsets.UTF_8);
+    private final PackageIdentifier packageId;
+    private final CandidateKey storeKey;
+    private final byte[] binding;
     private final ObjectCodecs codecs;
     private final SqliteCompletionStore store;
     private final ExecutorService io;
@@ -307,6 +523,11 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
       this.store = store;
       this.io = io;
       Package pkg = value.getPackage();
+      this.packageId = pkg.getPackageIdentifier();
+      this.storeKey =
+          new CandidateKey(packageId.toString(), "test-generation-1", "native-package-v2");
+      this.binding =
+          (packageId + ":test-generation-1:native-package-v2").getBytes(StandardCharsets.UTF_8);
       var labels = ImmutableMap.<String, Label>builder();
       pkg.getTargets().forEach(target -> labels.put(target.getName(), target.getLabel()));
       originalLabels = labels.buildOrThrow();
@@ -327,8 +548,8 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
               byte[] bytes = codecs.serializeMemoized(lease.value()).toByteArray();
               assertThat(bytes.length).isLessThan(1 << 20);
               var valueDigest = batch.put(bytes, List.of());
-              var certificate = batch.put(BINDING, List.of(valueDigest));
-              ReadyResult ready = batch.complete(KEY, valueDigest, certificate);
+              var certificate = batch.put(binding, List.of(valueDigest));
+              ReadyResult ready = batch.complete(storeKey, valueDigest, certificate);
               batch.commit();
               synchronized (this) {
                 retained = ready;
@@ -392,12 +613,12 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
     }
 
     private void hydrate() {
-      try (var pin = store.lookup(KEY).orElseThrow();
+      try (var pin = store.lookup(storeKey).orElseThrow();
           var certificate = store.read(pin.candidate().certificate(), new ByteBudget(4096));
           var payload = store.read(pin.candidate().value(), new ByteBudget(2L << 20))) {
-        byte[] binding = new byte[certificate.bytes().remaining()];
-        certificate.bytes().get(binding);
-        if (!Arrays.equals(binding, BINDING)
+        byte[] observedBinding = new byte[certificate.bytes().remaining()];
+        certificate.bytes().get(observedBinding);
+        if (!Arrays.equals(observedBinding, binding)
             || !certificate.children().equals(List.of(pin.candidate().value()))
             || !payload.children().isEmpty()) {
           throw new IOException("package test binding mismatch");
@@ -422,7 +643,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
 
     @Override
     public synchronized void graphPublished(SkyKey key, Version version) {
-      assertThat(key).isEqualTo(PAYLOAD);
+      assertThat(key).isEqualTo(packageId);
       graphPublished = true;
     }
 
@@ -430,7 +651,7 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
       var interner = Label.getLabelInterner();
       // Label-pool lookup takes its read lock before acquiring a resident lease. Take the write
       // lock before this monitor too; the reverse order could deadlock with a concurrent lookup.
-      Lock transferLock = interner.getLockForLabelTransferToPool(PAYLOAD);
+      Lock transferLock = interner.getLockForLabelTransferToPool(packageId);
       transferLock.lock();
       try {
         synchronized (this) {
@@ -469,6 +690,10 @@ public final class SkyWalkerPackagePagingIntegrationTest extends BuildIntegratio
         }
       }
       return SkyValueReference.super.readBlocking();
+    }
+
+    synchronized int residentReaders() {
+      return readers;
     }
 
     @Override

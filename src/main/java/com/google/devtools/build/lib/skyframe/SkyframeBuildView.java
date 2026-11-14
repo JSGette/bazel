@@ -659,14 +659,26 @@ public final class SkyframeBuildView {
     ImmutableList<Artifact> workspaceStatusArtifacts =
         skyframeExecutor.getWorkspaceStatusArtifacts(eventHandler);
 
+    if (skyWalkerRequest != null) {
+      skyWalkerRequest.configureTestClassifier(
+          target ->
+              determineTestTypeImpl(
+                  ImmutableSet.of(target.getLabel()),
+                  ImmutableMap.of(target.getLabel(), target),
+                  target.getLabel(),
+                  buildDriverKeyTestContext,
+                  eventHandler));
+    }
     skyframeExecutor.setTestTypeResolver(
         target ->
-            determineTestTypeImpl(
-                testsToRun,
-                labelTargetMap,
-                target.getLabel(),
-                buildDriverKeyTestContext,
-                eventHandler));
+            skyWalkerRequest != null
+                ? skyWalkerRequest.testType(target.getLabel())
+                : determineTestTypeImpl(
+                    testsToRun,
+                    labelTargetMap,
+                    target.getLabel(),
+                    buildDriverKeyTestContext,
+                    eventHandler));
 
     ImmutableSet<BuildDriverKey> buildDriverCTKeys =
         ctKeys.stream()

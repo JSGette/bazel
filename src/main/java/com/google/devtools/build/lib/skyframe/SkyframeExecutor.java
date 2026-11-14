@@ -825,6 +825,17 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     packageValueDecoratorForTesting = decorator;
   }
 
+  @Nullable
+  private BiFunction<ConfiguredTargetKey, ConfiguredTargetValue, SkyValue>
+      configuredTargetValueDecoratorForTesting;
+
+  /** Installs a test-only publication decorator; never a configured-target eviction policy. */
+  @VisibleForTesting
+  public void setConfiguredTargetValueDecoratorForTesting(
+      @Nullable BiFunction<ConfiguredTargetKey, ConfiguredTargetValue, SkyValue> decorator) {
+    configuredTargetValueDecoratorForTesting = decorator;
+  }
+
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
@@ -1109,8 +1120,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     map.put(SkyFunctions.TARGET_PATTERN_ERROR, new TargetPatternErrorFunction());
     map.put(TransitiveTargetKey.NAME, new TransitiveTargetFunction());
     map.put(Label.TRANSITIVE_TRAVERSAL, new TransitiveTraversalFunction());
-    map.put(
-        SkyFunctions.CONFIGURED_TARGET,
+    ConfiguredTargetFunction configuredTargetFunction =
         new ConfiguredTargetFunction(
             new BuildViewProvider(),
             ruleClassProvider,
@@ -1119,7 +1129,32 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             shouldUnblockCpuWorkWhenFetchingDeps,
             analysisProgress,
             this::getExistingPrerequisitePackage,
-            this::getRemoteAnalysisCacheReaderDepsProvider));
+            this::getRemoteAnalysisCacheReaderDepsProvider);
+    map.put(
+        SkyFunctions.CONFIGURED_TARGET,
+        new SkyFunction() {
+          @Override
+          public SkyValue compute(SkyKey key, Environment env)
+              throws SkyFunctionException, InterruptedException {
+            SkyValue value = configuredTargetFunction.compute(key, env);
+            var decorator = configuredTargetValueDecoratorForTesting;
+            return decorator != null && value instanceof ConfiguredTargetValue configuredValue
+                ? checkNotNull(decorator.apply((ConfiguredTargetKey) key, configuredValue))
+                : value;
+          }
+
+          @Override
+          public String extractTag(SkyKey key) {
+            return configuredTargetFunction.extractTag(key);
+          }
+
+          @Override
+          public Version getMaxTransitiveSourceVersionToInjectForNonHermeticFunction(
+              SkyKey key, SkyValue value) throws IOException {
+            return configuredTargetFunction
+                .getMaxTransitiveSourceVersionToInjectForNonHermeticFunction(key, value);
+          }
+        });
     map.put(
         SkyFunctions.ASPECT,
         new AspectFunction(

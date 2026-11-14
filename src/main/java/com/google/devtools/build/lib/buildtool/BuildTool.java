@@ -285,7 +285,8 @@ public class BuildTool {
               "SkyWalker currently requires --noenforce_project_configs; lazy PROJECT.scl"
                   + " resolution is not implemented yet");
         }
-        if (!request.getCommandName().equals("build")
+        boolean skyWalkerTestCommand = request.getCommandName().equals("test");
+        if ((!request.getCommandName().equals("build") && !skyWalkerTestCommand)
             || !env.withMergedAnalysisAndExecutionSourceOfTruth()
             || !request.getBuildOptions().getPerformAnalysisPhase()
             || !request.getBuildOptions().getPerformExecutionPhase()
@@ -293,7 +294,7 @@ public class BuildTool {
             || !request.getAspects().isEmpty()
             || request.needsInstrumentationFilter()
             || buildOptions.get(CoreOptions.class).getCollectCodeCoverage()
-            || request.getLoadingOptions().getBuildTestsOnly()
+            || (request.getLoadingOptions().getBuildTestsOnly() && !skyWalkerTestCommand)
             || request.getLoadingOptions().getCompileOneDependency()
             || !request.getLoadingOptions().getBuildTagFilterList().isEmpty()
             || buildOptions.get(CoreOptions.class).getSclConfig() != null
@@ -302,6 +303,19 @@ public class BuildTool {
           throw new OptionsParsingException(
               "SkyWalker currently requires a fail-fast merged build without aspects, coverage,"
                   + " project configuration, target validators, or loading filters");
+        }
+        if (skyWalkerTestCommand
+            && (!request.getLoadingOptions().getTestTagFilterList().isEmpty()
+                || !request.getLoadingOptions().getTestSizeFilterSet().isEmpty()
+                || !request.getLoadingOptions().getTestTimeoutFilterSet().isEmpty()
+                || !request.getLoadingOptions().getTestLangFilterList().isEmpty()
+                || request
+                    .getOptions(ExecutionOptions.class)
+                    .getTestStrategy()
+                    .equals("exclusive"))) {
+          throw new OptionsParsingException(
+              "SkyWalker test currently requires explicitly named parallel test rules without"
+                  + " test selection filters or exclusive strategy");
         }
         try {
           // Displaying an executing action needs repository aliases before discovery finishes.
@@ -316,7 +330,8 @@ public class BuildTool {
                   env.getRelativeWorkingDirectory(),
                   request.getBuildOptions().getSkyWalkerTargetWindow(),
                   request.getBuildOptions().getSkyWalkerTrace(),
-                  request.getLoadingOptions().getBuildManualTests());
+                  request.getLoadingOptions().getBuildManualTests(),
+                  skyWalkerTestCommand);
           env.getSkyframeExecutor().setSkyWalkerRequest(skyWalkerRequest);
           try {
             env.getSkyframeExecutor()

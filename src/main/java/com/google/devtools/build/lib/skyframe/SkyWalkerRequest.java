@@ -35,12 +35,14 @@ import com.google.devtools.build.lib.packages.NoSuchTargetException;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.Target;
+import com.google.devtools.build.lib.packages.TargetUtils;
 import com.google.devtools.build.lib.pkgcache.FilteringPolicies;
 import com.google.devtools.build.lib.pkgcache.LoadingPhaseCompleteEvent;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent.ThinTarget;
 import com.google.devtools.build.lib.server.FailureDetails.TargetPatterns;
+import com.google.devtools.build.lib.skyframe.BuildDriverKey.TestType;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -63,6 +65,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -105,6 +110,10 @@ public final class SkyWalkerRequest implements SkyKey {
   private final int targetWindow;
   private final boolean trace;
   private final boolean buildManualTests;
+  private final boolean runTests;
+  // Only compact classification is shared with parallel BuildDriver computations, never Target.
+  private final ConcurrentMap<Label, TestType> testTypes = new ConcurrentHashMap<>();
+  @Nullable private Function<Target, TestType> testClassifier;
   private final String invocation = UUID.randomUUID().toString();
   private final ArrayDeque<Visit> frontier = new ArrayDeque<>();
   private final Set<RootedPath> visitedDirectories = new HashSet<>();
@@ -119,6 +128,8 @@ public final class SkyWalkerRequest implements SkyKey {
   private List<EventCandidate> eventCandidates = new ArrayList<>();
   private IgnoredSubdirectories ignoredSubdirectories = IgnoredSubdirectories.EMPTY;
   @Nullable private Iterator<Target> packageTargets;
+  // Kept only while the cursor owns actual Targets across request restarts.
+  @Nullable private PackageValue currentPackageValue;
   @Nullable private Visit currentVisit;
   private boolean initialized;
   private boolean discoveryFinished;
@@ -135,12 +146,24 @@ public final class SkyWalkerRequest implements SkyKey {
       boolean trace,
       boolean buildManualTests)
       throws TargetParsingException {
+    this(rawPatterns, offset, targetWindow, trace, buildManualTests, /* runTests= */ false);
+  }
+
+  public SkyWalkerRequest(
+      List<String> rawPatterns,
+      PathFragment offset,
+      int targetWindow,
+      boolean trace,
+      boolean buildManualTests,
+      boolean runTests)
+      throws TargetParsingException {
     if (targetWindow < 1) {
       throw new IllegalArgumentException("SkyWalker target window must be positive");
     }
     this.targetWindow = targetWindow;
     this.trace = trace;
     this.buildManualTests = buildManualTests;
+    this.runTests = runTests;
     this.rawPatterns = ImmutableList.copyOf(rawPatterns);
     // Root patterns are restricted to the main repository; dependency loading still uses Bazel's
     // normal repository mapping and Bzlmod machinery.
@@ -149,6 +172,12 @@ public final class SkyWalkerRequest implements SkyKey {
     for (String raw : rawPatterns) {
       SignedTargetPattern signed = SignedTargetPattern.parse(raw, parser);
       TargetPattern pattern = signed.pattern();
+      if (runTests
+          && (pattern.getType() != TargetPattern.Type.SINGLE_TARGET
+              || signed.sign() != Sign.POSITIVE)) {
+        throw new IllegalArgumentException(
+            "SkyWalker test currently accepts positive explicit test labels only: " + raw);
+      }
       if (!pattern.getRepository().isMain()
           || (pattern.getType() != TargetPattern.Type.SINGLE_TARGET
               && pattern.getType() != TargetPattern.Type.TARGETS_BELOW_DIRECTORY)
@@ -202,7 +231,15 @@ public final class SkyWalkerRequest implements SkyKey {
         requested.stream()
             .map(k -> k.getActionLookupKey().getLabel())
             .collect(ImmutableSet.toImmutableSet());
-    return new TargetPatternPhaseValue(labels, null, labels, false, false);
+    return new TargetPatternPhaseValue(labels, runTests ? labels : null, labels, false, false);
+  }
+
+  void configureTestClassifier(Function<Target, TestType> testClassifier) {
+    this.testClassifier = testClassifier;
+  }
+
+  TestType testType(Label label) {
+    return testTypes.getOrDefault(label, TestType.NOT_TEST);
   }
 
   public ImmutableSet<BuildDriverKey> requestedKeys() {
@@ -316,39 +353,9 @@ public final class SkyWalkerRequest implements SkyKey {
         return null;
       }
       if (packageTargets != null) {
-        while (packageTargets.hasNext() && pending.size() < targetWindow) {
-          Target target = packageTargets.next();
-          if (!recordEventCandidate(target)) {
-            continue;
-          }
-          if (target instanceof Rule rule && rule.getRuleClass().equals("test_suite")) {
-            throw failure(
-                "SkyWalker does not yet support test_suite expansion: " + target.getLabel());
-          }
-          ConfiguredTargetKey ctKey =
-              ConfiguredTargetKey.builder()
-                  .setLabel(target.getLabel())
-                  .setConfigurationKey(configurationKey)
-                  .build();
-          BuildDriverKey key =
-              BuildDriverKey.ofConfiguredTarget(
-                  ctKey,
-                  artifactContext,
-                  explicitlyRequested(target),
-                  skipIncompatibleExplicitTargets,
-                  extraActionTopLevelOnly,
-                  false);
-          if (requested.add(key)) {
-            pending.add(key);
-            progress(env, "target_admitted", target.getLabel().toString());
-            if (env.getValue(key) != null) {
-              pending.remove(key);
-              progress(env, "target_completed", target.getLabel().toString());
-            }
-          }
-        }
+        admitPackageTargets(env);
         if (!packageTargets.hasNext()) {
-          packageTargets = null;
+          releasePackageTargets(env);
         }
         if (pending.size() == targetWindow) {
           continue;
@@ -411,42 +418,111 @@ public final class SkyWalkerRequest implements SkyKey {
         currentVisit = null;
         continue;
       }
-      PackageValue packageValue;
+      if (!loadPackageTargets(env, visit)) {
+        return null;
+      }
+    }
+  }
+
+  private boolean loadPackageTargets(SkyFunction.Environment env, Visit visit)
+      throws RequestException, InterruptedException {
+    PackageValue packageValue;
+    try {
+      packageValue = (PackageValue) env.getValueOrThrow(visit.id(), NoSuchPackageException.class);
+    } catch (NoSuchPackageException e) {
+      throw new RequestException(e);
+    }
+    if (packageValue == null) {
+      return false;
+    }
+    Package pkg = packageValue.getPackage();
+    if (pkg.containsErrors()) {
+      // Use Bazel's package-error node so fail-fast propagation retains the same detailed cause.
       try {
-        packageValue = (PackageValue) env.getValueOrThrow(visit.id(), NoSuchPackageException.class);
-      } catch (NoSuchPackageException e) {
+        env.getValueOrThrow(
+            PackageErrorFunction.key(visit.id()), BuildFileContainsErrorsException.class);
+      } catch (BuildFileContainsErrorsException e) {
         throw new RequestException(e);
       }
-      if (packageValue == null) {
-        return null;
-      }
-      Package pkg = packageValue.getPackage();
-      if (pkg.containsErrors()) {
-        // Use Bazel's package-error node so fail-fast propagation retains the same detailed cause.
+      return false;
+    }
+    for (SignedTargetPattern signed : patterns) {
+      if (signed.sign() == Sign.POSITIVE
+          && signed.pattern().getType() == TargetPattern.Type.SINGLE_TARGET
+          && signed.pattern().getDirectory().equals(visit.id())) {
         try {
-          env.getValueOrThrow(
-              PackageErrorFunction.key(visit.id()), BuildFileContainsErrorsException.class);
-        } catch (BuildFileContainsErrorsException e) {
+          pkg.getTarget(signed.pattern().getSingleTargetLabel().getName());
+        } catch (NoSuchTargetException e) {
           throw new RequestException(e);
         }
-        return null;
       }
-      for (SignedTargetPattern signed : patterns) {
-        if (signed.sign() == Sign.POSITIVE
-            && signed.pattern().getType() == TargetPattern.Type.SINGLE_TARGET
-            && signed.pattern().getDirectory().equals(visit.id())) {
-          try {
-            pkg.getTarget(signed.pattern().getSingleTargetLabel().getName());
-          } catch (NoSuchTargetException e) {
-            throw new RequestException(e);
-          }
+    }
+    visitedPackages.add(visit.id());
+    currentPackageValue = packageValue;
+    packageTargets = pkg.getTargets().iterator();
+    progress(env, "package_loaded", visit.id().toString());
+    currentVisit = null;
+    return true;
+  }
+
+  private void admitPackageTargets(SkyFunction.Environment env)
+      throws RequestException, InterruptedException {
+    while (packageTargets.hasNext() && pending.size() < targetWindow) {
+      Target target = packageTargets.next();
+      if (!recordEventCandidate(target)) {
+        continue;
+      }
+      if (target instanceof Rule rule && rule.getRuleClass().equals("test_suite")) {
+        throw failure("SkyWalker does not yet support test_suite expansion: " + target.getLabel());
+      }
+      if (runTests) {
+        if (!TargetUtils.isTestRule(target)) {
+          throw failure(
+              "SkyWalker test currently requires direct test rules: " + target.getLabel());
+        }
+        Rule testRule = (Rule) target;
+        TestType type = java.util.Objects.requireNonNull(testClassifier).apply(target);
+        if (type != TestType.PARALLEL
+            || TargetUtils.isExclusiveTestRule(testRule)
+            || TargetUtils.isExclusiveIfLocalTestRule(testRule)) {
+          throw failure(
+              "SkyWalker test does not yet support exclusive test scheduling: "
+                  + target.getLabel());
+        }
+        // Publish before requesting the driver: its native test resolver may run immediately.
+        testTypes.put(target.getLabel(), type);
+      }
+      ConfiguredTargetKey ctKey =
+          ConfiguredTargetKey.builder()
+              .setLabel(target.getLabel())
+              .setConfigurationKey(configurationKey)
+              .build();
+      BuildDriverKey key =
+          BuildDriverKey.ofConfiguredTarget(
+              ctKey,
+              artifactContext,
+              explicitlyRequested(target),
+              skipIncompatibleExplicitTargets,
+              extraActionTopLevelOnly,
+              false);
+      if (requested.add(key)) {
+        pending.add(key);
+        progress(env, "target_admitted", target.getLabel().toString());
+        if (env.getValue(key) != null) {
+          pending.remove(key);
+          progress(env, "target_completed", target.getLabel().toString());
         }
       }
-      visitedPackages.add(visit.id());
-      packageTargets = pkg.getTargets().iterator();
-      progress(env, "package_loaded", visit.id().toString());
-      currentVisit = null;
     }
+  }
+
+  private void releasePackageTargets(SkyFunction.Environment env) {
+    PackageValue exhausted = java.util.Objects.requireNonNull(currentPackageValue);
+    packageTargets = null;
+    currentPackageValue = null;
+    // The admission helper's last Target is out of frame, and retained event data is detached.
+    // This releases only this request's ownership; active native analyses retain their own pins.
+    env.releaseValue(exhausted);
   }
 
   private void validateRecursivePackageMatches() throws RequestException {

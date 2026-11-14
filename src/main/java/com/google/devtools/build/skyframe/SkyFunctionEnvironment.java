@@ -893,6 +893,15 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   }
 
   @Override
+  public void releaseValue(SkyValue value) {
+    checkActive();
+    checkNotNull(value);
+    if (valueLeases != null) {
+      valueLeases.release(value);
+    }
+  }
+
+  @Override
   @Nullable
   public SkyValue getValueFromReference(SkyValueReference reference) {
     checkActive();
