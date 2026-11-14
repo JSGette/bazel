@@ -425,6 +425,149 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void evaluationVersionsBurnUnusedReservationsAndSurviveReopenWithoutPayloadReads()
+      throws Exception {
+    assertThat(disk.nextEvaluationVersion(null)).isEqualTo(IntVersion.of(0));
+    assertThat(disk.nextEvaluationVersion(null)).isEqualTo(IntVersion.of(1));
+    assertThat(disk.nextEvaluationVersion(IntVersion.of(40))).isEqualTo(IntVersion.of(41));
+    reopen();
+    assertThat(disk.nextEvaluationVersion(null)).isEqualTo(IntVersion.of(42));
+    assertThat(disk.snapshot().payloadBytesRead()).isEqualTo(0);
+    assertThat(disk.snapshot().nodes()).isEqualTo(0);
+  }
+
+  @Test
+  public void directPublicationAndPrunedLastEvaluatedVersionAdvancePersistentClock()
+      throws Exception {
+    SkyKey key = key("version-publication");
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, List.of(key)).get(key);
+    complete(entry, new StringValue("same"), 50);
+    assertThat(disk.nextEvaluationVersion(null)).isEqualTo(IntVersion.of(51));
+    entry.markDirty(DirtyType.CHANGE);
+    entry.addReverseDepAndCheckIfDone(null);
+    entry.markRebuilding();
+    entry.setValue(new StringValue("same"), IntVersion.of(80), null);
+    assertThat(entry.getVersion()).isEqualTo(IntVersion.of(50));
+    reopen();
+    assertThat(disk.nextEvaluationVersion(null)).isEqualTo(IntVersion.of(81));
+    assertThat(disk.snapshot().payloadBytesRead()).isEqualTo(0);
+  }
+
+  @Test
+  public void freshMemoizingEvaluatorReusesThenInvalidatesReopenedNativeGraphAtNewVersion()
+      throws Exception {
+    GraphTester tester = new GraphTester();
+    SkyKey source = GraphTester.nonHermeticKey("version-source");
+    SkyKey root = key("version-root");
+    AtomicReference<String> input = new AtomicReference<>("one");
+    AtomicInteger computes = new AtomicInteger();
+    tester.getOrCreate(source).setBuilder((unused, env) -> new StringValue(input.get()));
+    tester
+        .getOrCreate(root)
+        .setBuilder(
+            (unused, env) -> {
+              computes.incrementAndGet();
+              StringValue value = (StringValue) env.getValue(source);
+              return value == null ? null : new StringValue("root:" + value.getValue());
+            });
+    var first = memoizing(tester, new SequencedRecordingDifferencer());
+    assertThat(first.evaluate(List.of(root), evaluationContext()).get(root))
+        .isEqualTo(new StringValue("root:one"));
+    // Retire the evaluator before reopening the same persisted graph with a fresh evaluator.
+    first.prepareForDiscard();
+    first.cleanupInterningPools();
+    reopen();
+    int previousComputes = computes.get();
+    var differencer = new SequencedRecordingDifferencer();
+    var second = memoizing(tester, differencer);
+    assertThat(second.evaluate(List.of(root), evaluationContext()).get(root))
+        .isEqualTo(new StringValue("root:one"));
+    assertThat(computes.get()).isEqualTo(previousComputes);
+    assertThat(second.getFirstVersionOfLatestEvaluationSequence()).isEqualTo(IntVersion.of(1));
+    input.set("two");
+    differencer.invalidate(List.of(source));
+    assertThat(second.evaluate(List.of(root), evaluationContext()).get(root))
+        .isEqualTo(new StringValue("root:two"));
+    assertThat(disk.getIfPresent(root).getVersion()).isEqualTo(IntVersion.of(2));
+    second.prepareForDiscard();
+    second.cleanupInterningPools();
+  }
+
+  @Test
+  public void damagedVersionMetadataRejectsReopenBeforePayloadDecode() throws Exception {
+    disk.nextEvaluationVersion(null);
+    disk.close();
+    editDatabase("UPDATE graph_metadata SET evaluation_high_water=7");
+    IOException failure =
+        assertThrows(
+            IOException.class, () -> new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS));
+    assertThat(failure).hasCauseThat().hasMessageThat().contains("version checksum");
+  }
+
+  @Test
+  public void exhaustedVersionRangeFailsClosedWithoutWrapping() throws Exception {
+    assertThat(disk.nextEvaluationVersion(IntVersion.of(Long.MAX_VALUE - 1)))
+        .isEqualTo(IntVersion.of(Long.MAX_VALUE));
+    reopen();
+    assertThrows(
+        DiskBackedProcessableGraph.GraphStorageException.class,
+        () -> disk.nextEvaluationVersion(null));
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, disk::snapshot);
+    assertThrows(
+        ArithmeticException.class,
+        () -> InMemoryGraph.create(false).nextEvaluationVersion(IntVersion.of(Long.MAX_VALUE)));
+  }
+
+  @Test
+  public void failedVersionAdmissionReleasesEvaluatorGateBeforeDiffOrCompute() throws Exception {
+    GraphTester tester = new GraphTester();
+    SkyKey root = key("version-admission");
+    tester.set(root, new StringValue("ready"));
+    AtomicInteger attempts = new AtomicInteger();
+    AtomicInteger diffs = new AtomicInteger();
+    var backend =
+        new InMemoryGraphImpl(false) {
+          @Override
+          public IntVersion nextEvaluationVersion(@Nullable IntVersion previous) {
+            if (attempts.getAndIncrement() == 0) {
+              throw new IllegalStateException("injected version reservation failure");
+            }
+            return super.nextEvaluationVersion(previous);
+          }
+        };
+    var differencer = new SequencedRecordingDifferencer();
+    var evaluator =
+        memoizing(
+            tester,
+            (walkable, before, after) -> {
+              diffs.incrementAndGet();
+              return differencer.getDiff(walkable, before, after);
+            });
+    evaluator.injectGraphTransformerForTesting(
+        new MemoizingEvaluator.GraphTransformerForTesting() {
+          @Override
+          public InMemoryGraph transform(InMemoryGraph unused) {
+            return backend;
+          }
+
+          @Override
+          public ProcessableGraph transform(ProcessableGraph unused) {
+            return backend;
+          }
+        });
+    assertThrows(
+        IllegalStateException.class, () -> evaluator.evaluate(List.of(root), evaluationContext()));
+    assertThat(diffs.get()).isEqualTo(0);
+    assertThat(backend.valuesSize()).isEqualTo(0);
+    assertThat(evaluator.getFirstVersionOfLatestEvaluationSequence()).isNull();
+    assertThat(evaluator.evaluate(List.of(root), evaluationContext()).get(root))
+        .isEqualTo(new StringValue("ready"));
+    assertThat(diffs.get()).isEqualTo(1);
+    assertThat(evaluator.getFirstVersionOfLatestEvaluationSequence()).isEqualTo(IntVersion.of(0));
+    evaluator.cleanupInterningPools();
+  }
+
+  @Test
   public void secondLiveOwnerIsRejectedWithoutDisturbingFirstOwner() throws Exception {
     assertThrows(
         IOException.class, () -> new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS));

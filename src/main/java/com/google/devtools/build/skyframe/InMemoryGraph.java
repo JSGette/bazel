@@ -25,6 +25,16 @@ import javax.annotation.Nullable;
 /** {@link ProcessableGraph} that exposes the contents of the entire graph. */
 public interface InMemoryGraph extends ProcessableGraph {
 
+  /**
+   * Admits an incremental evaluation version before any graph mutation. Persistent backends must
+   * durably reserve a version above every previously admitted or published version, including after
+   * reopening. A failed reservation must not return a version. This does not validate source inputs
+   * or make an unfinished graph recoverable.
+   */
+  default IntVersion nextEvaluationVersion(@Nullable IntVersion previous) {
+    return IntVersion.of(previous == null ? 0 : Math.incrementExact(previous.getVal()));
+  }
+
   /** Creates a new in-memory graph suitable for incremental builds. */
   static InMemoryGraph create() {
     return new InMemoryGraphImpl(/* usePooledInterning= */ true);

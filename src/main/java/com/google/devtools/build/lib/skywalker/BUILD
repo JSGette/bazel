@@ -184,3 +184,31 @@ java_library(
         "//third_party/java/protobuf",
     ],
 )
+
+java_library(
+    name = "native_semantics_graph_codec",
+    srcs = ["NativeSemanticsGraphCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/packages/semantics",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:precomputed_value",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//src/main/java/net/starlark/java/eval",
+        "//third_party/java/guava:collect",
+    ],
+)
+
+java_library(
+    name = "native_repository_graph_codec",
+    srcs = ["NativeRepositoryGraphCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/rules:repository/repository_directory_value",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+    ],
+)

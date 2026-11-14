@@ -2585,3 +2585,26 @@ java_test(
         "//third_party/java/truth",
     ],
 )
+
+java_test(
+    name = "SkyWalkerEvaluatorRetirementIntegrationTest",
+    size = "large",
+    timeout = "long",
+    srcs = ["SkyWalkerEvaluatorRetirementIntegrationTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/buildtool:build_result",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:action_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)

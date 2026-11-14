@@ -296,11 +296,21 @@ public interface MemoizingEvaluator {
   void dumpRdeps(PrintStream out, Predicate<String> filter) throws InterruptedException;
 
   /**
+   * Prevents further evaluation and retries admitted resource cleanup before graph replacement.
+   *
+   * <p>Call only after evaluation has quiesced. This operation is idempotent, does not clear
+   * semantic graph state or interning pools, and does not wait for unfinished asynchronous
+   * publication. If cleanup throws or remains unfinished, the caller must retain this evaluator and
+   * retry before discarding its graph, resetting related state, or replacing its payload storage.
+   */
+  void prepareForDiscard();
+
+  /**
    * Cleans up {@linkplain com.google.devtools.build.lib.concurrent.PooledInterner.Pool interning
    * pools} by moving objects to weak interners and uninstalling the current pools.
    *
    * <p>May destroy this evaluator's {@linkplain #getInMemoryGraph graph}. Only call when the graph
-   * is about to be thrown away.
+   * is about to be thrown away. Must complete {@link #prepareForDiscard} before mutating pools.
    */
   void cleanupInterningPools();
 }

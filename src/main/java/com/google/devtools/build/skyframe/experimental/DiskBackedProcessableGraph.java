@@ -259,7 +259,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private static final int ACTIVE = 2;
   private static final int DIRTY = 3;
   private static final int FORMAT = 3;
-  private static final int SCHEMA = 6;
+  private static final int SCHEMA = 7;
   private static final int HAS_VALUE = 1;
   private static final int HAS_ERROR = 2;
   private static final Object NATIVE_OPERATION = new Object();
@@ -528,13 +528,18 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         statement.execute(
             "CREATE TABLE IF NOT EXISTS graph_metadata (singleton INTEGER PRIMARY KEY"
                 + " CHECK(singleton=1), schema_version INTEGER NOT NULL, codec_id TEXT NOT NULL,"
-                + " clean_shutdown INTEGER NOT NULL, graph_database_id TEXT NOT NULL)");
+                + " clean_shutdown INTEGER NOT NULL, graph_database_id TEXT NOT NULL,"
+                + " evaluation_high_water INTEGER NOT NULL CHECK(typeof(evaluation_high_water)="
+                + "'integer' AND evaluation_high_water>=-1), evaluation_checksum BLOB NOT NULL)");
       }
+      String newDatabaseId = UUID.randomUUID().toString();
       try (PreparedStatement insert =
-          database.prepareStatement("INSERT OR IGNORE INTO graph_metadata VALUES(1,?,?,1,?)")) {
+          database.prepareStatement(
+              "INSERT OR IGNORE INTO graph_metadata VALUES(1,?,?,1,?,-1,?)")) {
         insert.setInt(1, SCHEMA);
         insert.setString(2, codecId);
-        insert.setString(3, UUID.randomUUID().toString());
+        insert.setString(3, newDatabaseId);
+        insert.setBytes(4, evaluationChecksum(newDatabaseId, -1));
         insert.executeUpdate();
       }
       try (Statement statement = database.createStatement();
@@ -558,6 +563,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       if (count("state=" + ACTIVE) != 0) {
         throw new IOException("Unfinished disk graph generation; recovery is not implemented");
       }
+      readEvaluationHighWater();
       setCleanShutdown(false);
       database.commit();
       database.setAutoCommit(true);
@@ -580,6 +586,123 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next();
       }
+    }
+  }
+
+  /** Reserves before handing a version to the evaluator; unused reservations are never recycled. */
+  @Override
+  public synchronized IntVersion nextEvaluationVersion(@Nullable IntVersion previous) {
+    checkOpen();
+    try {
+      database.setAutoCommit(false);
+      boolean transactionEnded = false;
+      Exception primary = null;
+      try {
+        long last = readEvaluationHighWater();
+        if (previous != null) {
+          last = Math.max(last, previous.getVal());
+        }
+        long next = Math.incrementExact(last);
+        writeEvaluationHighWater(next);
+        database.commit();
+        transactionEnded = true;
+        return IntVersion.of(next);
+      } catch (SQLException | IOException | RuntimeException e) {
+        primary = e;
+        try {
+          database.rollback();
+          transactionEnded = true;
+        } catch (SQLException cleanup) {
+          e.addSuppressed(cleanup);
+        }
+        throw e;
+      } finally {
+        // setAutoCommit(true) may commit an unresolved transaction. After rollback failure leave
+        // it owned by this poisoned graph for physical close, preserving the original exception.
+        if (transactionEnded) {
+          try {
+            database.setAutoCommit(true);
+          } catch (SQLException cleanup) {
+            if (primary != null) {
+              primary.addSuppressed(cleanup);
+            } else {
+              throw cleanup;
+            }
+          }
+        }
+      }
+    } catch (SQLException | IOException | RuntimeException e) {
+      throw failure(e);
+    }
+  }
+
+  private static byte[] evaluationChecksum(String databaseId, long version) {
+    return digest(0, 20, null, SCHEMA, databaseId.getBytes(StandardCharsets.UTF_8), longs(version));
+  }
+
+  private long readEvaluationHighWater() throws SQLException, IOException {
+    try (Statement query = database.createStatement();
+        ResultSet row =
+            query.executeQuery(
+                "SELECT evaluation_high_water,typeof(evaluation_high_water),"
+                    + "length(graph_database_id),graph_database_id,length(evaluation_checksum),"
+                    + "evaluation_checksum FROM graph_metadata WHERE singleton=1")) {
+      if (!row.next()
+          || !"integer".equals(row.getString(2))
+          || row.getLong(1) < -1
+          || row.getInt(3) != 36
+          || row.getInt(5) != 32) {
+        throw new IOException("Invalid graph evaluation version metadata");
+      }
+      String id = row.getString(4);
+      try {
+        if (!UUID.fromString(id).toString().equals(id)) {
+          throw new IllegalArgumentException("Noncanonical graph UUID");
+        }
+      } catch (IllegalArgumentException e) {
+        throw new IOException("Invalid graph evaluation version namespace", e);
+      }
+      long value = row.getLong(1);
+      if (!MessageDigest.isEqual(row.getBytes(6), evaluationChecksum(id, value))) {
+        throw new IOException("Graph evaluation version checksum mismatch");
+      }
+      return value;
+    }
+  }
+
+  private void writeEvaluationHighWater(long version) throws SQLException, IOException {
+    String id;
+    try (Statement query = database.createStatement();
+        ResultSet row =
+            query.executeQuery("SELECT graph_database_id FROM graph_metadata WHERE singleton=1")) {
+      if (!row.next()) {
+        throw new IOException("Missing graph evaluation version metadata");
+      }
+      id = row.getString(1);
+    }
+    try (PreparedStatement update =
+        database.prepareStatement(
+            "UPDATE graph_metadata SET evaluation_high_water=?,evaluation_checksum=? WHERE"
+                + " singleton=1")) {
+      update.setLong(1, version);
+      update.setBytes(2, evaluationChecksum(id, version));
+      if (update.executeUpdate() != 1) {
+        throw new IOException("Graph evaluation version metadata disappeared");
+      }
+    }
+  }
+
+  private void observePublishedVersions(NativeEntry entry) throws SQLException, IOException {
+    long previous = readEvaluationHighWater();
+    long observed = previous;
+    if (entry.version.lastChanged() instanceof IntVersion changed) {
+      observed = Math.max(observed, changed.getVal());
+    }
+    if (entry.version.lastEvaluated() instanceof IntVersion evaluated) {
+      observed = Math.max(observed, evaluated.getVal());
+    }
+    if (observed > previous) {
+      writeEvaluationHighWater(observed);
     }
   }
 
@@ -1718,6 +1841,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       }
       storeAdjacency(id, next);
       store(id, DONE, null, flags, data);
+      observePublishedVersions(entry);
       externalCommitHook.accept(ExternalCommitPoint.BEFORE_COMMIT);
       database.commit();
       if (reference instanceof PreparedValue prepared) {

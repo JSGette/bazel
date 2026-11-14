@@ -100,6 +100,9 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   private boolean evaluationSequenceFinished = true;
 
   private final AtomicBoolean evaluating = new AtomicBoolean(false);
+  // Written under the evaluating admission gate; once set, only discard retries are permitted.
+  private volatile boolean discardRequested;
+  private boolean interningPoolsCleaned;
   private final ParallelEvaluatorContext.ValueLeaseRetirement valueLeaseRetirement =
       new ParallelEvaluatorContext.ValueLeaseRetirement();
 
@@ -128,15 +131,17 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
       throws InterruptedException {
     // NOTE: Performance critical code. See bug "Null build performance parity".
     setAndCheckEvaluateState(true, roots);
+    Version graphVersion;
     try {
+      checkState(!discardRequested, "Evaluator is retiring for graph discard");
       // Failed close ownership outlives the per-invocation ParallelEvaluator. Do not invalidate,
       // consume a diff, create another executor, or admit more owners until retirement succeeds.
       valueLeaseRetirement.retryAll();
+      graphVersion = getNextGraphVersion();
     } catch (RuntimeException | Error failure) {
       setAndCheckEvaluateState(false, roots);
       throw failure;
     }
-    Version graphVersion = getNextGraphVersion();
     if (keepEdges && evaluationSequenceFinished) {
       firstGraphVersionOfSequence = (IntVersion) graphVersion;
       evaluationSequenceFinished = false;
@@ -481,8 +486,31 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   }
 
   @Override
+  public final void prepareForDiscard() {
+    retireForDiscard(/* cleanPools= */ false);
+  }
+
+  @Override
   public final void cleanupInterningPools() {
-    getInMemoryGraph().cleanupInterningPools();
+    retireForDiscard(/* cleanPools= */ true);
+  }
+
+  private void retireForDiscard(boolean cleanPools) {
+    checkState(
+        evaluating.compareAndSet(false, true),
+        "Cannot discard an evaluator during active evaluation or retirement");
+    try {
+      discardRequested = true;
+      // No callback runs under an evaluator monitor. Failed or late asynchronous cleanup stays
+      // rooted in this registry, and must finish before semantic graph/pool teardown.
+      valueLeaseRetirement.retryAll();
+      if (cleanPools && !interningPoolsCleaned) {
+        getInMemoryGraph().cleanupInterningPools();
+        interningPoolsCleaned = true;
+      }
+    } finally {
+      evaluating.set(false);
+    }
   }
 
   private void invalidate(Iterable<SkyKey> diff) {
@@ -572,10 +600,8 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   private Version getNextGraphVersion() {
     if (!keepEdges) {
       return Version.constant();
-    } else if (lastGraphVersion == null) {
-      return IntVersion.of(0);
     } else {
-      return lastGraphVersion.next();
+      return getInMemoryGraph().nextEvaluationVersion(lastGraphVersion);
     }
   }
 

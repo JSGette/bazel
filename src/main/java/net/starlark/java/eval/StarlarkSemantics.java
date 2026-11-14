@@ -71,6 +71,35 @@ public class StarlarkSemantics {
     this(otherSemantics.map);
   }
 
+  /** Exact immutable stored entries, without expanding absent options through a default schema. */
+  public final ImmutableMap<String, Object> getNonDefaultValuesForSerialization() {
+    return map;
+  }
+
+  /**
+   * Reconstitutes base semantics from exact stored entries rather than synthesized {@link Key}
+   * defaults. Values must be immutable, as for {@link Key}. Callers serializing
+   * application-specific values must validate their supported types independently. No
+   * option-default schema is inferred.
+   */
+  public static StarlarkSemantics fromNonDefaultValuesForSerialization(
+      ImmutableMap<String, Object> values) {
+    for (Map.Entry<String, Object> entry : values.entrySet()) {
+      String name = entry.getKey();
+      Preconditions.checkArgument(!name.isEmpty(), "Empty semantics option name");
+      char prefix = name.charAt(0);
+      if (prefix == '+' || prefix == '-') {
+        Preconditions.checkArgument(
+            entry.getValue() instanceof Boolean value && value != (prefix == '+'),
+            "Invalid or default-valued boolean semantics entry: %s",
+            name);
+      }
+    }
+    return values.isEmpty()
+        ? DEFAULT
+        : new StarlarkSemantics(ImmutableMap.copyOf(new TreeMap<>(values)));
+  }
+
   /** Returns the value of a boolean option, which must have a [+-] prefix. */
   public final boolean getBool(String name) {
     char prefix = name.charAt(0);

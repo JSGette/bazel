@@ -346,6 +346,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
   protected MemoizingEvaluator memoizingEvaluator;
+  private boolean evaluatorDiscardPending;
   private final EmittedEventState emittedEventState = new EmittedEventState();
   protected final PackageFactory pkgFactory;
   private final WorkspaceStatusAction.Factory workspaceStatusActionFactory;
@@ -870,6 +871,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public void configureSkyWalkerActionValuePaging(
       boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes)
       throws IOException {
+    retryPendingEvaluatorDiscard();
     suspendSkyWalkerActionValuePaging();
     if (!enabled) {
       return;
@@ -1033,6 +1035,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public void configureSkyWalkerPackageValuePaging(
       boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes)
       throws IOException {
+    retryPendingEvaluatorDiscard();
     suspendSkyWalkerPackageValuePaging();
     if (!enabled) {
       return;
@@ -1762,6 +1765,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   private void discardEvaluator() {
+    evaluatorDiscardPending = true;
+    // Retirement may fail or still own a late asynchronous publication. Preserve this evaluator,
+    // its pools, executor state, and payload stores until the same owner can finish cleanup.
+    memoizingEvaluator.prepareForDiscard();
+    memoizingEvaluator.cleanupInterningPools();
     analysisCount.set(0);
     emittedEventState.clear();
     skyframeBuildView.reset();
@@ -1769,10 +1777,15 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     remoteAnalysisCachingState = RemoteAnalysisCachingServerState.initializeEmpty();
     remoteAnalysisCachingDependenciesProvider = RemoteAnalysisCacheManager.createDisabled();
     remoteAnalysisCachingHasEverBeenEnabled = false;
-    // cleanupInterningPools must be called before init(), since init() initializes a new graph,
-    // losing all references to the SkyKeyInterners that must be cleaned up.
-    memoizingEvaluator.cleanupInterningPools();
     init();
+    evaluatorDiscardPending = false;
+  }
+
+  private void retryPendingEvaluatorDiscard() {
+    if (evaluatorDiscardPending) {
+      // Use the virtual reset so subclass state is reset only after retirement succeeds too.
+      resetEvaluator();
+    }
   }
 
   /**

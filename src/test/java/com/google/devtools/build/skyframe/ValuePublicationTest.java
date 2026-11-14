@@ -400,6 +400,160 @@ public final class ValuePublicationTest {
     assertThat(reference.closeCalls.get()).isEqualTo(3);
   }
 
+  @Test(timeout = 60000)
+  public void discardKeepsFailedOwnersAndPoolsUntilRetryThenPermanentlyFencesEvaluation()
+      throws Exception {
+    var reference = new Reference();
+    reference.failClose.set(true);
+    var poolCleanups = new AtomicInteger();
+    var backend =
+        new InMemoryGraphImpl() {
+          @Override
+          public void cleanupInterningPools() {
+            poolCleanups.incrementAndGet();
+            super.cleanupInterningPools();
+          }
+        };
+    var evaluator =
+        memoizingEvaluator((key, env) -> reference, new EvaluationProgressReceiver() {});
+    replaceGraph(evaluator, backend);
+    var context =
+        EvaluationContext.newBuilder()
+            .setParallelism(2)
+            .setEventHandler(new StoredEventHandler())
+            .build();
+    assertThrows(RuntimeException.class, () -> evaluator.evaluate(List.of(KEY), context));
+    var retainedNode = backend.getIfPresent(KEY);
+    for (int i = 0; i < 3; i++) {
+      assertThrows(IllegalStateException.class, evaluator::prepareForDiscard);
+      assertThrows(IllegalStateException.class, evaluator::cleanupInterningPools);
+      assertThat(backend.getIfPresent(KEY)).isSameInstanceAs(retainedNode);
+      assertThat(reference.readers.get()).isEqualTo(1);
+      assertThat(poolCleanups.get()).isEqualTo(0);
+    }
+    reference.failClose.set(false);
+    evaluator.prepareForDiscard();
+    assertThat(reference.readers.get()).isEqualTo(0);
+    assertThat(poolCleanups.get()).isEqualTo(0);
+    assertThat(backend.getIfPresent(KEY)).isSameInstanceAs(retainedNode);
+    assertThat(
+            assertThrows(IllegalStateException.class, () -> evaluator.evaluate(List.of(), context)))
+        .hasMessageThat()
+        .contains("retiring for graph discard");
+    evaluator.cleanupInterningPools();
+    evaluator.cleanupInterningPools();
+    assertThat(poolCleanups.get()).isEqualTo(1);
+  }
+
+  @Test(timeout = 60000)
+  public void discardDuringActiveEvaluationIsRejectedWithoutChangingAdmissionState()
+      throws Exception {
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var evaluator =
+        memoizingEvaluator(
+            (key, env) -> {
+              entered.countDown();
+              assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+              return new StringValue("ready");
+            },
+            new EvaluationProgressReceiver() {});
+    var context =
+        EvaluationContext.newBuilder()
+            .setParallelism(2)
+            .setEventHandler(new StoredEventHandler())
+            .build();
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      var running = worker.submit(() -> evaluator.evaluate(List.of(KEY), context));
+      try {
+        assertThat(entered.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(assertThrows(IllegalStateException.class, evaluator::prepareForDiscard))
+            .hasMessageThat()
+            .contains("active evaluation");
+        assertThrows(IllegalStateException.class, evaluator::cleanupInterningPools);
+      } finally {
+        release.countDown();
+      }
+      assertThat(running.get(30, TimeUnit.SECONDS).get(KEY)).isEqualTo(new StringValue("ready"));
+    }
+    assertThat(evaluator.evaluate(List.of(KEY), context).get(KEY))
+        .isEqualTo(new StringValue("ready"));
+    evaluator.prepareForDiscard();
+    assertThrows(IllegalStateException.class, () -> evaluator.evaluate(List.of(KEY), context));
+    evaluator.cleanupInterningPools();
+  }
+
+  @Test(timeout = 60000)
+  public void discardRetainsUnfinishedPublicationAfterEvaluationQuiescesUntilLateCleanupSucceeds()
+      throws Exception {
+    var ready = SettableFuture.<ValuePublication>create();
+    var uncancellable =
+        new ForwardingListenableFuture.SimpleForwardingListenableFuture<ValuePublication>(ready) {
+          @Override
+          public boolean cancel(boolean interrupt) {
+            return false;
+          }
+        };
+    var reference = new Reference();
+    var publication = new Publication(reference);
+    publication.failClose.set(true);
+    var preparing = new CountDownLatch(1);
+    var quiesced = new CountDownLatch(1);
+    var poolCleanups = new AtomicInteger();
+    var backend =
+        new InMemoryGraphImpl() {
+          @Override
+          public ListenableFuture<? extends ValuePublication> prepareValueForPublication(
+              SkyKey key, SkyValueReference value) {
+            preparing.countDown();
+            return uncancellable;
+          }
+
+          @Override
+          public void cleanupInterningPools() {
+            poolCleanups.incrementAndGet();
+            super.cleanupInterningPools();
+          }
+        };
+    var evaluator =
+        memoizingEvaluator((key, env) -> reference, new EvaluationProgressReceiver() {});
+    replaceGraph(evaluator, backend);
+    var context =
+        EvaluationContext.newBuilder()
+            .setParallelism(2)
+            .setEventHandler(new StoredEventHandler())
+            .build();
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      var running =
+          worker.submit(
+              () -> {
+                try {
+                  return evaluator.evaluate(List.of(KEY), context);
+                } finally {
+                  quiesced.countDown();
+                }
+              });
+      assertThat(preparing.await(30, TimeUnit.SECONDS)).isTrue();
+      running.cancel(true);
+      assertThat(quiesced.await(30, TimeUnit.SECONDS)).isTrue();
+    }
+    assertThrows(IllegalStateException.class, evaluator::prepareForDiscard);
+    assertThrows(IllegalStateException.class, evaluator::cleanupInterningPools);
+    assertThat(poolCleanups.get()).isEqualTo(0);
+    ready.set(publication);
+    assertThat(publication.closeCalls.get()).isAtLeast(1);
+    assertThrows(IllegalStateException.class, evaluator::prepareForDiscard);
+    assertThat(poolCleanups.get()).isEqualTo(0);
+    publication.failClose.set(false);
+    // The previous explicit attempt already delivered both the late failure and its failed retry.
+    // Once cleanup succeeds there is no unreported failure to repeat at this admission fence.
+    evaluator.prepareForDiscard();
+    evaluator.cleanupInterningPools();
+    assertThat(poolCleanups.get()).isEqualTo(1);
+    assertThat(reference.readers.get()).isEqualTo(0);
+    assertThat(publication.installed.get()).isFalse();
+  }
+
   @Test
   public void resultLeaseCloseFailureIsRetainedForTheSameAdmissionFence() {
     var retirement = new ValueLeaseRetirement();
@@ -520,6 +674,21 @@ public final class ValuePublicationTest {
         new EmittedEventState(),
         true,
         false);
+  }
+
+  private static void replaceGraph(InMemoryMemoizingEvaluator evaluator, InMemoryGraph graph) {
+    evaluator.injectGraphTransformerForTesting(
+        new MemoizingEvaluator.GraphTransformerForTesting() {
+          @Override
+          public InMemoryGraph transform(InMemoryGraph unused) {
+            return graph;
+          }
+
+          @Override
+          public ProcessableGraph transform(ProcessableGraph unused) {
+            return graph;
+          }
+        });
   }
 
   @Test(timeout = 60000)
