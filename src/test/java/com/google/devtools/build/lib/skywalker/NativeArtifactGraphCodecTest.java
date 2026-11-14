@@ -21,6 +21,7 @@ import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.events.StoredEventHandler;
@@ -37,6 +38,7 @@ import com.google.devtools.build.lib.skyframe.FileStateFunction;
 import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -85,7 +87,12 @@ public final class NativeArtifactGraphCodecTest {
   private final NativeArtifactGraphCodec codec =
       new NativeArtifactGraphCodec(
           new NativeActionGraphCodec(
-              new NativeGraphMetadataCodec(fs, UUID.randomUUID(), LIMIT), fs, LIMIT),
+              new NativeGraphMetadataCodec(fs, UUID.randomUUID(), LIMIT),
+              fs,
+              List.of(CoreOptions.class),
+              "ab".repeat(32),
+              new SerializationLimits(100000, 65536, 128, 65536, 100000, 8L << 20),
+              LIMIT),
           fs,
           LIMIT);
 

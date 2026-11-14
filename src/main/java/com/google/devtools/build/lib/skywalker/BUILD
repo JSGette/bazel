@@ -452,6 +452,8 @@ java_library(
     deps = [
         ":action_value_pager",
         ":completion_store",
+        ":native_analysis_object_codecs",
+        ":native_build_options_codec",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_options",

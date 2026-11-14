@@ -16,12 +16,14 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
+import com.google.devtools.build.lib.bazel.rules.BazelRuleClassProvider;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.ExternalValueOwner;
@@ -58,6 +60,8 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public final class NativeActionGraphIntegrationTest {
   private static final int PAGE_LIMIT = 65536;
+  private static final SerializationLimits KEY_LIMITS =
+      new SerializationLimits(100000, 65536, 128, 65536, 100000, 8L << 20);
   private static final ActionLookupData KEY =
       ActionLookupData.create(
           ConfiguredTargetKey.builder()
@@ -97,6 +101,9 @@ public final class NativeActionGraphIntegrationTest {
         new NativeActionGraphCodec(
             new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
             scratch.getFileSystem(),
+            ImmutableList.of(CoreOptions.class),
+            "ab".repeat(32),
+            KEY_LIMITS,
             PAGE_LIMIT);
     graph =
         new DiskBackedProcessableGraph(
@@ -141,6 +148,9 @@ public final class NativeActionGraphIntegrationTest {
               new NativeGraphMetadataCodec(
                   scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
               scratch.getFileSystem(),
+              ImmutableList.of(CoreOptions.class),
+              "ab".repeat(32),
+              KEY_LIMITS,
               PAGE_LIMIT);
       var restored = (ActionLookupData) reader.decodeKey(first.bytes());
       assertThat(restored).isEqualTo(second);
@@ -181,6 +191,122 @@ public final class NativeActionGraphIntegrationTest {
     assertThat(assertThrows(IOException.class, () -> codec.decodeKey(bytes)))
         .hasMessageThat()
         .contains("configuration checksum mismatch");
+  }
+
+  @Test
+  public void finiteOptionsSchemaRejectsUnregisteredFragmentsWithoutGenericFallback()
+      throws Exception {
+    var key =
+        BuildConfigurationKey.create(
+            BuildOptions.of(ImmutableList.of(CoreOptions.class), "--cpu=finite-schema"));
+    var restricted =
+        new NativeActionGraphCodec(
+            new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+            scratch.getFileSystem(),
+            ImmutableList.of(),
+            "ab".repeat(32),
+            KEY_LIMITS,
+            PAGE_LIMIT);
+    assertThrows(IOException.class, () -> restricted.encodeKey(key, PAGE_LIMIT));
+    byte[] record = codec.encodeKey(key, PAGE_LIMIT);
+    assertThrows(IOException.class, () -> restricted.decodeKey(record));
+    assertThat(restricted.formatId()).isNotEqualTo(codec.formatId());
+    // A key's equality identity remains its native configuration checksum, independent of schema.
+    assertThat(restricted.encodeKeyIdentity(key, PAGE_LIMIT))
+        .isEqualTo(codec.encodeKeyIdentity(key, PAGE_LIMIT));
+  }
+
+  @Test
+  public void optionsRuntimeMismatchAndPriorAutomaticCodecFormatAreRejected() throws Exception {
+    byte[] record = codec.encodeKey(KEY, PAGE_LIMIT);
+    var otherRuntime =
+        new NativeActionGraphCodec(
+            new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+            scratch.getFileSystem(),
+            ImmutableList.of(CoreOptions.class),
+            "cd".repeat(32),
+            KEY_LIMITS,
+            PAGE_LIMIT);
+    assertThrows(IOException.class, () -> otherRuntime.decodeKey(record));
+    assertThat(otherRuntime.formatId()).isNotEqualTo(codec.formatId());
+    assertThat(codec.formatId().length()).isAtMost(256);
+    record[3] = 0x33; // Previous SWA3 envelope; no attempt to interpret its automatic codec body.
+    assertThat(assertThrows(IOException.class, () -> codec.decodeKey(record)))
+        .hasMessageThat()
+        .contains("Unknown native action graph key format");
+  }
+
+  @Test
+  public void strictOptionsOperationAdmitsEncodingAndInputCopyBeforeDecoding() throws Exception {
+    byte[] record = codec.encodeKey(KEY, PAGE_LIMIT);
+    var constrained =
+        new NativeActionGraphCodec(
+            new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+            scratch.getFileSystem(),
+            ImmutableList.of(CoreOptions.class),
+            "ab".repeat(32),
+            new SerializationLimits(100000, 65536, 128, 65536, 100000, 128),
+            PAGE_LIMIT);
+    assertThrows(IOException.class, () -> constrained.encodeKey(KEY, PAGE_LIMIT));
+    assertThrows(IOException.class, () -> constrained.decodeKey(record));
+    // Resource limits do not change the encoding identity, and failed operations poison no reader.
+    assertThat(constrained.formatId()).isEqualTo(codec.formatId());
+    assertThat(codec.decodeKey(record)).isEqualTo(KEY);
+    assertThat(codec.encodeKeyIdentity(KEY, PAGE_LIMIT))
+        .isEqualTo(constrained.encodeKeyIdentity(KEY, PAGE_LIMIT));
+  }
+
+  @Test(timeout = 60000)
+  public void allRegisteredNativeOptionFragmentsReconstructAfterOriginalsAreCollected()
+      throws Exception {
+    EncodedKey encoded = encodeAndForgetAllNativeOptions();
+    for (WeakReference<?> original : encoded.originals()) {
+      GcFinalization.awaitClear(original);
+    }
+    var classes = BazelRuleClassProvider.create().getFragmentRegistry().getOptionsClasses();
+    assertThat(classes.size()).isGreaterThan(8);
+    for (int read = 0; read < 3; read++) {
+      var reader =
+          new NativeActionGraphCodec(
+              new NativeGraphMetadataCodec(
+                  scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+              scratch.getFileSystem(),
+              classes,
+              "ab".repeat(32),
+              KEY_LIMITS,
+              PAGE_LIMIT);
+      var key = (BuildConfigurationKey) reader.decodeKey(encoded.bytes());
+      assertThat(key.getOptionsChecksum()).isEqualTo(encoded.checksum());
+      assertThat(key.getOptions().getFragmentClasses()).containsExactlyElementsIn(classes);
+      assertThat(key.getOptions().get(CoreOptions.class).getCpu()).isEqualTo("all-native-graph");
+      assertThat(reader.encodeKey(key, PAGE_LIMIT)).isEqualTo(encoded.bytes());
+    }
+  }
+
+  private EncodedKey encodeAndForgetAllNativeOptions() throws Exception {
+    var classes = BazelRuleClassProvider.create().getFragmentRegistry().getOptionsClasses();
+    BuildOptions options =
+        BuildOptions.of(
+            classes,
+            "--cpu=all-native-graph",
+            "--define=key=value",
+            "--test_arg=first",
+            "--action_env=SET=value",
+            "--javacopt=-Xlint",
+            "--copt=-O2");
+    BuildConfigurationKey key = BuildConfigurationKey.create(options);
+    var writer =
+        new NativeActionGraphCodec(
+            new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
+            scratch.getFileSystem(),
+            classes,
+            "ab".repeat(32),
+            KEY_LIMITS,
+            PAGE_LIMIT);
+    return new EncodedKey(
+        writer.encodeKey(key, PAGE_LIMIT),
+        options.checksum(),
+        List.of(new WeakReference<>(options), new WeakReference<>(key)));
   }
 
   private record EncodedConfiguredKeys(
@@ -228,6 +354,9 @@ public final class NativeActionGraphIntegrationTest {
               new NativeGraphMetadataCodec(
                   scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
               scratch.getFileSystem(),
+              ImmutableList.of(CoreOptions.class),
+              "ab".repeat(32),
+              KEY_LIMITS,
               PAGE_LIMIT);
       var configuration = (BuildConfigurationKey) fresh.decodeKey(encoded.records().get(0));
       var target = (ConfiguredTargetKey) fresh.decodeKey(encoded.records().get(1));
@@ -326,6 +455,9 @@ public final class NativeActionGraphIntegrationTest {
                 new NativeGraphMetadataCodec(
                     scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
                 scratch.getFileSystem(),
+                ImmutableList.of(CoreOptions.class),
+                "ab".repeat(32),
+                KEY_LIMITS,
                 PAGE_LIMIT);
         var restored = (ActionLookupData) freshCodec.decodeKey(bytes);
         assertThat(restored).isEqualTo(key);
@@ -358,6 +490,9 @@ public final class NativeActionGraphIntegrationTest {
               new NativeGraphMetadataCodec(
                   scratch.getFileSystem(), pager.runtimeEpoch(), PAGE_LIMIT),
               scratch.getFileSystem(),
+              ImmutableList.of(CoreOptions.class),
+              "ab".repeat(32),
+              KEY_LIMITS,
               PAGE_LIMIT);
       var restored = (ActionLookupData) secondCodec.decodeKey(bytes);
       assertThat(restored.getActionIndex()).isEqualTo(7);

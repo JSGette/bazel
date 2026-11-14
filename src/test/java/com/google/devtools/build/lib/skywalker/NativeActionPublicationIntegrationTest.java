@@ -19,6 +19,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
@@ -27,6 +28,7 @@ import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
@@ -136,6 +138,9 @@ public final class NativeActionPublicationIntegrationTest {
         new NativeActionGraphCodec(
             new NativeGraphMetadataCodec(scratch.getFileSystem(), pager.runtimeEpoch(), LIMIT),
             scratch.getFileSystem(),
+            List.of(CoreOptions.class),
+            "ab".repeat(32),
+            new SerializationLimits(100000, 65536, 128, 65536, 100000, 8L << 20),
             LIMIT);
     graph =
         new DiskBackedProcessableGraph(

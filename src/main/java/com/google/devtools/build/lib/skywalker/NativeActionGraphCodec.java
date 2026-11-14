@@ -2,8 +2,6 @@
 // Licensed under the Apache License, Version 2.0. See the repository LICENSE.
 package com.google.devtools.build.lib.skywalker;
 
-import com.google.common.collect.ImmutableClassToInstanceMap;
-import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
@@ -11,11 +9,10 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelSyntaxException;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
-import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
-import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.vfs.FileSystem;
-import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
@@ -29,49 +26,67 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.HexFormat;
-import java.util.List;
-import java.util.Map;
 
 /**
  * Canonical configuration, configured-target and action identities plus ordinary graph records.
  * Lookup identity follows native configuration checksum equality; full representatives also carry
  * options for reconstruction without a process-local checksum cache. Unsupported owner families and
- * option representations fail explicitly; action values use the external bridge.
+ * option representations fail explicitly; action values use the external bridge. Configuration
+ * representatives use the supplied finite option schema and a fresh admitted memo operation,
+ * without the automatic codec registry or a live checksum cache. Bounds cover the codec's declared
+ * allocation domain, not native interner retention or all JVM heap.
  */
 public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.Codec {
-  private static final int MAGIC = 0x53574133;
+  private static final int MAGIC = 0x53574134;
   private final DiskBackedProcessableGraph.Codec ordinary;
-  private final ObjectCodecs optionsCodec;
+  private final ObjectCodecRegistry optionsRegistry;
+  private final FileSystem fileSystem;
+  private final SerializationLimits serializationLimits;
   private final int maximumBytes;
   private final String formatId;
 
   public NativeActionGraphCodec(
-      DiskBackedProcessableGraph.Codec ordinary, FileSystem fileSystem, int maximumBytes) {
+      DiskBackedProcessableGraph.Codec ordinary,
+      FileSystem fileSystem,
+      Iterable<Class<? extends FragmentOptions>> optionClasses,
+      String runtimeIdentity,
+      SerializationLimits serializationLimits,
+      int maximumBytes) {
     this.ordinary = java.util.Objects.requireNonNull(ordinary);
+    this.fileSystem = java.util.Objects.requireNonNull(fileSystem);
+    this.serializationLimits = java.util.Objects.requireNonNull(serializationLimits);
     if (maximumBytes < 256 || maximumBytes > 16 * 1024 * 1024) {
       throw new IllegalArgumentException("Native action key ceiling must be 256B..16MiB");
     }
     this.maximumBytes = maximumBytes;
+    var options = NativeBuildOptionsCodec.forSnapshots(optionClasses, runtimeIdentity);
     var registry =
-        AutoRegistry.get()
-            .getBuilder()
-            .addReferenceConstant(fileSystem)
-            .computeChecksum(true)
-            .build();
-    optionsCodec =
-        new ObjectCodecs(
-            registry,
-            ImmutableClassToInstanceMap.builder()
-                .put(FileSystem.class, fileSystem)
-                .put(RootCodecDependencies.class, new RootCodecDependencies())
-                .build());
-    formatId =
-        "native-configured-action-keys-v3:"
-            + HexFormat.of().formatHex(registry.getChecksum())
-            + ":"
-            + ordinary.formatId();
+        ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false).computeChecksum(true);
+    NativeAnalysisObjectCodecs.addTo(registry, options);
+    optionsRegistry = registry.build();
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      for (String field :
+          new String[] {
+            options.formatId(),
+            NativeAnalysisObjectCodecs.FORMAT,
+            HexFormat.of().formatHex(optionsRegistry.getChecksum()),
+            fileSystem.getClass().getName(),
+            fileSystem.getDigestFunction().toString(),
+            ordinary.formatId()
+          }) {
+        byte[] bytes = field.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
+        digest.update(bytes);
+      }
+      formatId = "native-configured-action-keys-v4:" + HexFormat.of().formatHex(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new AssertionError(e);
+    }
   }
 
   @Override
@@ -149,10 +164,9 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
     }
     // Avoid BuildOptions.Codec, which writes only a checksum and requires a live options map.
     try {
-      optionsCodec.serializeMemoizedToStream(
-          ImmutableList.of(options.getNativeOptions().asList(), options.getStarlarkOptions()),
-          buffer,
-          4096);
+      NativeAnalysisObjectCodecs.operation(
+              optionsRegistry, fileSystem, serializationLimits, /* snapshotValues= */ true)
+          .serializeMemoizedToStream(options, buffer, 256);
     } catch (SerializationException | RuntimeException e) {
       throw new IOException("Unsupported native action configuration", e);
     }
@@ -181,15 +195,15 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
         throw new IOException("Negative native action index");
       }
       boolean shareable = readBoolean(in);
-      var owner = readTarget(in);
+      var owner = readTarget(in, bytes);
       result =
           shareable
               ? ActionLookupData.create(owner, index)
               : ActionLookupData.createUnshareable(owner, index);
     } else if (tag == 2) {
-      result = readTarget(in);
+      result = readTarget(in, bytes);
     } else if (tag == 3) {
-      result = BuildConfigurationKey.create(readOptions(in));
+      result = BuildConfigurationKey.create(readOptions(in, bytes));
     } else {
       throw new IOException("Unknown native action key tag");
     }
@@ -202,7 +216,7 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
     return result;
   }
 
-  private ConfiguredTargetKey readTarget(DataInputStream in) throws IOException {
+  private ConfiguredTargetKey readTarget(DataInputStream in, byte[] record) throws IOException {
     var target = ConfiguredTargetKey.builder().setLabel(readLabel(in));
     if (readBoolean(in)) {
       target.setExecutionPlatformLabel(readLabel(in));
@@ -214,38 +228,26 @@ public final class NativeActionGraphCodec implements DiskBackedProcessableGraph.
       throw new IOException("Final configured target requires a configuration");
     }
     if (hasConfiguration) {
-      target.setConfigurationKey(BuildConfigurationKey.create(readOptions(in)));
+      target.setConfigurationKey(BuildConfigurationKey.create(readOptions(in, record)));
     }
     return target.build();
   }
 
-  private BuildOptions readOptions(DataInputStream in) throws IOException {
+  private BuildOptions readOptions(DataInputStream in, byte[] record) throws IOException {
     String expectedChecksum = readText(in);
     if (!expectedChecksum.matches("[0-9a-f]{64}")) {
       throw new IOException("Invalid native action configuration checksum");
     }
     try {
-      Object decoded = optionsCodec.deserializeMemoized(in.readAllBytes());
-      if (!(decoded instanceof List<?> parts)
-          || parts.size() != 2
-          || !(parts.get(0) instanceof List<?> fragments)
-          || !(parts.get(1) instanceof Map<?, ?> starlark)) {
+      var operation =
+          NativeAnalysisObjectCodecs.operation(
+              optionsRegistry, fileSystem, serializationLimits, /* snapshotValues= */ true);
+      byte[] body = operation.copyInput(record, record.length - in.available());
+      in.skipNBytes(body.length);
+      Object decoded = operation.deserializeMemoized(body);
+      if (!(decoded instanceof BuildOptions options)) {
         throw new IOException("Invalid native action configuration record");
       }
-      BuildOptions.Builder builder = BuildOptions.builder();
-      for (Object fragment : fragments) {
-        if (!(fragment instanceof FragmentOptions nativeOptions)) {
-          throw new IOException("Invalid native option fragment");
-        }
-        builder.addFragmentOptions(nativeOptions);
-      }
-      for (var entry : starlark.entrySet()) {
-        if (!(entry.getKey() instanceof Label label)) {
-          throw new IOException("Invalid native Starlark option label");
-        }
-        builder.addStarlarkOption(label, entry.getValue());
-      }
-      BuildOptions options = builder.build();
       if (!options.checksum().equals(expectedChecksum)) {
         throw new IOException("Native action configuration checksum mismatch");
       }

@@ -16,6 +16,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.StoredEventHandler;
@@ -24,6 +25,7 @@ import com.google.devtools.build.lib.packages.semantics.BuildLanguageOptions;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.DirectoryArtifactTraversalRequest;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.skywalker.NativeActionGraphCodec;
 import com.google.devtools.build.lib.skywalker.NativeArtifactGraphCodec;
 import com.google.devtools.build.lib.skywalker.NativeGraphMetadataCodec;
@@ -88,7 +90,12 @@ public final class NativeRepositoryGraphCodecTest {
             new NativeTraversalGraphCodec(
                 new NativeArtifactGraphCodec(
                     new NativeActionGraphCodec(
-                        new NativeGraphMetadataCodec(fs, runtimeEpoch, LIMIT), fs, LIMIT),
+                        new NativeGraphMetadataCodec(fs, runtimeEpoch, LIMIT),
+                        fs,
+                        List.of(CoreOptions.class),
+                        "ab".repeat(32),
+                        new SerializationLimits(100000, 65536, 128, 65536, 100000, 8L << 20),
+                        LIMIT),
                     fs,
                     LIMIT),
                 LIMIT),
