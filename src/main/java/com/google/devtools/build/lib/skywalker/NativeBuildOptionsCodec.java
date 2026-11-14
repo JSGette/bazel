@@ -80,7 +80,7 @@ import net.starlark.java.eval.Tuple;
  * interners, and regex implementations still require separate ownership accounting.
  */
 public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> {
-  private static final int VERSION = 5;
+  private static final int VERSION = 6;
   private static final int MAX_CLASSES = 64;
   private static final int MAX_FIELDS = 1024;
   private static final Shape STRING = new Shape(String.class, null, null);
@@ -101,10 +101,12 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   /**
-   * Opts into immutable string lists and finite TestConfiguration map shapes in the shared memo.
+   * Opts into immutable string/label lists and finite TestConfiguration map shapes in the shared
+   * memo.
    *
-   * <p>The caller must register the audited shared immutable-list/map, string, enum, Duration and
-   * Double codecs in that same registry. Ordinary mutable collections retain the inline form.
+   * <p>The caller must register the audited shared immutable-list/map, string, label, enum,
+   * Duration and Double codecs in that same registry. Ordinary mutable collections retain the
+   * inline form.
    */
   public NativeBuildOptionsCodec(
       Iterable<Class<? extends FragmentOptions>> classes,
@@ -151,7 +153,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     var schemas = ImmutableList.<FragmentSchema>builder();
     var ids = ImmutableMap.<Class<? extends FragmentOptions>, Integer>builder();
     MessageDigest digest = digest();
-    schemaText(digest, "strict-native-build-options-v5");
+    schemaText(digest, "strict-native-build-options-v6");
     schemaText(digest, "shared-configuration-collections=" + memoizeConfigurationCollections);
     schemaText(digest, runtimeIdentity);
     schemaText(digest, System.getProperty("java.runtime.version", "unknown"));
@@ -201,7 +203,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   public String formatId() {
-    return "strict-native-build-options-v5:" + HexFormat.of().formatHex(schemaDigest);
+    return "strict-native-build-options-v6:" + HexFormat.of().formatHex(schemaDigest);
   }
 
   /** Registers the finite options and identity-sensitive scalar codecs into one operation memo. */
@@ -764,11 +766,11 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         if (!(value instanceof List<?> list)) {
           throw failure("Expected native option list");
         }
-        if (memoizeConfigurationCollections && shape.first().type() == String.class) {
+        if (memoizeConfigurationCollections && sharedListShape(shape)) {
           boolean shared = list instanceof ImmutableList<?>;
           out.writeBoolNoTag(shared);
           if (shared) {
-            validateSharedStrings(list, a);
+            validateSharedList(shape, list, a);
             context.serialize(list, out);
             return;
           }
@@ -956,14 +958,12 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         return path;
       }
       if (type == List.class) {
-        if (memoizeConfigurationCollections
-            && shape.first().type() == String.class
-            && readBoolean(in)) {
+        if (memoizeConfigurationCollections && sharedListShape(shape) && readBoolean(in)) {
           Object value = context.deserialize(in);
           if (!(value instanceof ImmutableList<?> list)) {
-            throw failure("Expected shared immutable native option string list");
+            throw failure("Expected shared immutable native option list");
           }
-          validateSharedStrings(list, a);
+          validateSharedList(shape, list, a);
           return list;
         }
         int count = readCount(in, a);
@@ -1114,14 +1114,36 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
             && shape.second().second().type() == Double.class);
   }
 
-  private void validateSharedStrings(List<?> list, Admission admission)
+  private static boolean sharedListShape(Shape shape) {
+    return shape.type() == List.class
+        && (shape.first().type() == String.class || shape.first().type() == Label.class);
+  }
+
+  /** Checks the declared element type even when a memo alias bypasses the collection codec. */
+  private void validateSharedList(Shape shape, List<?> list, Admission admission)
       throws SerializationException {
     reserveCollection(admission, list.size());
     for (Object item : list) {
-      if (!(item instanceof String text)) {
-        throw failure("Expected nonnull native option string-list element");
+      if (shape.first().type() == String.class) {
+        if (!(item instanceof String text)) {
+          throw failure("Expected nonnull native option string-list element");
+        }
+        validateMemoText(text);
+      } else {
+        if (!(item instanceof Label label) || !label.getRepository().isVisible()) {
+          throw failure("Expected nonnull visible native option label-list element");
+        }
+        // Check the entire canonical spelling without allocating a concatenated string.
+        long bytes =
+            3L
+                + (label.getRepository().isMain() ? 0 : 2)
+                + validateMemoText(label.getRepository().getName())
+                + validateMemoText(label.getPackageName())
+                + validateMemoText(label.getName());
+        if (bytes > maximumTextBytes) {
+          throw failure("Native option label exceeds limit");
+        }
       }
-      validateMemoText(text);
     }
   }
 
@@ -1161,7 +1183,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   /** UTF-8 length and scalar validation without allocating an encoded copy during alias checks. */
-  private void validateMemoText(String text) throws SerializationException {
+  private int validateMemoText(String text) throws SerializationException {
     int bytes = 0;
     for (int i = 0; i < text.length(); i++) {
       char c = text.charAt(i);
@@ -1183,6 +1205,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         throw failure("Native option text exceeds limit");
       }
     }
+    return bytes;
   }
 
   private void writeStarlark(

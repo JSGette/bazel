@@ -156,6 +156,113 @@ public final class JavaConfiguration extends Fragment implements JavaConfigurati
     this.experimentalEnableJspecify = javaOptions.getExperimentalEnableJspecify();
   }
 
+  /** Exact materialized state, including flags hidden by public derived or gated getters. */
+  public record SerializationData(
+      NestedSet<String> commandLineJavacFlags,
+      @Nullable Label javaLauncherLabel,
+      boolean useIjars,
+      boolean useHeaderCompilation,
+      boolean generateJavaDeps,
+      OneVersionEnforcementLevel enforceOneVersion,
+      boolean enforceOneVersionOnJavaTests,
+      JavaClasspathMode javaClasspath,
+      boolean inmemoryJdepsFiles,
+      ImmutableList<String> defaultJvmFlags,
+      StrictDepsMode strictJavaDeps,
+      @Nullable String fixDepsTool,
+      @Nullable Label proguardBinary,
+      NamedLabel bytecodeOptimizer,
+      boolean runLocalJavaOptimizations,
+      @Nullable Label localJavaOptimizationConfiguration,
+      boolean splitBytecodeOptimizationPass,
+      int bytecodeOptimizationPassActions,
+      boolean enforceProguardFileExtension,
+      boolean runAndroidLint,
+      boolean explicitJavaTestDeps,
+      ImmutableList<Label> pluginList,
+      boolean experimentalTurbineAnnotationProcessing,
+      int experimentalTurbineCpuReservation,
+      boolean experimentalTurbineOutputRootRelativePath,
+      boolean experimentalEnableJspecify,
+      boolean disallowJavaImportExports) {
+    public SerializationData {
+      requireNonNull(commandLineJavacFlags);
+      requireNonNull(enforceOneVersion);
+      requireNonNull(javaClasspath);
+      requireNonNull(defaultJvmFlags);
+      requireNonNull(strictJavaDeps);
+      requireNonNull(bytecodeOptimizer);
+      requireNonNull(pluginList);
+    }
+  }
+
+  public SerializationData serializationData() {
+    return new SerializationData(
+        commandLineJavacFlags,
+        javaLauncherLabel,
+        useIjars,
+        useHeaderCompilation,
+        generateJavaDeps,
+        enforceOneVersion,
+        enforceOneVersionOnJavaTests,
+        javaClasspath,
+        inmemoryJdepsFiles,
+        defaultJvmFlags,
+        strictJavaDeps,
+        fixDepsTool,
+        proguardBinary,
+        bytecodeOptimizer,
+        runLocalJavaOptimizations,
+        localJavaOptimizationConfiguration,
+        splitBytecodeOptimizationPass,
+        bytecodeOptimizationPassActions,
+        enforceProguardFileExtension,
+        runAndroidLint,
+        explicitJavaTestDeps,
+        pluginList,
+        experimentalTurbineAnnotationProcessing,
+        experimentalTurbineCpuReservation,
+        experimentalTurbineOutputRootRelativePath,
+        experimentalEnableJspecify,
+        disallowJavaImportExports);
+  }
+
+  private JavaConfiguration(SerializationData value) {
+    this.commandLineJavacFlags = value.commandLineJavacFlags();
+    this.javaLauncherLabel = value.javaLauncherLabel();
+    this.useIjars = value.useIjars();
+    this.useHeaderCompilation = value.useHeaderCompilation();
+    this.generateJavaDeps = value.generateJavaDeps();
+    this.enforceOneVersion = value.enforceOneVersion();
+    this.enforceOneVersionOnJavaTests = value.enforceOneVersionOnJavaTests();
+    this.javaClasspath = value.javaClasspath();
+    this.inmemoryJdepsFiles = value.inmemoryJdepsFiles();
+    this.defaultJvmFlags = value.defaultJvmFlags();
+    this.strictJavaDeps = value.strictJavaDeps();
+    this.fixDepsTool = value.fixDepsTool();
+    this.proguardBinary = value.proguardBinary();
+    this.bytecodeOptimizer = value.bytecodeOptimizer();
+    this.runLocalJavaOptimizations = value.runLocalJavaOptimizations();
+    this.localJavaOptimizationConfiguration = value.localJavaOptimizationConfiguration();
+    this.splitBytecodeOptimizationPass = value.splitBytecodeOptimizationPass();
+    this.bytecodeOptimizationPassActions = value.bytecodeOptimizationPassActions();
+    this.enforceProguardFileExtension = value.enforceProguardFileExtension();
+    this.runAndroidLint = value.runAndroidLint();
+    this.explicitJavaTestDeps = value.explicitJavaTestDeps();
+    this.pluginList = value.pluginList();
+    this.experimentalTurbineAnnotationProcessing = value.experimentalTurbineAnnotationProcessing();
+    this.experimentalTurbineCpuReservation = value.experimentalTurbineCpuReservation();
+    this.experimentalTurbineOutputRootRelativePath =
+        value.experimentalTurbineOutputRootRelativePath();
+    this.experimentalEnableJspecify = value.experimentalEnableJspecify();
+    this.disallowJavaImportExports = value.disallowJavaImportExports();
+  }
+
+  /** Restores audited native fields without tokenizing flags or consulting current options. */
+  public static JavaConfiguration fromSerialization(SerializationData value) {
+    return new JavaConfiguration(requireNonNull(value));
+  }
+
   @Override
   // TODO(bazel-team): this is the command-line passed options, we should remove from Starlark
   // probably.

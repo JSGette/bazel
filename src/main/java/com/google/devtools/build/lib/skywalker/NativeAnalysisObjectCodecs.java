@@ -13,6 +13,7 @@ import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.FragmentFactory.FragmentKey;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelValidator;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -69,7 +70,7 @@ import javax.annotation.Nullable;
  * interners and implementation overhead require separate accounting before enabling a value pager.
  */
 final class NativeAnalysisObjectCodecs {
-  static final String FORMAT = "strict-native-analysis-objects-v4";
+  static final String FORMAT = "strict-native-analysis-objects-v5";
   private static final int MAX_TEXT_BYTES = 65536;
   private static final int MAX_COLLECTION = 65536;
   private static final int MAX_DAG_DEPTH = 256;
@@ -736,7 +737,9 @@ final class NativeAnalysisObjectCodecs {
         || depth > MAX_DAG_DEPTH
         || index < 0
         || (owner == null && index != 0)
-        || (owner != null && !(owner instanceof ConfiguredTargetKey))
+        || (owner != null
+            && !(owner instanceof ConfiguredTargetKey)
+            && !(owner instanceof FragmentKey))
         || children == null) {
       throw invalid("Unsupported nested-set metadata");
     }

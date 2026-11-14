@@ -92,8 +92,8 @@ public final class FragmentFactory {
    * @param buildOptions These BuildOptions should be already-trimmed to maximize cache efficacy
    */
   @AutoCodec
-  record FragmentKey(BuildOptions buildOptions, Class<? extends Fragment> fragmentClass) {
-    FragmentKey {
+  public record FragmentKey(BuildOptions buildOptions, Class<? extends Fragment> fragmentClass) {
+    public FragmentKey {
       requireNonNull(buildOptions, "buildOptions");
       requireNonNull(fragmentClass, "fragmentClass");
     }
