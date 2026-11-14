@@ -71,6 +71,30 @@ public class BuildDriverValue implements SkyValue {
         : wrappedSkyValue;
   }
 
+  /** Exact-generation ownership for result objects that outlive the coordinator's read. */
+  public SkyValueReference.Lease acquireWrappedValueForResult() throws InterruptedException {
+    if (wrappedSkyValue instanceof SkyValueReference reference) {
+      return reference.acquireBlocking();
+    }
+    SkyValue value = wrappedSkyValue;
+    return new SkyValueReference.Lease() {
+      private boolean closed;
+
+      @Override
+      public SkyValue value() {
+        if (closed) {
+          throw new IllegalStateException("Build-driver result lease is closed");
+        }
+        return value;
+      }
+
+      @Override
+      public void close() {
+        closed = true;
+      }
+    };
+  }
+
   public boolean isSkipped() {
     return skipped;
   }

@@ -30,6 +30,50 @@ public final class ValueReadScopeTest {
   private record Value(int number) implements SkyValue {}
 
   @Test
+  public void directOwnedHandoffKeepsItsExactScopeAndRetriesFailedLeaseRetirement()
+      throws Exception {
+    var reference = new Reference();
+    reference.newScopesResident = true;
+    reference.newScopesAutoRetire = true;
+    var lease = reference.acquireBlocking();
+    Scope scope = reference.scopes.getFirst();
+    assertThat(lease.value()).isSameInstanceAs(scope.payload);
+    assertThat(scope.readers.get()).isEqualTo(1);
+    assertThat(scope.closeRequested).isFalse();
+    scope.failLease = true;
+    assertThrows(IllegalStateException.class, lease::close);
+    assertThat(scope.readers.get()).isEqualTo(1);
+    assertThat(scope.retired.isDone()).isFalse();
+    scope.failLease = false;
+    lease.close();
+    assertThat(scope.readers.get()).isEqualTo(0);
+    assertThat(scope.retired.isDone()).isTrue();
+    assertThrows(AssertionError.class, lease::value);
+  }
+
+  @Test
+  public void directOwnedHandoffInterruptionRetiresOnlyItsOwnScope() throws Exception {
+    var reference = new Reference();
+    reference.newScopesResident = true;
+    reference.newScopesAutoRetire = true;
+    try {
+      Thread.currentThread().interrupt();
+      assertThrows(InterruptedException.class, reference::acquireBlocking);
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+      var interrupted = reference.scopes.getFirst();
+      assertThat(interrupted.closeRequested).isTrue();
+      assertThat(interrupted.readers.get()).isEqualTo(0);
+      try (var next = reference.acquireBlocking()) {
+        assertThat(next.value()).isSameInstanceAs(reference.scopes.getLast().payload);
+        assertThat(reference.scopes.getLast()).isNotSameInstanceAs(interrupted);
+        assertThat(reference.scopes.getLast().closeRequested).isFalse();
+      }
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test
   public void compatibilityReadWaitsForItsOwnScopeAndPreservesInterrupt() throws Exception {
     var reference = new Reference();
     var worker = Executors.newSingleThreadExecutor();

@@ -377,10 +377,10 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
   }
 
   /**
-   * Owns top-level package leases through the final command observers, independently of the request
-   * graph node. Actual Targets escape into TargetAndConfiguration and analysis results. Their
-   * leases cannot end when the traversal root is deleted or the graph is reset during command
-   * cleanup.
+   * Owns top-level package and configured-target leases through the final command observers,
+   * independently of the request graph node. Actual Targets, ConfiguredTargets and providers escape
+   * into native analysis results. Their leases cannot end when the traversal root is deleted or the
+   * graph is reset during command cleanup.
    *
    * <p>Acquisition is a synchronous, interruptible post-evaluation handoff. It does not change
    * native SkyFunction hydration. Extensions retaining Targets after command completion remain
@@ -391,6 +391,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
     private final List<SkyValueReference.Lease> leases = new ArrayList<>();
     @Nullable private ImmutableMap<Label, Target> targets;
     private boolean loading;
+    private int resultHandoffs;
     private boolean closing;
     private boolean closed;
     private boolean cleanupInProgress;
@@ -406,6 +407,83 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
       }
       store.close();
       throw new IllegalStateException("Result owner cannot acquire invocation receipts");
+    }
+
+    /**
+     * Retains the exact build-driver generation while final collections own its target/providers.
+     * This deliberately does not claim a bound for those existing eager result collections.
+     */
+    SkyValue acquireResultValue(BuildDriverValue result) throws InterruptedException {
+      return java.util.Objects.requireNonNull(
+          acquireResultValue(result::acquireWrappedValueForResult));
+    }
+
+    /**
+     * Keeps configuration and other graph-backed result values alive with their final consumers.
+     */
+    @Nullable
+    SkyValue acquireResultValue(SkyKey key, WalkableGraph graph) throws InterruptedException {
+      return acquireResultValue(() -> graph.acquireValue(key));
+    }
+
+    @FunctionalInterface
+    private interface ResultAcquisition {
+      @Nullable
+      SkyValueReference.Lease acquire() throws InterruptedException;
+    }
+
+    @Nullable
+    private SkyValue acquireResultValue(ResultAcquisition acquisition) throws InterruptedException {
+      synchronized (this) {
+        if (closing) {
+          throw new IllegalStateException("SkyWalker result targets outlived their command");
+        }
+        resultHandoffs++;
+      }
+      boolean complete = false;
+      Throwable primary = null;
+      try {
+        SkyValueReference.Lease lease = acquisition.acquire();
+        synchronized (this) {
+          // Transfer a raced acquisition before refusing publication, so cleanup can retry it.
+          if (lease != null) {
+            leases.add(lease);
+          }
+          if (closing) {
+            throw new IllegalStateException("SkyWalker result targets outlived their command");
+          }
+        }
+        SkyValue value = lease == null ? null : lease.value();
+        synchronized (this) {
+          if (closing) {
+            throw new IllegalStateException("SkyWalker result targets outlived their command");
+          }
+          complete = true;
+        }
+        return value;
+      } catch (InterruptedException | RuntimeException | Error failure) {
+        primary = failure;
+        throw failure;
+      } finally {
+        boolean retire;
+        synchronized (this) {
+          resultHandoffs--;
+          closing |= !complete;
+          retire = closing;
+        }
+        if (retire) {
+          try {
+            close();
+          } catch (RuntimeException | Error cleanupFailure) {
+            if (primary == null) {
+              throw cleanupFailure;
+            }
+            if (primary != cleanupFailure) {
+              primary.addSuppressed(cleanupFailure);
+            }
+          }
+        }
+      }
     }
 
     private ImmutableMap<Label, Target> load(
@@ -514,7 +592,7 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
         }
         closing = true;
         targets = null;
-        if (loading) {
+        if (loading || resultHandoffs != 0) {
           // The handoff may still be reading a pinned package or acquiring its next pin. Its
           // finally block retires everything after that use ends, including late acquisitions.
           return;
@@ -556,7 +634,8 @@ public final class SkyWalkerRequest implements InvocationControllerKey {
           cleanupInProgress = false;
           // A throwing close cannot prove that a pin was released. Keep only those ambiguous
           // leases for a later idempotent retry, even if receipt storage already retired.
-          closed = !loading && leases.isEmpty() && (store == null || storeClosed);
+          closed =
+              !loading && resultHandoffs == 0 && leases.isEmpty() && (store == null || storeClosed);
         }
       }
       if (failure instanceof RuntimeException e) {

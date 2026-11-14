@@ -54,6 +54,37 @@ public final class BuildDriverValueTest {
       ConfiguredTargetKey.builder().setLabel(Label.parseCanonicalUnchecked("//test:alias")).build();
 
   @Test
+  public void commandResultOwnerKeepsTheExactDriverScopeUntilFinalCleanup() throws Exception {
+    var reference = new ScopedReference();
+    var driver = new BuildDriverValue(value(CANONICAL), reference, false);
+    var restored = value(CANONICAL);
+    reference.restore(restored);
+    try (var owner = new SkyWalkerRequest.ResultTargets()) {
+      assertThat(owner.acquireResultValue(driver)).isSameInstanceAs(restored);
+      assertThat(reference.scopes).isEqualTo(1);
+      assertThat(reference.leaseCloses).isEqualTo(0);
+      assertThat(reference.scopeCloses).isEqualTo(0);
+      owner.close();
+      assertThat(reference.leaseCloses).isEqualTo(1);
+      assertThat(reference.scopeCloses).isEqualTo(1);
+      assertThrows(IllegalStateException.class, () -> owner.acquireResultValue(driver));
+    }
+    assertThat(reference.scopes).isEqualTo(1);
+  }
+
+  @Test
+  public void directDriverResultLeaseRetainsItsValueOnlyUntilClose() throws Exception {
+    var original = value(CANONICAL);
+    var driver = new BuildDriverValue(original, false);
+    var lease = driver.acquireWrappedValueForResult();
+    assertThat(lease.value()).isSameInstanceAs(original);
+    lease.close();
+    lease.close();
+    assertThrows(IllegalStateException.class, lease::value);
+    assertThat(driver.getWrappedSkyValue()).isSameInstanceAs(original);
+  }
+
+  @Test
   public void workerCompletionUsesCanonicalKeyWithoutReadingRetainedValue() {
     var reference = new ScopedReference();
     var driver = new BuildDriverValue(value(CANONICAL), reference, false);

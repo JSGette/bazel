@@ -14,6 +14,7 @@ import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.eventbus.EventBus;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.testing.GcFinalization;
 import com.google.common.util.concurrent.Futures;
@@ -328,7 +329,11 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
             @Subscribe
             public void buildComplete(BuildCompleteEvent event) {
               try {
-                assertRestoredTopLevelDiscard(checkNotNull(reference.get()));
+                StoredConfiguredTarget stored = checkNotNull(reference.get());
+                stored.durable.get(30, TimeUnit.SECONDS);
+                // Final native result consumers still own this exact generation during events.
+                assertThat(stored.readers).isGreaterThan(0);
+                assertThat(stored.tryEvict()).isFalse();
                 discardCalls.incrementAndGet();
               } catch (Exception | AssertionError failure) {
                 discardFailure.compareAndSet(null, failure);
@@ -341,6 +346,17 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
             "Native configured-target discard gate failed", discardFailure.get());
       }
       assertThat(discardCalls.get()).isEqualTo(1);
+      StoredConfiguredTarget stored = checkNotNull(reference.get());
+      assertThat(stored.readers).isEqualTo(0);
+      // The command has retired its result leases. Separately prove that restored aliases still
+      // use the canonical configured-target key for native discard classification.
+      EventBus previousEvents = getSkyframeExecutor().getEventBus();
+      getSkyframeExecutor().setEventBus(new EventBus());
+      try {
+        assertRestoredTopLevelDiscard(stored);
+      } finally {
+        getSkyframeExecutor().setEventBus(previousEvents);
+      }
     } finally {
       getSkyframeExecutor().setConfiguredTargetValueDecoratorForTesting(null);
       getSkyframeExecutor().resetEvaluator();

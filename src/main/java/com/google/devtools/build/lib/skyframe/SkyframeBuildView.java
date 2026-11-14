@@ -922,6 +922,7 @@ public final class SkyframeBuildView {
                 completedKeys,
                 completedTargets,
                 targetsWithConfiguration,
+                skyWalkerRequest == null ? null : skyWalkerRequest.resultTargets(),
                 /* topLevelActionConflictReport= */ null);
 
         return SkyframeAnalysisAndExecutionResult.success(
@@ -995,6 +996,7 @@ public final class SkyframeBuildView {
               buildDriverCTKeys,
               labelTargetMap,
               targetsWithConfiguration,
+              skyWalkerRequest == null ? null : skyWalkerRequest.resultTargets(),
               topLevelActionConflictReport);
 
       return SkyframeAnalysisAndExecutionResult.withErrors(
@@ -1300,6 +1302,7 @@ public final class SkyframeBuildView {
       Set<BuildDriverKey> buildDriverCTKeys,
       ImmutableMap<Label, Target> labelToTargetMap,
       ImmutableList.Builder<TargetAndConfiguration> targetsWithConfiguration,
+      @Nullable SkyWalkerRequest.ResultTargets resultOwner,
       @Nullable TopLevelActionConflictReport topLevelActionConflictReport)
       throws InterruptedException {
     ImmutableSet.Builder<ConfiguredTarget> cts = ImmutableSet.builderWithExpectedSize(expectedSize);
@@ -1312,7 +1315,11 @@ public final class SkyframeBuildView {
       if (value == null) {
         continue;
       }
-      ConfiguredTargetValue ctValue = (ConfiguredTargetValue) value.readWrappedValueForResult();
+      ConfiguredTargetValue ctValue =
+          (ConfiguredTargetValue)
+              (resultOwner == null
+                  ? value.readWrappedValueForResult()
+                  : resultOwner.acquireResultValue(value));
       cts.add(ctValue.getConfiguredTarget());
 
       BuildConfigurationKey configurationKey = ctValue.getConfiguredTarget().getConfigurationKey();
@@ -1320,7 +1327,10 @@ public final class SkyframeBuildView {
           configurationKey == null
               ? null
               : (BuildConfigurationValue)
-                  evaluationResult.getWalkableGraph().getValue(configurationKey);
+                  (resultOwner == null
+                      ? evaluationResult.getWalkableGraph().getValue(configurationKey)
+                      : resultOwner.acquireResultValue(
+                          configurationKey, evaluationResult.getWalkableGraph()));
       targetsWithConfiguration.add(
           new TargetAndConfiguration(
               labelToTargetMap.get(bdCTKey.getActionLookupKey().getLabel()), configuration));

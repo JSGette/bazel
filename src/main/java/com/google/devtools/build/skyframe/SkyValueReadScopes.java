@@ -20,6 +20,56 @@ final class SkyValueReadScopes {
     return reference.usesReadScopes() ? Objects.requireNonNull(reference.openReadScope()) : null;
   }
 
+  static SkyValueReference.Lease acquire(SkyValueReference reference, Object identity)
+      throws InterruptedException {
+    SkyValueReference.ReadScope scope = open(reference);
+    boolean scopeTransferred = false;
+    Throwable failure = null;
+    try {
+      while (true) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException(
+              "Interrupted acquiring retained Skyframe value: " + identity);
+        }
+        SkyValueReference.Lease lease =
+            scope == null ? reference.acquireResident() : scope.acquireResident();
+        if (lease != null) {
+          SkyValueReference.Lease result = scope == null ? lease : own(lease, scope);
+          scopeTransferred = true;
+          if (Thread.interrupted()) {
+            var interrupted =
+                new InterruptedException(
+                    "Interrupted acquiring retained Skyframe value: " + identity);
+            try {
+              result.close();
+            } catch (RuntimeException | Error cleanupFailure) {
+              interrupted.addSuppressed(cleanupFailure);
+            }
+            throw interrupted;
+          }
+          return result;
+        }
+        try {
+          // Interruption must not cancel hydration shared with other readers.
+          (scope == null ? reference.requestResident() : scope.requestResident()).get();
+        } catch (ExecutionException e) {
+          throw new SkyValueReference.UnavailableException(
+              "Cannot restore a retained Skyframe value for " + identity, e.getCause());
+        } catch (CancellationException e) {
+          throw new SkyValueReference.UnavailableException(
+              "Restoring a retained Skyframe value was cancelled for " + identity, e);
+        }
+      }
+    } catch (InterruptedException | RuntimeException | Error e) {
+      failure = e;
+      throw e;
+    } finally {
+      if (scope != null && !scopeTransferred) {
+        close(scope, failure, false);
+      }
+    }
+  }
+
   /**
    * Starts retirement without cancelling its backend-owned work. Successful synchronous reads wait
    * for actual cleanup; failed/interrupted reads and leased handoffs only observe already-terminal

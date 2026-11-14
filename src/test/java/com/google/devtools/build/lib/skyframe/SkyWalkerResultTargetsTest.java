@@ -45,6 +45,135 @@ public final class SkyWalkerResultTargetsTest {
   @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
   @Test
+  public void configurationResultLeaseRetainsExactGraphValueUntilCommandClose() throws Exception {
+    try (var fixture = new Fixture(1)) {
+      fixture.load();
+      var configuration = new TestLease(mock(SkyValue.class));
+      when(fixture.graph.acquireValue(CONFIGURATION)).thenReturn(configuration);
+      assertThat(fixture.owner().acquireResultValue(CONFIGURATION, fixture.graph))
+          .isSameInstanceAs(configuration.value);
+      assertThat(configuration.released).isFalse();
+      fixture.owner().close();
+      assertThat(configuration.releases.get()).isEqualTo(1);
+      assertThat(fixture.leases.getFirst().released).isTrue();
+      assertThat(fixture.owner().isClosed()).isTrue();
+    }
+  }
+
+  @Test
+  public void missingGraphResultPreservesNullableContractAndDoesNotCloseOwner() throws Exception {
+    try (var fixture = new Fixture(1)) {
+      fixture.load();
+      assertThat(fixture.owner().acquireResultValue(CONFIGURATION, fixture.graph)).isNull();
+      assertThat(fixture.owner().isClosing()).isFalse();
+      assertThat(fixture.leases.getFirst().released).isFalse();
+      fixture.owner().close();
+      assertThat(fixture.leases.getFirst().releases.get()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void interruptedGraphResultRetiresPriorPinsAndPreservesCleanupFailure() throws Exception {
+    try (var fixture = new Fixture(1)) {
+      fixture.load();
+      TestLease previous = fixture.leases.getFirst();
+      previous.failuresBeforeRelease = 1;
+      var interruption = new InterruptedException("interrupted configuration hydration");
+      when(fixture.graph.acquireValue(CONFIGURATION)).thenThrow(interruption);
+      assertThat(
+              assertThrows(
+                  InterruptedException.class,
+                  () -> fixture.owner().acquireResultValue(CONFIGURATION, fixture.graph)))
+          .isSameInstanceAs(interruption);
+      assertThat(interruption.getSuppressed()).asList().containsExactly(previous.failure);
+      assertThat(fixture.owner().isClosed()).isFalse();
+      fixture.owner().close();
+      assertThat(previous.releases.get()).isEqualTo(1);
+      assertThat(fixture.owner().isClosed()).isTrue();
+    }
+  }
+
+  @Test
+  public void targetResultLeaseRetiresWithPackagePinsAndSurvivesFailedCleanup() throws Exception {
+    try (var fixture = new Fixture(1)) {
+      fixture.load();
+      var target = new TestLease(mock(SkyValue.class));
+      var driver = mock(BuildDriverValue.class);
+      when(driver.acquireWrappedValueForResult()).thenReturn(target);
+      assertThat(fixture.owner().acquireResultValue(driver)).isSameInstanceAs(target.value);
+      target.failuresBeforeRelease = 1;
+      assertThat(assertThrows(IllegalStateException.class, fixture.owner()::close))
+          .isSameInstanceAs(target.failure);
+      assertThat(fixture.leases.getFirst().released).isTrue();
+      assertThat(target.released).isFalse();
+      assertThat(fixture.owner().isClosed()).isFalse();
+      fixture.owner().close();
+      assertThat(target.releases.get()).isEqualTo(1);
+      assertThat(fixture.owner().isClosed()).isTrue();
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void targetAcquisitionArrivingAfterCommandCloseIsOwnedBeforeRejection() throws Exception {
+    try (var fixture = new Fixture(0);
+        var worker = Executors.newSingleThreadExecutor()) {
+      var target = new TestLease(mock(SkyValue.class));
+      var driver = mock(BuildDriverValue.class);
+      var entered = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      when(driver.acquireWrappedValueForResult())
+          .thenAnswer(
+              invocation -> {
+                assertThat(Thread.holdsLock(fixture.owner())).isFalse();
+                entered.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                return target;
+              });
+      var pending = worker.submit(() -> fixture.owner().acquireResultValue(driver));
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        fixture.owner().close();
+        assertThat(fixture.owner().isClosed()).isFalse();
+        assertThat(fixture.store.isClosedForTesting()).isFalse();
+      } finally {
+        release.countDown();
+      }
+      assertThat(assertThrows(ExecutionException.class, () -> pending.get(10, TimeUnit.SECONDS)))
+          .hasCauseThat()
+          .hasMessageThat()
+          .contains("outlived their command");
+      assertThat(target.releases.get()).isEqualTo(1);
+      assertThat(fixture.owner().isClosed()).isTrue();
+    }
+  }
+
+  @Test
+  public void commandCloseDuringTargetDereferencePreventsPublicationAndPreservesCleanupFailure()
+      throws Exception {
+    try (var fixture = new Fixture(0)) {
+      var target = new TestLease(mock(SkyValue.class));
+      target.failuresBeforeRelease = 1;
+      target.beforeValue =
+          () -> {
+            assertThat(Thread.holdsLock(fixture.owner())).isFalse();
+            fixture.owner().close();
+            assertThat(target.released).isFalse();
+          };
+      var driver = mock(BuildDriverValue.class);
+      when(driver.acquireWrappedValueForResult()).thenReturn(target);
+      var failure =
+          assertThrows(
+              IllegalStateException.class, () -> fixture.owner().acquireResultValue(driver));
+      assertThat(failure).hasMessageThat().contains("outlived their command");
+      assertThat(failure.getSuppressed()).asList().containsExactly(target.failure);
+      assertThat(fixture.owner().isClosed()).isFalse();
+      fixture.owner().close();
+      assertThat(target.releases.get()).isEqualTo(1);
+      assertThat(fixture.owner().isClosed()).isTrue();
+    }
+  }
+
+  @Test
   public void failedPinSurvivesStoreClosureWhileSuccessfulSiblingsRelease() throws Exception {
     try (var fixture = new Fixture(2)) {
       fixture.load();

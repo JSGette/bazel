@@ -101,6 +101,15 @@ public interface SkyValueReference extends SkyValue {
   void graphPublished(SkyKey key, Version version);
 
   /**
+   * Interruptible command-side handoff retaining both the decoded lease and its read scope. The
+   * caller must close the returned lease only after discarding every escaped object reachable from
+   * its value. SkyFunction activations must use asynchronous dependency reads instead.
+   */
+  default Lease acquireBlocking() throws InterruptedException {
+    return SkyValueReadScopes.acquire(this, "direct reference");
+  }
+
+  /**
    * Compatibility path for synchronous graph inspection, outside a SkyFunction activation.
    *
    * <p>The returned immutable object is owned by the caller. The caller's retention is not covered

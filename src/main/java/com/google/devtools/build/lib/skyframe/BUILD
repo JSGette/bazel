@@ -4228,6 +4228,7 @@ java_library(
     runtime_deps = ["@skywalker_sqlite_jdbc//jar"],
     deps = [
         ":build_driver_key",
+        ":build_driver_value",
         ":configured_target_key",
         ":ignored_subdirectories_value",
         ":package_error_function",

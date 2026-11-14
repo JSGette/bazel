@@ -20,8 +20,6 @@ import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.ExecutionException;
 import javax.annotation.Nullable;
 
 /** {@link WalkableGraph} that looks nodes up in a {@link QueryableGraph}. */
@@ -72,51 +70,7 @@ public class DelegatingWalkableGraph implements WalkableGraph {
         public void close() {}
       };
     }
-    SkyValueReference.ReadScope scope = SkyValueReadScopes.open(reference);
-    boolean scopeTransferred = false;
-    Throwable failure = null;
-    try {
-      while (true) {
-        if (Thread.interrupted()) {
-          throw new InterruptedException("Interrupted acquiring retained Skyframe value: " + key);
-        }
-        SkyValueReference.Lease lease =
-            scope == null ? reference.acquireResident() : scope.acquireResident();
-        if (lease != null) {
-          SkyValueReference.Lease result =
-              scope == null ? lease : SkyValueReadScopes.own(lease, scope);
-          scopeTransferred = true;
-          if (Thread.interrupted()) {
-            var interrupted =
-                new InterruptedException("Interrupted acquiring retained Skyframe value: " + key);
-            try {
-              result.close();
-            } catch (RuntimeException | Error cleanupFailure) {
-              interrupted.addSuppressed(cleanupFailure);
-            }
-            throw interrupted;
-          }
-          return result;
-        }
-        try {
-          // Do not cancel this readiness view on interruption: other readers may share the I/O.
-          (scope == null ? reference.requestResident() : scope.requestResident()).get();
-        } catch (ExecutionException e) {
-          throw new SkyValueReference.UnavailableException(
-              "Cannot restore a retained Skyframe value for " + key, e.getCause());
-        } catch (CancellationException e) {
-          throw new SkyValueReference.UnavailableException(
-              "Restoring a retained Skyframe value was cancelled for " + key, e);
-        }
-      }
-    } catch (InterruptedException | RuntimeException | Error e) {
-      failure = e;
-      throw e;
-    } finally {
-      if (scope != null && !scopeTransferred) {
-        SkyValueReadScopes.close(scope, failure, false);
-      }
-    }
+    return SkyValueReadScopes.acquire(reference, key);
   }
 
   @Nullable
