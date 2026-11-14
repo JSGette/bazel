@@ -256,7 +256,12 @@ abstract class AbstractParallelEvaluator {
       }
       switch (dependencyState) {
         case DONE:
-          if (entry.signalDep(childEntry.getVersion(), child)) {
+          boolean ready = evaluatorContext.signalDep(entry, skyKey, childEntry.getVersion(), child);
+          if (evaluatorContext.invocationController(skyKey) != null) {
+            // The invocation owner delivered the signal and its wakeup atomically with retirement.
+            return ready;
+          }
+          if (ready) {
             if (enqueueParentIfReady) {
               evaluatorContext
                   .getVisitor()
@@ -547,6 +552,7 @@ abstract class AbstractParallelEvaluator {
           try {
             evaluatorContext.getProgressReceiver().stateStarting(skyKey, NodeState.COMPUTE);
             value = skyFunction.compute(skyKey, env);
+            env.processInvocationCompletions(nodeEntry, value);
             if (value instanceof SkyValueReference reference
                 && env.getValueFromReference(reference) == null) {
               // Publication enables eviction. Pin the typed result before publishing the graph
@@ -558,6 +564,20 @@ abstract class AbstractParallelEvaluator {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMPUTE);
           }
         } catch (SkyFunctionException builderException) {
+          if (builderException instanceof InvocationDependencyState.Failure
+              && evaluatorContext.hasInvocationController()) {
+            // This invocation cannot recover from ledger/reset failure. In particular, do not wait
+            // for unrelated unfinished children, and do not commit a root they can still signal.
+            // The checked root error is returned only after normal executor abort/quiescence.
+            if (!evaluatorContext.getVisitor().preventNewEvaluations()) {
+              return;
+            }
+            ErrorInfo abort =
+                ErrorInfo.fromException(new ReifiedSkyFunctionException(builderException), false);
+            SkyKey root = evaluatorContext.abortInvocationController(abort);
+            env.reportEventsAndGetEventsToStore(nodeEntry, /* expectDoneDeps= */ false);
+            throw SchedulerException.ofError(abort, root, ImmutableSet.of());
+          }
           // TODO(b/261604460): invalidating the state cache here appears to be load-bearing for
           // error propagation. It ought to be allowed to invalidate it only after the following
           // early return checks pass, but something is misusing the state cache, and moving it
@@ -1031,6 +1051,9 @@ abstract class AbstractParallelEvaluator {
   }
 
   private void resetEntry(SkyKey key, NodeEntry entry) {
+    checkState(
+        !evaluatorContext.hasInvocationController(),
+        "Reset is unsupported during an invocation controller evaluation");
     evaluatorContext.releaseValueLeases(key, evaluatorContext.existingValueLeases(key));
     evaluatorContext
         .getGraphInconsistencyReceiver()
@@ -1234,7 +1257,7 @@ abstract class AbstractParallelEvaluator {
   private MaybeHandleUndoneDepResult maybeHandleUndoneDepForDoneEntry(
       NodeEntry entry, NodeEntry depEntry, DependencyState triState, SkyKey skyKey, SkyKey depKey) {
     if (triState == DependencyState.DONE) {
-      return entry.signalDep(depEntry.getVersion(), depKey)
+      return evaluatorContext.signalDep(entry, skyKey, depEntry.getVersion(), depKey)
           ? MaybeHandleUndoneDepResult.DEP_DONE_SELF_SIGNALLED
           : MaybeHandleUndoneDepResult.DEP_DONE_SELF_NOT_SIGNALLED;
     }

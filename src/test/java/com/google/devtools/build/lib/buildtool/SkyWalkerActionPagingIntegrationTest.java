@@ -638,8 +638,11 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
           }
         });
     buildTarget("//diamond:top");
-    var snapshot =
-        checkNotNull(getSkyframeExecutor().getSkyWalkerActionValuePagerForTesting()).snapshot();
+    var pager = checkNotNull(getSkyframeExecutor().getSkyWalkerActionValuePagerForTesting());
+    // Durability and pressure maintenance are asynchronous and may finish after the build.
+    // Observe an actual eviction before sampling; retain the enclosing liveness timeout.
+    GcFinalization.awaitDone(() -> pager.snapshot().evictions() > 0);
+    var snapshot = pager.snapshot();
     assertThat(snapshot.evictions()).isGreaterThan(0);
     // The packaged regression previously performed 132,337 restorations for nine action pages.
     // This is a generous progress oracle, not a latency or total-memory performance gate.

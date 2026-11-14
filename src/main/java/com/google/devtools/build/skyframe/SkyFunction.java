@@ -438,6 +438,19 @@ public interface SkyFunction {
     void dependOnFuture(ListenableFuture<?> future);
 
     /**
+     * Requests successful completion without exposing a child value to an invocation controller.
+     *
+     * <p>Returns true only after an exact durable invocation receipt and retirement of the
+     * temporary scheduling edge. False requires a restart; it may also mean the bounded window is
+     * full. Only a fresh {@link InvocationControllerKey} root may use this experimental API.
+     * Completed children remain ordinary native graph nodes for their other, semantic parents.
+     */
+    default boolean requestInvocationCompletion(SkyKey child) throws InterruptedException {
+      throw new UnsupportedOperationException(
+          "Invocation completion is unavailable in this environment");
+    }
+
+    /**
      * Resolves a completed value reference, suspending on hydration and pinning a resident value
      * through this computation. Non-native environment implementations retain the synchronous
      * compatibility behavior; forwarding environments should delegate to their underlying owner.

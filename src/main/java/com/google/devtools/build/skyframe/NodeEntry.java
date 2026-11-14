@@ -584,6 +584,16 @@ public interface NodeEntry {
   void removeUnfinishedDeps(Set<SkyKey> unfinishedDeps);
 
   /**
+   * Internal post-compute retirement for a fresh {@link InvocationControllerKey}, after every
+   * listed child successfully completed, durably acknowledged, and delivered its native signal.
+   * Rebuilds the remaining grouped storage and subtracts exactly those delivered signals. Ordinary
+   * semantic dependencies must never use this operation.
+   */
+  default void retireInvocationDependencies(Set<SkyKey> completed) {
+    throw new UnsupportedOperationException("Invocation dependency retirement is unavailable");
+  }
+
+  /**
    * Prepares this node to reset its evaluation from scratch in order to recover from an
    * inconsistency.
    *

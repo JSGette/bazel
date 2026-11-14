@@ -200,6 +200,9 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
   @Override
   @CanIgnoreReturnValue
   public DependencyState addReverseDepAndCheckIfDone(SkyKey reverseDep) {
+    checkState(
+        !(getKey() instanceof InvocationControllerKey) || reverseDep == null,
+        "Invocation controllers cannot have semantic parents");
     if (reverseDep == null && isDone()) {
       return DependencyState.DONE;
     }
@@ -482,6 +485,33 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
       directDeps = newGroupedDeps();
     }
     return (GroupedDeps) directDeps;
+  }
+
+  @Override
+  public synchronized void retireInvocationDependencies(Set<SkyKey> completed) {
+    checkState(getKey() instanceof InvocationControllerKey, "Not an invocation controller");
+    checkState(
+        dirtyBuildingState != null
+            && !dirtyBuildingState.isIncremental()
+            && getResetDirectDeps().isEmpty()
+            && getLifecycleState() == LifecycleState.REBUILDING,
+        "Invocation retirement requires a fresh rebuilding root");
+    GroupedDeps old = getTemporaryDirectDeps();
+    checkState(old.toSet().containsAll(completed), "Retirement of undeclared invocation child");
+    GroupedDeps compacted = newGroupedDeps();
+    for (List<SkyKey> group : old) {
+      ArrayList<SkyKey> remaining = new ArrayList<>();
+      for (SkyKey child : group) {
+        if (!completed.contains(child)) {
+          remaining.add(child);
+        }
+      }
+      if (!remaining.isEmpty()) {
+        compacted.appendGroup(remaining);
+      }
+    }
+    dirtyBuildingState.retireInvocationSignals(completed.size());
+    directDeps = compacted;
   }
 
   @Override

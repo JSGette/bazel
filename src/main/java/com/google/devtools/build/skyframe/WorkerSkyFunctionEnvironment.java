@@ -160,6 +160,11 @@ class WorkerSkyFunctionEnvironment
   }
 
   @Override
+  public boolean requestInvocationCompletion(SkyKey child) throws InterruptedException {
+    return delegate.requestInvocationCompletion(child);
+  }
+
+  @Override
   public void releaseValue(SkyValue value) {
     delegate.releaseValue(value);
   }

@@ -1,0 +1,51 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package com.google.devtools.build.skyframe;
+
+import java.util.UUID;
+
+/**
+ * Experimental, invocation-only controller capability. No production key implements this interface.
+ *
+ * <p>The key must be a fresh, sole, fail-fast evaluation root, must have no semantic parents, and
+ * may request children only with {@link SkyFunction.Environment#requestInvocationCompletion}. It
+ * cannot return a reusable semantic result, recover from rewind/reset, or enrich a child error
+ * during error bubbling. The caller must remove this root after consuming the evaluation result.
+ * Ordinary SkyFunctions and their dependency semantics are unaffected.
+ *
+ * <p>Only pending completion receipts are bounded by this interface. It makes no bound on the
+ * controller's own state, scheduler, child graph, event replay state, or total heap.
+ */
+public interface InvocationControllerKey extends SkyKey {
+  UUID invocationId();
+
+  InvocationDependencyLedger completionLedger();
+
+  int maxPendingCompletions();
+
+  @Override
+  default boolean supportsPartialReevaluation() {
+    return true;
+  }
+
+  @Override
+  default boolean skipsBatchPrefetch() {
+    return true;
+  }
+
+  @Override
+  default boolean valueIsShareable() {
+    return false;
+  }
+}

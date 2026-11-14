@@ -21,6 +21,8 @@ import com.google.common.collect.Iterables;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.concurrent.QuiescingExecutor;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadCompatible;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
@@ -244,7 +246,16 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       // ErrorInfo could only be null if SchedulerException wrapped an InterruptedException, but
       // that should have been propagated.
       ErrorInfo errorInfo = Preconditions.checkNotNull(e.getErrorInfo(), errorKey);
-      bubbleErrorInfo = bubbleErrorUp(errorInfo, errorKey, skyKeys, e.getRdepsToBubbleUpTo());
+      if (evaluatorContext.isInvocationAbort(errorKey, errorInfo)) {
+        // The command root was intentionally left unfinished while its children were interrupted.
+        // Workers are now quiescent. Return a checked root error without fabricating a DONE node.
+        bubbleErrorInfo =
+            ImmutableMap.of(
+                errorKey,
+                ValueWithMetadata.error(errorInfo, NestedSetBuilder.emptySet(Order.STABLE_ORDER)));
+      } else {
+        bubbleErrorInfo = bubbleErrorUp(errorInfo, errorKey, skyKeys, e.getRdepsToBubbleUpTo());
+      }
       if (evaluatorContext.keepGoing(errorKey)) {
         if (errorInfo.isCatastrophic()) {
           catastrophe = true;
@@ -454,7 +465,12 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
       try {
         // This build is only to check if the parent node can give us a better error. We don't
         // care about a return value.
-        skyFunction.compute(parent, env);
+        if (!(parent instanceof InvocationControllerKey)) {
+          // A command controller cannot enrich semantic child errors. Its cursor may have been
+          // evicted, and error bubbling must not perform asynchronous ledger I/O or replay work.
+          // The ordinary native child-error/event propagation below remains authoritative.
+          skyFunction.compute(parent, env);
+        }
         env.throwIfReferenceUnavailable();
         completedRun = true;
       } catch (InterruptedException interruptedException) {
@@ -730,6 +746,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
 
     NodeBatch batch =
         evaluatorContext.getGraph().getBatch(null, Reason.PRE_OR_POST_EVALUATION, skyKeySet);
+    evaluatorContext.registerInvocationController(skyKeySet, batch);
     BitSet doneBeforeEvaluation = new BitSet(skyKeySet.size());
     int index = 0;
     for (SkyKey skyKey : skyKeySet) {
@@ -779,6 +796,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         Profiler.instance().profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation")) {
       return doMutatingEvaluation(skyKeySet, doneBeforeEvaluation);
     } finally {
+      evaluatorContext.closeInvocationController();
       evaluatorContext.releaseAllValueLeases();
       unnecessaryTemporaryStateDropperReceiver.onEvaluationFinished();
     }

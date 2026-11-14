@@ -14,6 +14,8 @@ SKYFRAME_OBJECT_SRCS = [
     "FunctionHermeticity.java",
     "GroupedDeps.java",
     "IntVersion.java",
+    "InvocationControllerKey.java",
+    "InvocationDependencyLedger.java",
     "NotComparableSkyValue.java",
     "SkyframeLookupResult.java",
     "SkyFunction.java",

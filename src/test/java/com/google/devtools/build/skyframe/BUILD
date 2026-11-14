@@ -113,6 +113,13 @@ java_test(
 )
 
 java_test(
+    name = "InvocationDependencyTest",
+    size = "small",
+    test_class = "com.google.devtools.build.skyframe.InvocationDependencyTest",
+    runtime_deps = [":skyframe_tests"],
+)
+
+java_test(
     name = "RetainedGraphInventoryTest",
     size = "small",
     test_class = "com.google.devtools.build.skyframe.RetainedGraphInventoryTest",

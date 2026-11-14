@@ -204,6 +204,12 @@ public abstract class DirtyBuildingState {
     externalDeps++;
   }
 
+  final void retireInvocationSignals(int count) {
+    checkState(state == LifecycleState.REBUILDING && isEvaluating());
+    checkState(count >= 0 && count <= signaledDeps, "Invalid retired signal count: %s", count);
+    signaledDeps -= count;
+  }
+
   /**
    * Returns true if {@code newValue}.equals the value from the last time this node was built.
    * Should only be used by {@link NodeEntry#setValue}.

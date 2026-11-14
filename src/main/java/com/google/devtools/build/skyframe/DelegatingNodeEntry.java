@@ -152,6 +152,11 @@ public abstract class DelegatingNodeEntry implements NodeEntry {
   }
 
   @Override
+  public void retireInvocationDependencies(Set<SkyKey> completed) {
+    getDelegate().retireInvocationDependencies(completed);
+  }
+
+  @Override
   public void resetEvaluationFromScratch() {
     getDelegate().resetEvaluationFromScratch();
   }

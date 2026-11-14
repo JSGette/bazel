@@ -14,6 +14,7 @@
 package com.google.devtools.build.skyframe;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.google.common.base.Supplier;
@@ -69,6 +70,69 @@ class ParallelEvaluatorContext {
   // A key's map is accessed by its serialized compute activations, then by evaluation cleanup
   // only after all evaluator workers have quiesced. Different keys have independent maps.
   private final ConcurrentHashMap<SkyKey, ValueLeaseOwner> valueLeases = new ConcurrentHashMap<>();
+  @Nullable private InvocationDependencyState invocationController;
+  @Nullable private volatile ErrorInfo invocationAbort;
+
+  void registerInvocationController(Set<SkyKey> roots, NodeBatch batch)
+      throws InterruptedException {
+    // An independent eval cannot inherit a completed invocation's capability/reset prohibition.
+    // Prior owners are closed before eval returns; callbacks retain their own inactive owner.
+    invocationController = null;
+    invocationAbort = null;
+    for (SkyKey root : roots) {
+      if (root instanceof InvocationControllerKey controller) {
+        checkState(
+            roots.size() == 1 && batch.get(root) == null,
+            "Invocation controller must be a fresh, sole evaluation root");
+        checkState(
+            !keepGoing(root), "Invocation controllers currently require fail-fast evaluation");
+        checkState(
+            controller.supportsPartialReevaluation()
+                && controller.skipsBatchPrefetch()
+                && !controller.valueIsShareable()
+                && controller.maxPendingCompletions() > 0,
+            "Invalid invocation controller capability");
+        controller.completionLedger().claim(controller.invocationId());
+        invocationController = new InvocationDependencyState(controller, this);
+      }
+    }
+  }
+
+  @Nullable
+  InvocationDependencyState invocationController(SkyKey key) {
+    return invocationController != null && invocationController.key().equals(key)
+        ? invocationController
+        : null;
+  }
+
+  boolean hasInvocationController() {
+    return invocationController != null;
+  }
+
+  SkyKey abortInvocationController(ErrorInfo error) {
+    InvocationDependencyState controller = checkNotNull(invocationController);
+    controller.stopWakeups();
+    invocationAbort = error;
+    return controller.key();
+  }
+
+  boolean isInvocationAbort(SkyKey key, ErrorInfo error) {
+    return invocationController(key) != null && invocationAbort == error;
+  }
+
+  void closeInvocationController() {
+    if (invocationController != null) {
+      invocationController.close();
+      stateCache.invalidate(invocationController.key());
+    }
+  }
+
+  boolean signalDep(NodeEntry entry, SkyKey parent, Version version, SkyKey child) {
+    InvocationDependencyState controller = invocationController(parent);
+    return controller == null
+        ? entry.signalDep(version, child)
+        : controller.signal(entry, version, child);
+  }
 
   /** Identity of one in-flight evaluation generation and its decoded dependency working set. */
   static final class ValueLeaseOwner implements AutoCloseable {
@@ -222,8 +286,9 @@ class ParallelEvaluatorContext {
     NodeBatch batch = graph.getBatch(skyKey, Reason.SIGNAL_DEP, parents);
     for (SkyKey parent : parents) {
       NodeEntry entry = checkNotNull(batch.get(parent), parent);
-      boolean evaluationRequired = entry.signalDep(version, skyKey);
-      if (evaluationRequired || parent.supportsPartialReevaluation()) {
+      boolean evaluationRequired = signalDep(entry, parent, version, skyKey);
+      if (invocationController(parent) == null
+          && (evaluationRequired || parent.supportsPartialReevaluation())) {
         getVisitor().enqueueEvaluation(parent, skyKey, /* alreadyStarted= */ true);
       }
     }
