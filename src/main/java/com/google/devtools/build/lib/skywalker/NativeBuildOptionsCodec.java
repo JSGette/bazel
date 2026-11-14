@@ -70,17 +70,17 @@ import net.starlark.java.eval.Tuple;
  * lookup, dynamic codec, class name loading, or shared-value service participates in restoration.
  * The supplied classes are trusted configuration of this codec, never names from a record. Their
  * OptionDefinitions establish the finite field/enum schema. Unknown value shapes fail explicitly.
- * Register with {@link #registerWith} so native option occurrences, PathFragments, RegexFilters and
- * identity-sensitive sharding strategies share the enclosing operation's memo. Other option fields
- * are restored by their typed value semantics; this codec does not claim general identity
- * preservation for every inner collection or scalar.
+ * Register with {@link #registerWith} so native option occurrences, paths, filters, dotted versions
+ * and identity-sensitive sharding strategies share the enclosing operation's memo. Other fields are
+ * restored by their typed value semantics; this codec does not claim general identity preservation
+ * for every inner collection or scalar.
  *
  * <p>The admission bounds typed-value visits, recursion, collection slots, and explicit allocation
  * requests. They are not a proof of total JVM heap usage: native option construction/normalization,
  * interners, and regex implementations still require separate ownership accounting.
  */
 public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> {
-  private static final int VERSION = 4;
+  private static final int VERSION = 5;
   private static final int MAX_CLASSES = 64;
   private static final int MAX_FIELDS = 1024;
   private static final Shape STRING = new Shape(String.class, null, null);
@@ -151,7 +151,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     var schemas = ImmutableList.<FragmentSchema>builder();
     var ids = ImmutableMap.<Class<? extends FragmentOptions>, Integer>builder();
     MessageDigest digest = digest();
-    schemaText(digest, "strict-native-build-options-v4");
+    schemaText(digest, "strict-native-build-options-v5");
     schemaText(digest, "shared-configuration-collections=" + memoizeConfigurationCollections);
     schemaText(digest, runtimeIdentity);
     schemaText(digest, System.getProperty("java.runtime.version", "unknown"));
@@ -201,7 +201,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   public String formatId() {
-    return "strict-native-build-options-v4:" + HexFormat.of().formatHex(schemaDigest);
+    return "strict-native-build-options-v5:" + HexFormat.of().formatHex(schemaDigest);
   }
 
   /** Registers the finite options and identity-sensitive scalar codecs into one operation memo. */
@@ -210,7 +210,80 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     registry.add(new FragmentOptionsCodec());
     registry.add(new PathFragmentCodec());
     registry.add(new RegexFilterCodec());
+    registry.add(new DottedVersionCodec());
+    registry.add(new DottedVersionOptionCodec());
     registry.add(new TestShardingStrategyCodec());
+  }
+
+  /** Native options and Apple fragments may point at the same exact version occurrence. */
+  private final class DottedVersionCodec implements ObjectCodec<DottedVersion> {
+    @Override
+    public Class<DottedVersion> getEncodedClass() {
+      return DottedVersion.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(SerializationContext context, DottedVersion value, CodedOutputStream out)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      String text = value.toString();
+      checkVersion(text, admission);
+      writeText(out, text, admission);
+    }
+
+    @Override
+    public DottedVersion deserialize(DeserializationContext context, CodedInputStream in)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      String text = readText(in, admission);
+      int components = checkVersion(text, admission);
+      // Native parsing allocates a component for each numeric part and two list containers.
+      // Matcher, string/native implementation overhead remains outside the declared heap scope.
+      admission.reserveObjects(components + 2);
+      admission.reserveBytes(32);
+      try {
+        return DottedVersion.fromString(text);
+      } catch (DottedVersion.InvalidDottedVersionException e) {
+        throw new SerializationException("Invalid dotted version", e);
+      }
+    }
+  }
+
+  private static final class DottedVersionOptionCodec implements ObjectCodec<DottedVersion.Option> {
+    @Override
+    public Class<DottedVersion.Option> getEncodedClass() {
+      return DottedVersion.Option.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(
+        SerializationContext context, DottedVersion.Option value, CodedOutputStream out)
+        throws SerializationException, IOException {
+      requireAdmission(context);
+      context.serialize(value.get(), out);
+    }
+
+    @Override
+    public DottedVersion.Option deserialize(DeserializationContext context, CodedInputStream in)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      Object value = context.deserialize(in);
+      if (!(value instanceof DottedVersion version)) {
+        throw failure("Expected native dotted version memo value");
+      }
+      admission.reserveBytes(24);
+      return DottedVersion.option(version);
+    }
   }
 
   /**
@@ -818,9 +891,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         writeText(out, key.getWorkspaceRelativeMappingPath().getPathString(), a);
       } else if (type == DottedVersion.Option.class) {
         requireClass(value, DottedVersion.Option.class);
-        String text = value.toString();
-        checkVersion(text, a);
-        writeText(out, text, a);
+        context.serialize(value, out);
       } else {
         throw failure("Unsupported native option value shape: " + type.getName());
       }
@@ -1019,13 +1090,11 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         return explicit ? PlatformMappingKey.createExplicitlySet(path) : PlatformMappingKey.DEFAULT;
       }
       if (type == DottedVersion.Option.class) {
-        String text = readText(in, a);
-        checkVersion(text, a);
-        try {
-          return DottedVersion.option(DottedVersion.fromString(text));
-        } catch (DottedVersion.InvalidDottedVersionException e) {
-          throw new SerializationException("Invalid dotted version option", e);
+        Object value = context.deserialize(in);
+        if (!(value instanceof DottedVersion.Option option)) {
+          throw failure("Expected native dotted version option memo value");
         }
+        return option;
       }
       throw failure("Unsupported nonnull native option type: " + type.getName());
     } finally {
@@ -1331,7 +1400,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     a.reserveObjects(expressions * 3);
   }
 
-  private void checkVersion(String text, Admission a) throws SerializationException {
+  private int checkVersion(String text, Admission a) throws SerializationException {
     if (text.length() > maximumTextBytes) {
       throw failure("Dotted version exceeds text limit");
     }
@@ -1342,6 +1411,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
       }
     }
     reserveCollection(a, components);
+    return components;
   }
 
   private int readCount(CodedInputStream in, Admission a)

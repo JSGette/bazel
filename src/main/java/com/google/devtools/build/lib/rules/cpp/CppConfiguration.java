@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.packages.BuiltinRestriction;
 import com.google.devtools.build.lib.starlarkbuildapi.cpp.CppConfigurationApi;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import java.util.Objects;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.StarlarkBuiltin;
 import net.starlark.java.annot.StarlarkMethod;
@@ -274,6 +275,85 @@ public final class CppConfiguration extends Fragment
     this.compilationMode = compilationMode;
     this.collectCodeCoverage = commonOptions.getCollectCodeCoverage();
     this.appleGenerateDsym = cppOptions.getAppleGenerateDsym();
+  }
+
+  /**
+   * Exact observed fields; restoring this snapshot does not rederive state from current options.
+   */
+  public record SerializationData(
+      @Nullable String fdoPath,
+      @Nullable Label fdoOptimizeLabel,
+      @Nullable String csFdoAbsolutePath,
+      @Nullable String propellerOptimizeAbsoluteCCProfile,
+      @Nullable String propellerOptimizeAbsoluteLdProfile,
+      ImmutableList<String> conlyopts,
+      ImmutableList<String> copts,
+      ImmutableList<String> cxxopts,
+      ImmutableList<String> objcopts,
+      ImmutableList<String> linkopts,
+      ImmutableList<String> ltoindexOptions,
+      ImmutableList<String> ltobackendOptions,
+      CppOptions cppOptions,
+      boolean stripBinaries,
+      CompilationMode compilationMode,
+      boolean collectCodeCoverage,
+      boolean appleGenerateDsym) {
+    public SerializationData {
+      Objects.requireNonNull(conlyopts);
+      Objects.requireNonNull(copts);
+      Objects.requireNonNull(cxxopts);
+      Objects.requireNonNull(objcopts);
+      Objects.requireNonNull(linkopts);
+      Objects.requireNonNull(ltoindexOptions);
+      Objects.requireNonNull(ltobackendOptions);
+      Objects.requireNonNull(cppOptions);
+      Objects.requireNonNull(compilationMode);
+    }
+  }
+
+  public SerializationData serializationData() {
+    return new SerializationData(
+        fdoPath,
+        fdoOptimizeLabel,
+        csFdoAbsolutePath,
+        propellerOptimizeAbsoluteCCProfile,
+        propellerOptimizeAbsoluteLdProfile,
+        conlyopts,
+        copts,
+        cxxopts,
+        objcopts,
+        linkopts,
+        ltoindexOptions,
+        ltobackendOptions,
+        cppOptions,
+        stripBinaries,
+        compilationMode,
+        collectCodeCoverage,
+        appleGenerateDsym);
+  }
+
+  private CppConfiguration(SerializationData value) {
+    this.fdoPath = value.fdoPath();
+    this.fdoOptimizeLabel = value.fdoOptimizeLabel();
+    this.csFdoAbsolutePath = value.csFdoAbsolutePath();
+    this.propellerOptimizeAbsoluteCCProfile = value.propellerOptimizeAbsoluteCCProfile();
+    this.propellerOptimizeAbsoluteLdProfile = value.propellerOptimizeAbsoluteLdProfile();
+    this.conlyopts = value.conlyopts();
+    this.copts = value.copts();
+    this.cxxopts = value.cxxopts();
+    this.objcopts = value.objcopts();
+    this.linkopts = value.linkopts();
+    this.ltoindexOptions = value.ltoindexOptions();
+    this.ltobackendOptions = value.ltobackendOptions();
+    this.cppOptions = value.cppOptions();
+    this.stripBinaries = value.stripBinaries();
+    this.compilationMode = value.compilationMode();
+    this.collectCodeCoverage = value.collectCodeCoverage();
+    this.appleGenerateDsym = value.appleGenerateDsym();
+  }
+
+  public static CppConfiguration fromSerialization(SerializationData value) {
+    return new CppConfiguration(Objects.requireNonNull(value));
   }
 
   private record FdoPathData(PathFragment fdoPath, Label fdoProfileLabel) {

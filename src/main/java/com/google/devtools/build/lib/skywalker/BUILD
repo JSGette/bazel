@@ -11,6 +11,37 @@ filegroup(
 )
 
 java_library(
+    name = "native_apple_configuration_codec",
+    srcs = ["NativeAppleConfigurationCodec.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/rules/apple",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/net/starlark/java/eval",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
+    name = "native_cpp_configuration_codec",
+    srcs = ["NativeCppConfigurationCodec.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:compilation_mode",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/rules/cpp",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//third_party/java/guava:collect",
+        "//third_party/java/jsr305_annotations",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_android_configuration_codec",
     srcs = ["NativeAndroidConfigurationCodec.java"],
     deps = [

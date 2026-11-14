@@ -101,6 +101,71 @@ public class AppleConfiguration extends Fragment implements AppleConfigurationAp
     this.disableAppleFragment = options.getDisableAppleFragment();
   }
 
+  /** Exact materialized fields; does not consult CPU defaults or reread current options. */
+  private AppleConfiguration(
+      String applePlatformType,
+      Label xcodeConfigLabel,
+      AppleCommandLineOptions options,
+      AppleCpus appleCpus,
+      @Nullable String xcodeVersionFlag,
+      @Nullable DottedVersion iosMinimumOsFlag,
+      @Nullable DottedVersion macosMinimumOsFlag,
+      @Nullable DottedVersion tvosMinimumOsFlag,
+      @Nullable DottedVersion watchosMinimumOsFlag,
+      boolean preferMutualXcode,
+      boolean includeXcodeExecRequirements,
+      boolean disableAppleFragment) {
+    this.applePlatformType = applePlatformType;
+    this.xcodeConfigLabel = xcodeConfigLabel;
+    this.options = options;
+    this.appleCpus = appleCpus;
+    this.xcodeVersionFlag = xcodeVersionFlag;
+    this.iosMinimumOsFlag = iosMinimumOsFlag;
+    this.macosMinimumOsFlag = macosMinimumOsFlag;
+    this.tvosMinimumOsFlag = tvosMinimumOsFlag;
+    this.watchosMinimumOsFlag = watchosMinimumOsFlag;
+    this.preferMutualXcode = preferMutualXcode;
+    this.includeXcodeExecRequirements = includeXcodeExecRequirements;
+    this.disableAppleFragment = disableAppleFragment;
+  }
+
+  /** Restores an audited native snapshot while preserving all supplied occurrences. */
+  public static AppleConfiguration fromSerialization(
+      String applePlatformType,
+      Label xcodeConfigLabel,
+      AppleCommandLineOptions options,
+      AppleCpus appleCpus,
+      @Nullable String xcodeVersionFlag,
+      @Nullable DottedVersion iosMinimumOsFlag,
+      @Nullable DottedVersion macosMinimumOsFlag,
+      @Nullable DottedVersion tvosMinimumOsFlag,
+      @Nullable DottedVersion watchosMinimumOsFlag,
+      boolean preferMutualXcode,
+      boolean includeXcodeExecRequirements,
+      boolean disableAppleFragment) {
+    return new AppleConfiguration(
+        applePlatformType,
+        xcodeConfigLabel,
+        options,
+        appleCpus,
+        xcodeVersionFlag,
+        iosMinimumOsFlag,
+        macosMinimumOsFlag,
+        tvosMinimumOsFlag,
+        watchosMinimumOsFlag,
+        preferMutualXcode,
+        includeXcodeExecRequirements,
+        disableAppleFragment);
+  }
+
+  public AppleCpus appleCpusForSerialization() {
+    return appleCpus;
+  }
+
+  public boolean disableAppleFragmentForSerialization() {
+    return disableAppleFragment;
+  }
+
   /** A class that contains information pertaining to Apple CPUs. */
   @AutoValue
   public abstract static class AppleCpus {
@@ -132,17 +197,34 @@ public class AppleConfiguration extends Fragment implements AppleConfigurationAp
           appleSplitCpu, iosMultiCpus, visionosCpus, watchosCpus, tvosCpus, macosCpus);
     }
 
-    abstract String appleSplitCpu();
+    /** Restores the observed CPU lists, without computing host-dependent fallback values. */
+    public static AppleCpus fromSerialization(
+        String appleSplitCpu,
+        ImmutableList<String> iosMultiCpus,
+        ImmutableList<String> visionosCpus,
+        ImmutableList<String> watchosCpus,
+        ImmutableList<String> tvosCpus,
+        ImmutableList<String> macosCpus) {
+      return new AutoValue_AppleConfiguration_AppleCpus(
+          appleSplitCpu, iosMultiCpus, visionosCpus, watchosCpus, tvosCpus, macosCpus);
+    }
 
-    abstract ImmutableList<String> iosMultiCpus();
+    /** The finite native implementation admitted by the local codec. */
+    public final boolean hasNativeImplementationForSerialization() {
+      return getClass() == AutoValue_AppleConfiguration_AppleCpus.class;
+    }
 
-    abstract ImmutableList<String> visionosCpus();
+    public abstract String appleSplitCpu();
 
-    abstract ImmutableList<String> watchosCpus();
+    public abstract ImmutableList<String> iosMultiCpus();
 
-    abstract ImmutableList<String> tvosCpus();
+    public abstract ImmutableList<String> visionosCpus();
 
-    abstract ImmutableList<String> macosCpus();
+    public abstract ImmutableList<String> watchosCpus();
+
+    public abstract ImmutableList<String> tvosCpus();
+
+    public abstract ImmutableList<String> macosCpus();
   }
 
   @Override

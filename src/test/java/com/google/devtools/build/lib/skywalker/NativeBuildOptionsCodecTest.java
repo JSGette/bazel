@@ -212,11 +212,11 @@ public final class NativeBuildOptionsCodecTest {
     byte[] bytes = encode(codec, source);
     var in = CodedInputStream.newInstance(bytes);
     in.readUInt32(); // Explicit registry codec tag.
-    assertThat(in.readUInt32()).isEqualTo(4); // Native options wire version.
+    assertThat(in.readUInt32()).isEqualTo(5); // Native options wire version.
     in.skipRawBytes(32); // Runtime-bound schema digest.
     assertThat(in.readUInt32()).isEqualTo(1); // One fragment.
     in.readUInt32(); // Explicit shared FragmentOptions codec tag.
-    assertThat(in.readUInt32()).isEqualTo(4); // Leaf also carries its finite schema identity.
+    assertThat(in.readUInt32()).isEqualTo(5); // Leaf also carries its finite schema identity.
     in.skipRawBytes(32);
     assertThat(in.readUInt32()).isEqualTo(0); // Its finite schema id.
     assertThat(in.readUInt32()).isEqualTo(1); // One field.
