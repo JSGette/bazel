@@ -1966,6 +1966,15 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       }
     }
     ImmutableSet<PackageIdentifier> topLevelPackages = packageSetBuilder.build();
+    // This index lives only for this already-eager discard pass. Restored targets can be different
+    // Java objects with the same native identity. Use the returned target's complete lookup key,
+    // which also preserves canonical-value sharing across transition delegation nodes.
+    ImmutableSet<ConfiguredTargetKey> topLevelTargetKeys =
+        discardType.discardsAnalysis()
+            ? topLevelTargets.stream()
+                .map(ConfiguredTargetKey::fromConfiguredTarget)
+                .collect(toImmutableSet())
+            : ImmutableSet.of();
     lastAnalysisDiscarded = true;
     InMemoryGraph graph = memoizingEvaluator.getInMemoryGraph();
     boolean trackIncrementalState = tracksStateForIncrementality();
@@ -1988,7 +1997,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                     e,
                     discardType,
                     topLevelPackages,
-                    topLevelTargets,
+                    topLevelTargetKeys,
                     topLevelAspects,
                     trackIncrementalState,
                     remoteAnalysisCachingEnabled);
@@ -2023,7 +2032,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       InMemoryNodeEntry entry,
       DiscardType discardType,
       ImmutableSet<PackageIdentifier> topLevelPackages,
-      Collection<ConfiguredTarget> topLevelTargets,
+      ImmutableSet<ConfiguredTargetKey> topLevelTargetKeys,
       ImmutableSet<AspectKey> topLevelAspects,
       boolean trackIncrementalState,
       boolean remoteAnalysisCachingEnabled) {
@@ -2048,7 +2057,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         if (configuredTarget == null) {
           return false; // It was already cleared.
         }
-        boolean topLevel = topLevelTargets.contains(configuredTarget);
+        boolean topLevel =
+            topLevelTargetKeys.contains(ConfiguredTargetKey.fromConfiguredTarget(configuredTarget));
         if (!topLevel
             && !trackIncrementalState
             && !remoteAnalysisCachingEnabled

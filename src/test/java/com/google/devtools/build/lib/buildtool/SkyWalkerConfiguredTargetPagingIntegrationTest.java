@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.analysis.PlatformOptions;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
+import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
@@ -269,6 +270,142 @@ public final class SkyWalkerConfiguredTargetPagingIntegrationTest extends BuildI
       serializationExecutor.shutdownNow();
       assertThat(serializationExecutor.awaitTermination(Duration.ofSeconds(30))).isTrue();
     }
+  }
+
+  @Test(timeout = 180000)
+  public void restoredTopLevelTargetAndItsDelegationAliasesSurviveNativeDiscard() throws Exception {
+    addOptions(
+        "--experimental_skywalker",
+        "--experimental_skywalker_target_window=1",
+        "--noenforce_project_configs",
+        "--trim_test_configuration",
+        "--experimental_retain_test_configuration_across_testonly",
+        "--spawn_strategy=standalone",
+        "--genrule_strategy=standalone");
+    writeFixture();
+    ExecutorService io = Executors.newSingleThreadExecutor();
+    var serializationExecutor = new SafeExecutorOwner(Executors.newFixedThreadPool(2));
+    var compression = new CompressionServiceImpl();
+    var reference = new AtomicReference<StoredConfiguredTarget>();
+    var store =
+        SqliteCompletionStore.open(
+            java.nio.file.Path.of(
+                getOutputBase().getRelative("configured-target-discard.sqlite").getPathString()),
+            8L << 20,
+            512);
+    try {
+      getSkyframeExecutor()
+          .setConfiguredTargetValueDecoratorForTesting(
+              (key, value) -> {
+                if (!key.getLabel().equals(FILES)) {
+                  return value;
+                }
+                try {
+                  assertThat(key).isEqualTo(value.getConfiguredTarget().getLookupKey());
+                  assertThat(reference.get()).isNull();
+                  var stored =
+                      new StoredConfiguredTarget(
+                          (RuleConfiguredTargetValue) value,
+                          staticCodecs(key),
+                          store,
+                          io,
+                          serializationExecutor,
+                          compression);
+                  reference.set(stored);
+                  stored.publishAsync();
+                  return stored;
+                } catch (Exception error) {
+                  throw new AssertionError("Cannot publish filegroup discard fixture", error);
+                }
+              });
+      var discardFailure = new AtomicReference<Throwable>();
+      var discardCalls = new AtomicInteger();
+      runtimeWrapper.registerSubscriber(
+          new Object() {
+            @Subscribe
+            public void buildComplete(BuildCompleteEvent event) {
+              try {
+                assertRestoredTopLevelDiscard(checkNotNull(reference.get()));
+                discardCalls.incrementAndGet();
+              } catch (Exception | AssertionError failure) {
+                discardFailure.compareAndSet(null, failure);
+              }
+            }
+          });
+      assertThat(buildTarget(FILES.toString(), EARLY).getSuccess()).isTrue();
+      if (discardFailure.get() != null) {
+        throw new AssertionError(
+            "Native configured-target discard gate failed", discardFailure.get());
+      }
+      assertThat(discardCalls.get()).isEqualTo(1);
+    } finally {
+      getSkyframeExecutor().setConfiguredTargetValueDecoratorForTesting(null);
+      getSkyframeExecutor().resetEvaluator();
+      io.shutdown();
+      assertThat(Uninterruptibles.awaitTerminationUninterruptibly(io, 30, TimeUnit.SECONDS))
+          .isTrue();
+      if (reference.get() != null) {
+        reference.get().close();
+      }
+      store.close();
+      serializationExecutor.shutdownNow();
+      assertThat(serializationExecutor.awaitTermination(Duration.ofSeconds(30))).isTrue();
+    }
+  }
+
+  private void assertRestoredTopLevelDiscard(StoredConfiguredTarget stored) throws Exception {
+    stored.durable.get(30, TimeUnit.SECONDS);
+    RuleConfiguredTarget originalTarget;
+    try (var lease = checkNotNull(stored.acquireResident())) {
+      originalTarget = ((RuleConfiguredTargetValue) lease.value()).getConfiguredTarget();
+    }
+    var graph = getSkyframeExecutor().getEvaluator().getInMemoryGraph();
+    var aliases =
+        graph.getAllNodeEntries().stream()
+            .filter(InMemoryNodeEntry::isDone)
+            .filter(
+                entry ->
+                    entry.getKey() instanceof ConfiguredTargetKey key
+                        && key.getLabel().equals(FILES))
+            .toList();
+    assertThat(aliases.size()).isGreaterThan(1);
+    assertThat(aliases.stream().map(InMemoryNodeEntry::getKey).toList())
+        .contains(stored.canonicalKey);
+    var dependency =
+        (ConfiguredTargetValue)
+            graph.getAllNodeEntries().stream()
+                .filter(InMemoryNodeEntry::isDone)
+                .filter(
+                    entry ->
+                        entry.getKey() instanceof ConfiguredTargetKey key
+                            && key.getLabel().toString().equals(EARLY))
+                .findFirst()
+                .orElseThrow()
+                .getValue();
+    assertThat(dependency.isCleared()).isFalse();
+    assertThat(stored.tryEvict()).isTrue();
+    // Native result consumers retain the original target identity while the page may hydrate a
+    // different object. This gate concerns discard classification, not complete caller retention.
+    stored.requestResident().get(30, TimeUnit.SECONDS);
+    try (var lease = checkNotNull(stored.acquireResident())) {
+      var restored = (RuleConfiguredTargetValue) lease.value();
+      var restoredTarget = restored.getConfiguredTarget();
+      assertThat(restoredTarget).isNotSameInstanceAs(originalTarget);
+      assertThat(restoredTarget.getLookupKey()).isEqualTo(originalTarget.getLookupKey());
+      assertThat(restored.getTransitivePackages()).isNotNull();
+      getSkyframeExecutor().clearAnalysisCache(ImmutableSet.of(originalTarget), ImmutableSet.of());
+      assertThat(restored.getConfiguredTarget()).isSameInstanceAs(restoredTarget);
+      assertThat(restored.getTransitivePackages()).isNull();
+      assertThat(restored.isCleared()).isFalse();
+      assertThat(dependency.isCleared()).isTrue();
+      for (var alias : aliases) {
+        var value = (ConfiguredTargetValue) alias.getValue();
+        assertThat(value.getConfiguredTarget()).isSameInstanceAs(restoredTarget);
+        assertThat(value.getTransitivePackages()).isNull();
+      }
+    }
+    assertThat(stored.hydrations.get()).isEqualTo(1);
+    java.lang.ref.Reference.reachabilityFence(originalTarget);
   }
 
   private record NodeObservation(
