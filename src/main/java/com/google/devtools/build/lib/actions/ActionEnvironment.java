@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Interner;
+import com.google.common.collect.Ordering;
 import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.concurrent.BlazeInterners;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
@@ -128,6 +129,81 @@ public abstract class ActionEnvironment {
   }
 
   private ActionEnvironment() {}
+
+  /** Native representation tags for explicit local serialization, without flattening overlays. */
+  public enum SerializationKind {
+    EMPTY,
+    SIMPLE,
+    COMPOUND
+  }
+
+  /** Identifies only native immutable implementations; future shapes need an explicit codec. */
+  public final SerializationKind serializationKind() {
+    if (this == EMPTY) {
+      return SerializationKind.EMPTY;
+    }
+    if (this instanceof SimpleActionEnvironment) {
+      return SerializationKind.SIMPLE;
+    }
+    if (this instanceof CompoundActionEnvironment) {
+      return SerializationKind.COMPOUND;
+    }
+    throw new IllegalArgumentException("Unsupported action environment implementation");
+  }
+
+  /** Returns a compound environment's exact base; does not resolve or copy any variables. */
+  public final ActionEnvironment serializationBase() {
+    if (this instanceof CompoundActionEnvironment compound) {
+      return compound.base;
+    }
+    throw new IllegalStateException("Only a compound action environment has a base");
+  }
+
+  /** Returns the exact fixed map at this layer, without merging a compound environment's base. */
+  public final ImmutableMap<String, String> serializationFixedVariables() {
+    if (this instanceof CompoundActionEnvironment compound) {
+      return compound.fixedVars;
+    }
+    if (this instanceof SimpleActionEnvironment simple) {
+      return simple.fixedEnv;
+    }
+    if (this == EMPTY) {
+      return ImmutableMap.of();
+    }
+    throw new IllegalArgumentException("Unsupported action environment implementation");
+  }
+
+  /**
+   * Restores an already validated simple representation without consulting the process interner.
+   * The caller's operation memo owns sharing of these exact immutable fields.
+   */
+  public static ActionEnvironment fromSerialization(
+      ImmutableMap<String, String> fixedEnv,
+      ImmutableSet<String> inheritedEnv,
+      ImmutableSortedSet<String> unsetEnv) {
+    checkNotNull(fixedEnv);
+    checkNotNull(inheritedEnv);
+    checkNotNull(unsetEnv);
+    if (!unsetEnv.comparator().equals(Ordering.natural())) {
+      throw new IllegalArgumentException(
+          "Action environment unset variables must use natural order");
+    }
+    if (fixedEnv.isEmpty() && inheritedEnv.isEmpty() && unsetEnv.isEmpty()) {
+      return EMPTY;
+    }
+    return new SimpleActionEnvironment(fixedEnv, inheritedEnv, unsetEnv);
+  }
+
+  /** Restores a native overlay without flattening, normalizing, or process-wide interning. */
+  public static ActionEnvironment compoundFromSerialization(
+      ActionEnvironment base, ImmutableMap<String, String> fixedVars) {
+    checkNotNull(base);
+    checkNotNull(fixedVars);
+    if (base == EMPTY || fixedVars.isEmpty()) {
+      throw new IllegalArgumentException("Noncanonical compound action environment");
+    }
+    return new CompoundActionEnvironment(base, fixedVars);
+  }
 
   /**
    * Returns the 'fixed' part of the environment, i.e., those environment variables that are set to

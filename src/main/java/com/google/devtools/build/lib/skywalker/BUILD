@@ -11,6 +11,17 @@ filegroup(
 )
 
 java_library(
+    name = "native_action_environment_codec",
+    srcs = ["NativeActionEnvironmentCodec.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions:action_environment",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_analysis_object_codecs",
     srcs = ["NativeAnalysisObjectCodecs.java"],
     deps = [

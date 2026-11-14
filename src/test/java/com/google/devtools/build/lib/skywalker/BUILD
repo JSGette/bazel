@@ -6,6 +6,27 @@ package(
 )
 
 java_test(
+    name = "NativeActionEnvironmentCodecTest",
+    srcs = ["NativeActionEnvironmentCodecTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions:action_environment",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:core_options",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_action_environment_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:native_build_options_codec",
+        "//src/main/java/com/google/devtools/build/lib/util",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:testing",
+        "//third_party/java/junit",
+        "//third_party/java/protobuf",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "NativeAnalysisObjectCodecsTest",
     srcs = ["NativeAnalysisObjectCodecsTest.java"],
     deps = [
