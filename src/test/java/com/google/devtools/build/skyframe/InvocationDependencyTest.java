@@ -370,6 +370,238 @@ public final class InvocationDependencyTest {
   }
 
   @Test
+  public void mixedControllerRetainsSemanticDependencyAcrossCompletionRetirement(
+      @TestParameter boolean cachedSemantic) throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey semantic = GraphTester.skyKey("semantic-configuration");
+      tester.getOrCreate(semantic).setConstantValue(new StringValue("configuration"));
+      if (cachedSemantic) {
+        assertThat(evaluate(semantic, evaluator(EvaluationProgressReceiver.NULL)).hasError())
+            .isFalse();
+      }
+      MixedController key = new MixedController(ledger.id, ledger, 2, semantic);
+      AtomicInteger computes = new AtomicInteger();
+      List<SkyKey> children = children(64, computes);
+      AtomicInteger maximumEdges = new AtomicInteger();
+      controller(
+          key,
+          children,
+          env -> {
+            maximumEdges.accumulateAndGet(env.getTemporaryDirectDeps().numElements(), Math::max);
+            SkyValue value = env.getValuesAndExceptions(List.of(semantic)).get(semantic);
+            if (value != null) {
+              assertThat(value).isEqualTo(new StringValue("configuration"));
+              assertThat(env.getLookupHandleForPreviouslyRequestedDeps().get(semantic))
+                  .isSameInstanceAs(value);
+              assertThat(
+                      env.getLookupHandleForPreviouslyRequestedDeps()
+                          .queryDep(
+                              semantic,
+                              (unused, result) -> assertThat(result).isSameInstanceAs(value)))
+                  .isTrue();
+            }
+          });
+      ParallelEvaluator evaluator = evaluator(EvaluationProgressReceiver.NULL);
+
+      assertThat(evaluate(key, evaluator).hasError()).isFalse();
+
+      assertThat(computes.get()).isEqualTo(64);
+      assertThat(ledger.records.get()).isEqualTo(64);
+      assertThat(ledger.contains(semantic).get()).isFalse();
+      assertThat(maximumEdges.get()).isAtMost(3);
+      assertThat(entry(key).getDirectDeps()).containsExactly(semantic);
+      assertThat(entry(semantic).getReverseDepsForDoneEntry()).containsExactly(key);
+      for (SkyKey child : children) {
+        assertThat(entry(child).getReverseDepsForDoneEntry()).doesNotContain(key);
+      }
+    }
+  }
+
+  @Test
+  public void mixedControllerHydratesAndPinsOrdinaryDependency() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey semantic = GraphTester.skyKey("cold-semantic-package");
+      SkyKey completion = GraphTester.skyKey("completion-unblocks-hydration");
+      MixedController key = new MixedController(ledger.id, ledger, 1, semantic);
+      SettableFuture<Void> hydrated = SettableFuture.create();
+      AtomicInteger acquires = new AtomicInteger();
+      AtomicInteger closes = new AtomicInteger();
+      StringValue payload = new StringValue("restored package");
+      SkyValueReference reference =
+          new SkyValueReference() {
+            @Override
+            public Lease acquireResident() {
+              if (!hydrated.isDone()) {
+                return null;
+              }
+              acquires.incrementAndGet();
+              return new Lease() {
+                private boolean closed;
+
+                @Override
+                public SkyValue value() {
+                  return payload;
+                }
+
+                @Override
+                public void close() {
+                  if (!closed) {
+                    closed = true;
+                    closes.incrementAndGet();
+                  }
+                }
+              };
+            }
+
+            @Override
+            public ListenableFuture<Void> requestResident() {
+              return Futures.nonCancellationPropagating(hydrated);
+            }
+
+            @Override
+            public void graphPublished(SkyKey publishedKey, Version publishedVersion) {}
+          };
+      install(semantic, reference);
+      tester.getOrCreate(completion).setConstantValue(new StringValue("action done"));
+      ledger.onRecord = unused -> hydrated.set(null);
+      controller(
+          key,
+          List.of(completion),
+          env -> {
+            SkyValue value = env.getValue(semantic);
+            if (value != null) {
+              assertThat(value).isSameInstanceAs(payload);
+              assertThat(env.getDependencyValueReference(semantic, value))
+                  .isSameInstanceAs(reference);
+            }
+          });
+
+      assertThat(evaluate(key, evaluator(EvaluationProgressReceiver.NULL)).hasError()).isFalse();
+
+      assertThat(acquires.get()).isEqualTo(1);
+      assertThat(closes.get()).isEqualTo(1);
+      assertThat(ledger.records.get()).isEqualTo(1);
+      assertThat(entry(key).getDirectDeps()).containsExactly(semantic);
+    }
+  }
+
+  @Test
+  public void semanticDependencyCannotBeRetiredOrAcknowledged() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey semantic = GraphTester.skyKey("retained-semantic");
+      MixedController key = new MixedController(ledger.id, ledger, 1, semantic);
+      tester.getOrCreate(semantic).setConstantValue(new StringValue("metadata"));
+      tester
+          .getOrCreate(key)
+          .setBuilder(
+              (unused, env) -> {
+                if (env.getValue(semantic) == null) {
+                  return null;
+                }
+                assertThrows(
+                    IllegalStateException.class, () -> env.requestInvocationCompletion(semantic));
+                assertThrows(
+                    IllegalStateException.class,
+                    () -> entry(key).retireInvocationDependencies(java.util.Set.of(semantic)));
+                return new StringValue("complete");
+              });
+
+      assertThat(evaluate(key, evaluator(EvaluationProgressReceiver.NULL)).hasError()).isFalse();
+      assertThat(entry(key).getDirectDeps()).containsExactly(semantic);
+      assertThat(ledger.records.get()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void ordinaryDependencyFailurePreservesRootCauseInMixedController() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey semantic = GraphTester.skyKey("failed-semantic");
+      MixedController key = new MixedController(ledger.id, ledger, 1, semantic);
+      tester
+          .getOrCreate(semantic)
+          .setBuilder(
+              (unused, env) -> {
+                throw new TestFailure("package failure");
+              });
+      controller(key, children(1, new AtomicInteger()), env -> env.getValue(semantic));
+
+      EvaluationResult<SkyValue> result = evaluate(key, evaluator(EvaluationProgressReceiver.NULL));
+
+      assertThat(result.hasError()).isTrue();
+      assertThat(result.getError(key).getException()).hasMessageThat().contains("package failure");
+      assertThat(ledger.contains(semantic).get()).isFalse();
+    }
+  }
+
+  @Test
+  public void mixedControllerMayRetryAfterReturningBeforeOrdinarySignal() throws Exception {
+    try (FileLedger ledger = ledger()) {
+      SkyKey semantic = GraphTester.skyKey("delayed-semantic-signal");
+      SkyKey completion = GraphTester.skyKey("completion-with-earlier-signal");
+      MixedController key = new MixedController(ledger.id, ledger, 1, semantic);
+      CountDownLatch published = new CountDownLatch(1);
+      CountDownLatch releaseSignal = new CountDownLatch(1);
+      CountDownLatch returnedWithoutSignal = new CountDownLatch(1);
+      AtomicInteger successfulReturns = new AtomicInteger();
+      tester.getOrCreate(semantic).setConstantValue(new StringValue("semantic value"));
+      tester.getOrCreate(completion).setConstantValue(new StringValue("completed action"));
+      tester
+          .getOrCreate(key)
+          .setBuilder(
+              (unused, env) -> {
+                PartialReevaluationMailbox.from(
+                        env.getState(ClassToInstanceMapSkyKeyComputeState::new))
+                    .getMail();
+                SkyValue value = env.getValue(semantic);
+                if (env.requestInvocationCompletion(completion) && value != null) {
+                  successfulReturns.incrementAndGet();
+                  if (releaseSignal.getCount() != 0) {
+                    returnedWithoutSignal.countDown();
+                  }
+                  return new StringValue("complete");
+                }
+                return null;
+              });
+      EvaluationProgressReceiver receiver =
+          new EvaluationProgressReceiver() {
+            @Override
+            public void evaluated(
+                SkyKey child,
+                EvaluationState state,
+                SkyValue value,
+                ErrorInfo error,
+                GroupedDeps deps) {
+              if (child.equals(semantic)) {
+                published.countDown();
+                assertThat(
+                        Uninterruptibles.awaitUninterruptibly(releaseSignal, 10, TimeUnit.SECONDS))
+                    .isTrue();
+              }
+            }
+          };
+      ParallelEvaluator evaluator = evaluator(receiver);
+      AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
+      TestThread thread = new TestThread(() -> result.set(evaluator.eval(List.of(key))));
+      thread.start();
+      try {
+        assertThat(published.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(returnedWithoutSignal.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(entry(key).isDone()).isFalse();
+        releaseSignal.countDown();
+        thread.joinAndAssertState(20_000);
+        assertThat(result.get().hasError()).isFalse();
+        assertThat(successfulReturns.get()).isAtLeast(2);
+        assertThat(ledger.records.get()).isEqualTo(1);
+        assertThat(entry(key).getDirectDeps()).containsExactly(semantic);
+      } finally {
+        releaseSignal.countDown();
+        thread.interrupt();
+        thread.join(10_000);
+      }
+    }
+  }
+
+  @Test
   public void completedControllerAndLedgerCannotBeReused() throws Exception {
     try (FileLedger ledger = ledger()) {
       Controller key = new Controller(ledger.id, ledger, 1);
@@ -461,9 +693,23 @@ public final class InvocationDependencyTest {
 
   @Test
   public void ordinaryValueReadCannotUseControllerRetirement(
-      @TestParameter({"GET_VALUE", "PREVIOUS_LOOKUP", "REFERENCE"}) String path) throws Exception {
+      @TestParameter({
+            "GET_VALUE",
+            "PREVIOUS_LOOKUP",
+            "REFERENCE",
+            "BATCH",
+            "QUERY",
+            "REGISTER",
+            "DEPENDENCY_REFERENCE"
+          })
+          String path,
+      @TestParameter boolean mixed)
+      throws Exception {
     try (FileLedger ledger = ledger()) {
-      Controller key = new Controller(ledger.id, ledger, 1);
+      // Reach the invocation guard even for manual registration, which hermetic functions forbid.
+      InvocationControllerKey key =
+          new NonHermeticController(
+              ledger.id, ledger, mixed ? GraphTester.skyKey("ordinary-semantic") : null);
       SkyKey child = children(1, new AtomicInteger()).getFirst();
       tester
           .getOrCreate(key)
@@ -474,6 +720,22 @@ public final class InvocationDependencyTest {
                 }
                 if (path.equals("REFERENCE")) {
                   return env.getValueFromReference(coldReference());
+                }
+                if (path.equals("BATCH")) {
+                  return env.getValuesAndExceptions(List.of(child)).get(child);
+                }
+                if (path.equals("QUERY")) {
+                  env.getLookupHandleForPreviouslyRequestedDeps()
+                      .queryDep(child, (ignored, value) -> {});
+                  return null;
+                }
+                if (path.equals("REGISTER")) {
+                  env.registerDependencies(List.of(child));
+                  return null;
+                }
+                if (path.equals("DEPENDENCY_REFERENCE")) {
+                  env.getDependencyValueReference(child, new StringValue("unowned"));
+                  return null;
                 }
                 env.requestInvocationCompletion(child);
                 if (!env.getTemporaryDirectDeps().isEmpty()) {
@@ -568,7 +830,12 @@ public final class InvocationDependencyTest {
     return keys;
   }
 
-  private void controller(Controller key, List<SkyKey> children, Consumer<Environment> observer) {
+  private interface ControllerObserver {
+    void accept(Environment env) throws InterruptedException;
+  }
+
+  private void controller(
+      InvocationControllerKey key, List<SkyKey> children, ControllerObserver observer) {
     tester
         .getOrCreate(key)
         .setBuilder(
@@ -593,7 +860,9 @@ public final class InvocationDependencyTest {
                   cursor.pending.add(child);
                 }
               }
-              return cursor.completed == children.size() ? new StringValue("complete") : null;
+              return cursor.completed == children.size() && !env.valuesMissing()
+                  ? new StringValue("complete")
+                  : null;
             });
   }
 
@@ -609,6 +878,44 @@ public final class InvocationDependencyTest {
     @Override
     public SkyFunctionName functionName() {
       return SkyFunctionName.FOR_TESTING;
+    }
+  }
+
+  private record MixedController(
+      UUID invocationId,
+      InvocationDependencyLedger completionLedger,
+      int maxPendingCompletions,
+      SkyKey semanticDependency)
+      implements InvocationControllerKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.FOR_TESTING;
+    }
+
+    @Override
+    public boolean isCompletionOnlyDependency(SkyKey child) {
+      return !semanticDependency.equals(child);
+    }
+  }
+
+  private record NonHermeticController(
+      UUID invocationId,
+      InvocationDependencyLedger completionLedger,
+      @Nullable SkyKey semanticDependency)
+      implements InvocationControllerKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return GraphTester.nonHermeticKey("invocation-read-denial").functionName();
+    }
+
+    @Override
+    public int maxPendingCompletions() {
+      return 1;
+    }
+
+    @Override
+    public boolean isCompletionOnlyDependency(SkyKey child) {
+      return semanticDependency == null || !semanticDependency.equals(child);
     }
   }
 

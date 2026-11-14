@@ -16,10 +16,12 @@ package com.google.devtools.build.skyframe;
 import java.util.UUID;
 
 /**
- * Experimental, invocation-only controller capability. No production key implements this interface.
+ * Experimental, invocation-only controller capability.
  *
  * <p>The key must be a fresh, sole, fail-fast evaluation root, must have no semantic parents, and
- * may request children only with {@link SkyFunction.Environment#requestInvocationCompletion}. It
+ * partitions its children into completion-only and ordinary semantic dependencies. Completion-only
+ * children may be requested only with {@link SkyFunction.Environment#requestInvocationCompletion};
+ * ordinary dependencies retain their normal values, edges and invalidation semantics. The root
  * cannot return a reusable semantic result, recover from rewind/reset, or enrich a child error
  * during error bubbling. The caller must remove this root after consuming the evaluation result.
  * Ordinary SkyFunctions and their dependency semantics are unaffected.
@@ -33,6 +35,15 @@ public interface InvocationControllerKey extends SkyKey {
   InvocationDependencyLedger completionLedger();
 
   int maxPendingCompletions();
+
+  /**
+   * A pure, immutable partition for this invocation. True forbids semantic reads or manual
+   * registration of this key; false forbids completion retirement. The partition must not depend on
+   * admission/completion state. The default permits only completion requests.
+   */
+  default boolean isCompletionOnlyDependency(SkyKey child) {
+    return true;
+  }
 
   @Override
   default boolean supportsPartialReevaluation() {

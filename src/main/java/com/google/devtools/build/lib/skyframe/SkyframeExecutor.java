@@ -1210,9 +1210,16 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    */
   public void finishSkyWalkerResultTargets() {
     SkyWalkerRequest.ResultTargets owned = skyWalkerResultTargets;
-    skyWalkerResultTargets = null;
     if (owned != null) {
-      owned.close();
+      try {
+        owned.close();
+      } finally {
+        // A drained lease can report a failure after giving up its ownership. Retain only an
+        // unfinished store cleanup so shutdown or an explicit retry can finish retirement.
+        if (owned.isClosed()) {
+          skyWalkerResultTargets = null;
+        }
+      }
     }
   }
 
@@ -3172,11 +3179,19 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             .setEventHandler(eventHandler)
             .setMergingSkyframeAnalysisExecutionPhases(true)
             .build();
+    if (skyWalkerRequest != null) {
+      checkState(buildDriverAspectKeys.isEmpty(), "SkyWalker does not support top-level aspects");
+      skyWalkerRequest.prepareInvocation(
+          java.nio.file.Path.of(
+              directories.getOutputBase().getRelative("skywalker/invocations").getPathString()),
+          Artifact.keys(workspaceStatusArtifacts));
+      // The invocation capability requires a sole root. Workspace-status artifacts remain
+      // ordinary, non-retirable dependencies of that root, without introducing a loading barrier.
+      return memoizingEvaluator.evaluate(ImmutableList.of(skyWalkerRequest), evaluationContext);
+    }
     return memoizingEvaluator.evaluate(
         Iterables.concat(
-            skyWalkerRequest == null ? buildDriverCTKeys : ImmutableList.of(skyWalkerRequest),
-            buildDriverAspectKeys,
-            Artifact.keys(workspaceStatusArtifacts)),
+            buildDriverCTKeys, buildDriverAspectKeys, Artifact.keys(workspaceStatusArtifacts)),
         evaluationContext);
   }
 

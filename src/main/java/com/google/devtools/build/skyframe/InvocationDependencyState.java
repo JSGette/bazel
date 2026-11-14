@@ -18,8 +18,8 @@ import static com.google.common.base.Preconditions.checkState;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.devtools.build.skyframe.InvocationDependencyLedger.Failure;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -75,6 +75,10 @@ final class InvocationDependencyState implements AutoCloseable {
   boolean request(SkyKey child) throws Failure, InterruptedException {
     checkState(!closed, "Invocation already closed");
     checkState(!(child instanceof InvocationControllerKey), "Controllers cannot be dependencies");
+    checkState(
+        key.isCompletionOnlyDependency(child),
+        "Ordinary semantic dependencies cannot use invocation completion: %s",
+        child);
     checkState(
         !context.keepGoing(child), "Invocation completion children require fail-fast evaluation");
     Receipt receipt = pending.get(child);
@@ -154,6 +158,14 @@ final class InvocationDependencyState implements AutoCloseable {
     return ready;
   }
 
+  /** Ordinary hydration/admission futures may unblock discovery before native children finish. */
+  synchronized void signalExternalDependency(NodeEntry entry) {
+    entry.signalDep(entry.getVersion(), null);
+    if (!closed) {
+      context.getVisitor().enqueueEvaluation(key, null, true);
+    }
+  }
+
   /** Runs after compute, before adding newly requested native deps. No user code runs afterward. */
   void afterCompute(SkyFunctionEnvironment env, NodeEntry entry, @Nullable SkyValue result)
       throws InterruptedException, Failure {
@@ -229,13 +241,6 @@ final class InvocationDependencyState implements AutoCloseable {
     if (result != null && (!pending.isEmpty() || replayLookup != null)) {
       throw new Failure("Controller returned before consuming all invocation completions", null);
     }
-    if (result != null) {
-      // Future completion can be visible before its listener has run. Prevent a delayed listener
-      // from recreating a mailbox/compute state after the controller's successful DONE publication.
-      synchronized (this) {
-        closed = true;
-      }
-    }
   }
 
   private static Object completed(ListenableFuture<?> future) throws Failure {
@@ -275,12 +280,5 @@ final class InvocationDependencyState implements AutoCloseable {
       replayLookup = null;
     }
     pending.clear();
-  }
-
-  /** Checked evaluation failure, never a successful completion receipt. */
-  static final class Failure extends SkyFunctionException {
-    Failure(String message, @Nullable Throwable cause) {
-      super(new IOException(message, cause), Transience.PERSISTENT);
-    }
   }
 }

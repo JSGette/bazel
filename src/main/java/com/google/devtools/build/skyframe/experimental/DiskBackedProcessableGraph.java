@@ -117,8 +117,10 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
 
   /**
    * Hard structural limits, separate from encoded buffer reservations. Edge slots/key bytes are
-   * cumulative for a resident incarnation: removals do not return credit while native backing
-   * arrays can still retain their capacity. These limits do not measure Java object sizes.
+   * cumulative for a resident incarnation: ordinary removals do not return credit while native
+   * backing arrays can still retain their capacity. Successful invocation dependency retirement
+   * replaces its grouped container and returns only that container's direct-edge credits. These
+   * limits do not measure Java object sizes.
    */
   public record GrowthLimits(
       int activeDelegates,
@@ -223,6 +225,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     long admittedReverseDeps;
     long admittedReverseOperations;
     long admittedEdgeKeyBytes;
+    long admittedDirectEdgeKeyBytes;
 
     NativeEntry(SkyKey key) {
       super(key);
@@ -935,6 +938,12 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       } catch (InvocationTargetException e) {
         throw e.getCause();
       }
+      if (method.getName().equals("retireInvocationDependencies")) {
+        // Native retirement has now validated the invocation, removed its acknowledged signals,
+        // and replaced the old GroupedDeps backing storage. Ordinary dependency removals do not
+        // provide that capacity-release guarantee and must retain their cumulative charges.
+        reclaimCompactedInvocationDependencies(entry);
+      }
       if (method.getName().equals("getTemporaryDirectDeps")) {
         // Native readers require grouped metadata, not a mutable alias that can grow the stored
         // delegate outside this boundary. Preserve the skip-prefetch lookup representation.
@@ -1007,6 +1016,21 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
+  private void reclaimCompactedInvocationDependencies(NativeEntry entry) throws IOException {
+    GroupedDeps compacted = entry.getTemporaryDirectDeps();
+    long directKeyBytes = 0;
+    for (SkyKey child : compacted.getAllElementsAsIterable()) {
+      directKeyBytes += keyBytes(child).length;
+    }
+    // Keep reverse-edge and pending reverse-operation charges: retirement only compacts direct
+    // dependencies. Calculate every replacement before changing any accounting field.
+    long otherKeyBytes = entry.admittedEdgeKeyBytes - entry.admittedDirectEdgeKeyBytes;
+    entry.admittedDirectDeps = compacted.numElements();
+    entry.admittedGroups = compacted.numGroups();
+    entry.admittedDirectEdgeKeyBytes = directKeyBytes;
+    entry.admittedEdgeKeyBytes = otherKeyBytes + directKeyBytes;
+  }
+
   /** Checks all proposed growth before changing counters or calling a native mutation. */
   @SuppressWarnings("unchecked")
   private void admitGrowth(NativeEntry entry, String method, Object[] arguments)
@@ -1067,8 +1091,13 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         entry.admittedReverseOperations + reverseOperations,
         growthLimits.reverseOperationSlots());
     long keyBytes = entry.admittedEdgeKeyBytes;
+    long directKeyBytes = entry.admittedDirectEdgeKeyBytes;
     for (SkyKey key : keys) {
-      keyBytes += keyBytes(key).length;
+      int encodedLength = keyBytes(key).length;
+      keyBytes += encodedLength;
+      if (direct != 0) {
+        directKeyBytes += encodedLength;
+      }
       checkCapacity("edge key bytes", keyBytes, growthLimits.edgeKeyBytes());
     }
     entry.admittedDirectDeps += direct;
@@ -1076,6 +1105,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     entry.admittedReverseDeps += reverse;
     entry.admittedReverseOperations += reverseOperations;
     entry.admittedEdgeKeyBytes = keyBytes;
+    entry.admittedDirectEdgeKeyBytes = directKeyBytes;
   }
 
   private static boolean changesDoneRecord(String method, Object[] arguments) {
@@ -1389,6 +1419,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         deps.appendGroup(keys);
       }
       int count = readCount(input);
+      long directKeyBytes = encodedKeyBytes;
       checkCapacity("reverse dependency slots", count, growthLimits.reverseDepSlots());
       List<SkyKey> reverse = new ArrayList<>(count);
       for (int i = 0; i < count; i++) {
@@ -1407,6 +1438,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       restored.admittedGroups = groups;
       restored.admittedReverseDeps = count;
       restored.admittedEdgeKeyBytes = encodedKeyBytes;
+      restored.admittedDirectEdgeKeyBytes = directKeyBytes;
       recordsRead++;
       return restored;
     }

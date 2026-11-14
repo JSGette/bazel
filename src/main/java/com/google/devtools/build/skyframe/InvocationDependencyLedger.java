@@ -14,7 +14,9 @@
 package com.google.devtools.build.skyframe;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import java.io.IOException;
 import java.util.UUID;
+import javax.annotation.Nullable;
 
 /**
  * Exact, durable progress receipts for one invocation, not a semantic dependency certificate/cache.
@@ -23,7 +25,7 @@ import java.util.UUID;
  * checks), perform I/O asynchronously, and complete {@link #record} only after the receipt is
  * durable. A receipt authorizes skipping that completion within this invocation only. It says
  * nothing about source validity, payload recovery, another invocation, or crash recovery of the
- * evaluator graph. Grouped commits are allowed. No implementation is selected by production code.
+ * evaluator graph. Grouped commits are allowed.
  */
 public interface InvocationDependencyLedger {
   /** Claims a fresh, empty session exactly once. This is an in-memory ownership check, not I/O. */
@@ -32,4 +34,11 @@ public interface InvocationDependencyLedger {
   ListenableFuture<Boolean> contains(SkyKey key);
 
   ListenableFuture<Void> record(SkyKey key);
+
+  /** Required invocation progress cannot continue; abort only after native evaluation quiesces. */
+  final class Failure extends SkyFunctionException {
+    public Failure(String message, @Nullable Throwable cause) {
+      super(new IOException(message, cause), Transience.PERSISTENT);
+    }
+  }
 }

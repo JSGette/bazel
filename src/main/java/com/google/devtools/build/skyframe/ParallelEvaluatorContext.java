@@ -129,9 +129,14 @@ class ParallelEvaluatorContext {
 
   boolean signalDep(NodeEntry entry, SkyKey parent, Version version, SkyKey child) {
     InvocationDependencyState controller = invocationController(parent);
-    return controller == null
+    return controller == null || !controller.key().isCompletionOnlyDependency(child)
         ? entry.signalDep(version, child)
         : controller.signal(entry, version, child);
+  }
+
+  boolean isInvocationCompletion(SkyKey parent, SkyKey child) {
+    InvocationDependencyState controller = invocationController(parent);
+    return controller != null && controller.key().isCompletionOnlyDependency(child);
   }
 
   /** Identity of one in-flight evaluation generation and its decoded dependency working set. */
@@ -287,7 +292,7 @@ class ParallelEvaluatorContext {
     for (SkyKey parent : parents) {
       NodeEntry entry = checkNotNull(batch.get(parent), parent);
       boolean evaluationRequired = signalDep(entry, parent, version, skyKey);
-      if (invocationController(parent) == null
+      if (!isInvocationCompletion(parent, skyKey)
           && (evaluationRequired || parent.supportsPartialReevaluation())) {
         getVisitor().enqueueEvaluation(parent, skyKey, /* alreadyStarted= */ true);
       }

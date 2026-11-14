@@ -257,7 +257,7 @@ abstract class AbstractParallelEvaluator {
       switch (dependencyState) {
         case DONE:
           boolean ready = evaluatorContext.signalDep(entry, skyKey, childEntry.getVersion(), child);
-          if (evaluatorContext.invocationController(skyKey) != null) {
+          if (evaluatorContext.isInvocationCompletion(skyKey, child)) {
             // The invocation owner delivered the signal and its wakeup atomically with retirement.
             return ready;
           }
@@ -564,10 +564,13 @@ abstract class AbstractParallelEvaluator {
             evaluatorContext.getProgressReceiver().stateEnding(skyKey, NodeState.COMPUTE);
           }
         } catch (SkyFunctionException builderException) {
-          if (builderException instanceof InvocationDependencyState.Failure
-              && evaluatorContext.hasInvocationController()) {
-            // This invocation cannot recover from ledger/reset failure. In particular, do not wait
-            // for unrelated unfinished children, and do not commit a root they can still signal.
+          if (evaluatorContext.hasInvocationController()
+              && (evaluatorContext.invocationController(skyKey) != null
+                  || builderException instanceof InvocationDependencyLedger.Failure
+                  || builderException instanceof SkyFunctionEnvironment.ReferenceReadException)) {
+            // The fresh fail-fast invocation cannot recover from its own checked failure or from
+            // unavailable required backing. Do not wait for unrelated unfinished children, and do
+            // not commit a root they can still signal. Preserve the original detailed exception.
             // The checked root error is returned only after normal executor abort/quiescence.
             if (!evaluatorContext.getVisitor().preventNewEvaluations()) {
               return;
@@ -910,7 +913,10 @@ abstract class AbstractParallelEvaluator {
           // This is an exception to the rule above that there must not be code below the for
           // loop. It is safe because we call nodeEntry.addExternalDep above, which prevents
           // re-enqueueing of the current node in the above loop if externalDeps != null.
-          evaluatorContext.getVisitor().registerExternalDeps(skyKey, nodeEntry, externalDeps);
+          evaluatorContext
+              .getVisitor()
+              .registerExternalDeps(
+                  skyKey, nodeEntry, externalDeps, evaluatorContext.invocationController(skyKey));
         }
         // Do not put any code here! Any code here can race with a re-evaluation of this same node
         // in another thread.

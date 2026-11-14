@@ -490,6 +490,10 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
   @Override
   public synchronized void retireInvocationDependencies(Set<SkyKey> completed) {
     checkState(getKey() instanceof InvocationControllerKey, "Not an invocation controller");
+    InvocationControllerKey controller = (InvocationControllerKey) getKey();
+    checkState(
+        completed.stream().allMatch(controller::isCompletionOnlyDependency),
+        "Cannot retire ordinary semantic dependencies");
     checkState(
         dirtyBuildingState != null
             && !dirtyBuildingState.isIncremental()

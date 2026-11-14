@@ -17,6 +17,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.analysis.TopLevelArtifactContext;
 import com.google.devtools.build.lib.cmdline.IgnoredSubdirectories;
 import com.google.devtools.build.lib.cmdline.Label;
@@ -47,6 +49,8 @@ import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
+import com.google.devtools.build.skyframe.InvocationControllerKey;
+import com.google.devtools.build.skyframe.InvocationDependencyLedger;
 import com.google.devtools.build.skyframe.PartialReevaluationMailbox;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.ClassToInstanceMapSkyKeyComputeState;
@@ -69,6 +73,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -79,7 +84,7 @@ import javax.annotation.Nullable;
  * deliberately does not clear values or claim a total-heap bound. A request is never reused across
  * commands; ordinary Skyframe nodes below it retain their normal incremental semantics.
  */
-public final class SkyWalkerRequest implements SkyKey {
+public final class SkyWalkerRequest implements InvocationControllerKey {
   public static final SkyFunctionName NAME = SkyFunctionName.createNonHermetic("SKYWALKER_REQUEST");
 
   /**
@@ -116,12 +121,17 @@ public final class SkyWalkerRequest implements SkyKey {
   // Only compact classification is shared with parallel BuildDriver computations, never Target.
   private final ConcurrentMap<Label, TestType> testTypes = new ConcurrentHashMap<>();
   @Nullable private Function<Target, TestType> testClassifier;
-  private final String invocation = UUID.randomUUID().toString();
+  private final UUID invocationId = UUID.randomUUID();
+  private final String invocation = invocationId.toString();
   private final ArrayDeque<Visit> frontier = new ArrayDeque<>();
   private final Set<RootedPath> visitedDirectories = new HashSet<>();
   private final Set<PackageIdentifier> visitedPackages = new HashSet<>();
   private final Set<PackageIdentifier> ignoredPatternRoots = new HashSet<>();
-  private final LinkedHashSet<BuildDriverKey> requested = new LinkedHashSet<>();
+  @Nullable private SkyWalkerRequestStore store;
+  @Nullable private BuildDriverKey admitting;
+  @Nullable private ListenableFuture<Boolean> admission;
+  private long requestedCount;
+  private ImmutableList<SkyKey> workspaceStatusKeys = ImmutableList.of();
   // Separately handed to the command lifecycle; it must not capture the traversal root.
   private final ResultTargets resultTargets = new ResultTargets();
   private final Set<BuildDriverKey> pending = new LinkedHashSet<>();
@@ -137,6 +147,7 @@ public final class SkyWalkerRequest implements SkyKey {
   @Nullable private Visit currentVisit;
   private boolean initialized;
   private boolean discoveryFinished;
+  private boolean completionEventPosted;
   private long sequence;
   private BuildConfigurationKey configurationKey;
   private TopLevelArtifactContext artifactContext;
@@ -203,6 +214,44 @@ public final class SkyWalkerRequest implements SkyKey {
   }
 
   @Override
+  public UUID invocationId() {
+    return invocationId;
+  }
+
+  @Override
+  public InvocationDependencyLedger completionLedger() {
+    return java.util.Objects.requireNonNull(store, "Invocation was not prepared");
+  }
+
+  @Override
+  public int maxPendingCompletions() {
+    return targetWindow;
+  }
+
+  @Override
+  public boolean isCompletionOnlyDependency(SkyKey child) {
+    return child instanceof BuildDriverKey;
+  }
+
+  /** Called before evaluator admission; opening the catalog itself is asynchronous. */
+  void prepareInvocation(java.nio.file.Path directory, Iterable<SkyKey> statusKeys) {
+    if (store != null) {
+      throw new IllegalStateException("SkyWalker invocation cannot be reused");
+    }
+    workspaceStatusKeys = ImmutableList.copyOf(statusKeys);
+    store =
+        new SkyWalkerRequestStore(
+            invocationId,
+            directory.resolve(invocation + ".sqlite"),
+            configurationKey,
+            artifactContext,
+            skipIncompatibleExplicitTargets,
+            extraActionTopLevelOnly,
+            targetWindow);
+    resultTargets.ownStore(store);
+  }
+
+  @Override
   public boolean skipsBatchPrefetch() {
     // The cursor resumes without rereading completed prefixes. Skyframe still gathers dependency
     // metadata once on completion; this does not bound retained graph memory.
@@ -230,9 +279,9 @@ public final class SkyWalkerRequest implements SkyKey {
     this.extraActionTopLevelOnly = extraActionTopLevelOnly;
   }
 
-  public TargetPatternPhaseValue loadingResult() {
+  public TargetPatternPhaseValue loadingResult() throws InterruptedException {
     ImmutableSet<Label> labels =
-        requested.stream()
+        requestedKeys().stream()
             .map(k -> k.getActionLookupKey().getLabel())
             .collect(ImmutableSet.toImmutableSet());
     return new TargetPatternPhaseValue(labels, runTests ? labels : null, labels, false, false);
@@ -246,18 +295,32 @@ public final class SkyWalkerRequest implements SkyKey {
     return testTypes.getOrDefault(label, TestType.NOT_TEST);
   }
 
-  public ImmutableSet<BuildDriverKey> requestedKeys() {
-    return ImmutableSet.copyOf(requested);
+  public ImmutableSet<BuildDriverKey> requestedKeys() throws InterruptedException {
+    // Existing native final-result consumers materialize this set after evaluation. Traversal
+    // never calls it and keeps no completed-key collection in the request.
+    return store == null ? ImmutableSet.of() : ImmutableSet.copyOf(store.requestedKeys());
   }
 
-  public ImmutableList<ConfiguredTargetKey> configuredTargetKeys() {
-    return requested.stream()
+  public ImmutableList<ConfiguredTargetKey> configuredTargetKeys() throws InterruptedException {
+    return requestedKeys().stream()
         .map(k -> (ConfiguredTargetKey) k.getActionLookupKey())
         .collect(ImmutableList.toImmutableList());
   }
 
   public ImmutableMap<Label, Target> targets(WalkableGraph graph) throws InterruptedException {
-    return resultTargets.load(requested, graph);
+    return resultTargets.load(requestedKeys(), graph);
+  }
+
+  public long requestedCountForTesting() {
+    return requestedCount;
+  }
+
+  public int pendingCountForTesting() {
+    return pending.size();
+  }
+
+  public boolean receiptStoreClosedForTesting() {
+    return store != null && store.isClosedForTesting();
   }
 
   ResultTargets resultTargets() {
@@ -278,11 +341,21 @@ public final class SkyWalkerRequest implements SkyKey {
   public static final class ResultTargets implements AutoCloseable {
     private final List<SkyValueReference.Lease> leases = new ArrayList<>();
     @Nullable private ImmutableMap<Label, Target> targets;
+    private boolean closing;
     private boolean closed;
+    @Nullable private SkyWalkerRequestStore store;
+
+    private synchronized void ownStore(SkyWalkerRequestStore store) {
+      if (closing || this.store != null) {
+        store.close();
+        throw new IllegalStateException("Result owner cannot acquire invocation receipts");
+      }
+      this.store = store;
+    }
 
     private synchronized ImmutableMap<Label, Target> load(
         Iterable<BuildDriverKey> requested, WalkableGraph graph) throws InterruptedException {
-      if (closed) {
+      if (closing) {
         throw new IllegalStateException("SkyWalker result targets outlived their command");
       }
       if (targets != null) {
@@ -341,8 +414,12 @@ public final class SkyWalkerRequest implements SkyKey {
       return java.util.Objects.requireNonNull(targets);
     }
 
-    public synchronized boolean isClosedForTesting() {
+    synchronized boolean isClosed() {
       return closed;
+    }
+
+    public boolean isClosedForTesting() {
+      return isClosed();
     }
 
     @Override
@@ -350,9 +427,34 @@ public final class SkyWalkerRequest implements SkyKey {
       if (closed) {
         return;
       }
-      closed = true;
+      closing = true;
       targets = null;
-      releaseLeases();
+      Throwable failure = null;
+      try {
+        releaseLeases();
+      } catch (RuntimeException | Error e) {
+        failure = e;
+      }
+      try {
+        if (store != null) {
+          store.close();
+        }
+        // releaseLeases drains ownership even when a lease reports a close failure. Once the
+        // store is retired there is nothing to retry, but that earlier failure must still escape.
+        closed = true;
+      } catch (RuntimeException | Error e) {
+        if (failure == null) {
+          failure = e;
+        } else if (failure != e) {
+          failure.addSuppressed(e);
+        }
+      }
+      if (failure instanceof RuntimeException e) {
+        throw e;
+      }
+      if (failure instanceof Error e) {
+        throw e;
+      }
     }
 
     private void releaseLeases() {
@@ -381,6 +483,14 @@ public final class SkyWalkerRequest implements SkyKey {
 
   @Nullable
   SkyValue compute(SkyFunction.Environment env) throws SkyFunctionException, InterruptedException {
+    SkyWalkerRequestStore receipts = java.util.Objects.requireNonNull(store);
+    if (!receipts.ready().isDone()) {
+      env.dependOnFuture(receipts.ready());
+      if (!receipts.ready().isDone()) {
+        return null;
+      }
+    }
+    completedOperation(receipts.ready());
     if (initialized && env.getTemporaryDirectDeps().isEmpty()) {
       // A full evaluator rewind invalidates dependency edges as well as the evictable mailbox.
       // The initial controller cannot restore its advanced cursor from durable completion state.
@@ -391,6 +501,12 @@ public final class SkyWalkerRequest implements SkyKey {
         PartialReevaluationMailbox.from(env.getState(ClassToInstanceMapSkyKeyComputeState::new))
             .getMail();
     PrecomputedValue.BUILD_ID.get(env);
+    boolean workspaceStatusReady = true;
+    for (SkyKey statusKey : workspaceStatusKeys) {
+      // Workspace-status actions remain demanded even when no target needs their artifacts.
+      // Their ordinary semantic dependencies are never retired and do not gate discovery.
+      workspaceStatusReady &= env.getValue(statusKey) != null;
+    }
     if (!initialized) {
       PathPackageLocator locator = PrecomputedValue.PATH_PACKAGE_LOCATOR.get(env);
       if (locator == null) {
@@ -435,6 +551,10 @@ public final class SkyWalkerRequest implements SkyKey {
       progress(env, "request_started", "target_window=" + targetWindow);
     }
 
+    if (admission != null && !finishAdmission(env)) {
+      return null;
+    }
+
     // Only read signaled drivers during a normal resume. Reading unfinished drivers would set
     // valuesMissing and repeatedly poll the entire active window. On mailbox reset/error bubbling,
     // reconcile the bounded active set so a lost notification cannot strand a request.
@@ -451,7 +571,8 @@ public final class SkyWalkerRequest implements SkyKey {
       }
     }
     for (BuildDriverKey key : signaled) {
-      if (env.getValue(key) != null && pending.remove(key)) {
+      if (env.requestInvocationCompletion(key) && pending.remove(key)) {
+        testTypes.remove(key.getActionLookupKey().getLabel());
         progress(env, "target_completed", key.getActionLookupKey().getLabel().toString());
       }
     }
@@ -464,9 +585,12 @@ public final class SkyWalkerRequest implements SkyKey {
         return null;
       }
       if (packageTargets != null) {
-        admitPackageTargets(env);
+        boolean admissionReady = admitPackageTargets(env);
         if (!packageTargets.hasNext()) {
           releasePackageTargets(env);
+        }
+        if (!admissionReady) {
+          return null;
         }
         if (pending.size() == targetWindow) {
           continue;
@@ -484,12 +608,15 @@ public final class SkyWalkerRequest implements SkyKey {
             }
             postDiscoveryEvents(env, mapping);
             discoveryFinished = true;
-            progress(env, "discovery_completed", "targets=" + requested.size());
+            progress(env, "discovery_completed", "targets=" + requestedCount);
           }
-          if (!pending.isEmpty()) {
+          if (!pending.isEmpty() || !workspaceStatusReady || env.valuesMissing()) {
             return null;
           }
-          progress(env, "request_completed", "targets=" + requested.size());
+          if (!completionEventPosted) {
+            completionEventPosted = true;
+            progress(env, "request_completed", "targets=" + requestedCount);
+          }
           return Complete.INSTANCE;
         }
         currentVisit = frontier.removeFirst();
@@ -576,8 +703,8 @@ public final class SkyWalkerRequest implements SkyKey {
     return true;
   }
 
-  private void admitPackageTargets(SkyFunction.Environment env)
-      throws RequestException, InterruptedException {
+  private boolean admitPackageTargets(SkyFunction.Environment env)
+      throws SkyFunctionException, InterruptedException {
     while (packageTargets.hasNext() && pending.size() < targetWindow) {
       Target target = packageTargets.next();
       if (!recordEventCandidate(target)) {
@@ -616,14 +743,52 @@ public final class SkyWalkerRequest implements SkyKey {
               skipIncompatibleExplicitTargets,
               extraActionTopLevelOnly,
               false);
-      if (requested.add(key)) {
-        pending.add(key);
-        progress(env, "target_admitted", target.getLabel().toString());
-        if (env.getValue(key) != null) {
-          pending.remove(key);
-          progress(env, "target_completed", target.getLabel().toString());
-        }
+      admitting = key;
+      admission = java.util.Objects.requireNonNull(store).admit(key);
+      if (!finishAdmission(env)) {
+        return false;
       }
+    }
+    return true;
+  }
+
+  private boolean finishAdmission(SkyFunction.Environment env)
+      throws InvocationDependencyLedger.Failure, InterruptedException {
+    ListenableFuture<Boolean> future = java.util.Objects.requireNonNull(admission);
+    if (!future.isDone()) {
+      env.dependOnFuture(future);
+      // The future may finish between the caller's check and dependOnFuture's own check. In
+      // that case no external dependency was registered and returning null would lose the wakeup.
+      if (!future.isDone()) {
+        return false;
+      }
+    }
+    boolean added = completedOperation(future);
+    BuildDriverKey key = java.util.Objects.requireNonNull(admitting);
+    admission = null;
+    admitting = null;
+    if (added) {
+      requestedCount++;
+      pending.add(key);
+      progress(env, "target_admitted", key.getActionLookupKey().getLabel().toString());
+      if (env.requestInvocationCompletion(key)) {
+        pending.remove(key);
+        testTypes.remove(key.getActionLookupKey().getLabel());
+        progress(env, "target_completed", key.getActionLookupKey().getLabel().toString());
+      }
+    } else if (!pending.contains(key)) {
+      // A duplicate admission must not recreate classification ownership after durable completion.
+      testTypes.remove(key.getActionLookupKey().getLabel());
+    }
+    return true;
+  }
+
+  private static <T> T completedOperation(ListenableFuture<T> future)
+      throws InvocationDependencyLedger.Failure {
+    try {
+      return Futures.getDone(future);
+    } catch (ExecutionException | java.util.concurrent.CancellationException e) {
+      throw new InvocationDependencyLedger.Failure("SkyWalker invocation catalog failed", e);
     }
   }
 

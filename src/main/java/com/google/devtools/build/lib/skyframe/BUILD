@@ -4208,7 +4208,11 @@ java_library(
 
 java_library(
     name = "skywalker_request",
-    srcs = ["SkyWalkerRequest.java"],
+    srcs = [
+        "SkyWalkerRequest.java",
+        "SkyWalkerRequestStore.java",
+    ],
+    runtime_deps = ["@skywalker_sqlite_jdbc//jar"],
     deps = [
         ":build_driver_key",
         ":configured_target_key",
@@ -4232,7 +4236,9 @@ java_library(
         "//src/main/java/com/google/devtools/build/skyframe",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//src/main/protobuf:failure_details_java_proto",
+        "//third_party/java/guava:base",
         "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/jsr305_annotations",
     ],
 )

@@ -192,6 +192,16 @@ class NodeEntryVisitor {
    */
   void registerExternalDeps(SkyKey skyKey, NodeEntry entry, List<ListenableFuture<?>> externalDeps)
       throws InterruptedException {
+    registerExternalDeps(skyKey, entry, externalDeps, null);
+  }
+
+  /** Invocation roots also resume discovery while completion-only children remain unfinished. */
+  void registerExternalDeps(
+      SkyKey skyKey,
+      NodeEntry entry,
+      List<ListenableFuture<?>> externalDeps,
+      @Nullable InvocationDependencyState controller)
+      throws InterruptedException {
     // Generally speaking, there is no ordering guarantee for listeners registered with a single
     // listenable future. If we used a listener here, there would be a potential race condition
     // between re-enqueuing the key and notifying the quiescing executor, in which case the executor
@@ -203,7 +213,9 @@ class NodeEntryVisitor {
         Futures.whenAllComplete(externalDeps)
             .run(
                 () -> {
-                  if (entry.signalDep(entry.getVersion(), null)) {
+                  if (controller != null) {
+                    controller.signalExternalDependency(entry);
+                  } else if (entry.signalDep(entry.getVersion(), null)) {
                     enqueueEvaluation(skyKey, /* signalingDep= */ null, /* alreadyStarted= */ true);
                   }
                 },

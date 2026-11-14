@@ -120,6 +120,13 @@ java_test(
 )
 
 java_test(
+    name = "InvocationExternalDependencyTest",
+    size = "small",
+    test_class = "com.google.devtools.build.skyframe.InvocationExternalDependencyTest",
+    runtime_deps = [":skyframe_tests"],
+)
+
+java_test(
     name = "RetainedGraphInventoryTest",
     size = "small",
     test_class = "com.google.devtools.build.skyframe.RetainedGraphInventoryTest",
@@ -156,6 +163,7 @@ java_test(
         "//src/test/java/com/google/devtools/build/lib/testutil:TestUtils",
         "//third_party/java/guava:base",
         "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/guava:testing",
         "//third_party/java/jsr305_annotations",
         "//third_party/java/junit",

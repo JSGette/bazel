@@ -103,7 +103,7 @@ public final class SkyWalkerGraphRetentionIntegrationTest extends BuildIntegrati
           drivers++;
           inFixture = true;
         } else if (key instanceof SkyWalkerRequest request
-            && request.requestedKeys().size() == count) {
+            && request.requestedCountForTesting() == count) {
           requestEdges += edges;
         }
         if (inFixture) {

@@ -20,11 +20,17 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.testing.GcFinalization;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.GrowthLimits;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.Limits;
 import com.google.devtools.build.skyframe.EvaluationContext.UnnecessaryTemporaryStateDropperReceiver;
@@ -32,25 +38,39 @@ import com.google.devtools.build.skyframe.GraphTester.StringValue;
 import com.google.devtools.build.skyframe.NodeEntry.DependencyState;
 import com.google.devtools.build.skyframe.NodeEntry.DirtyType;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
+import com.google.devtools.build.skyframe.SkyFunction.Environment.ClassToInstanceMapSkyKeyComputeState;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import com.google.devtools.build.skyframe.SkyFunctionException.ReifiedSkyFunctionException;
 import com.google.testing.junit.testparameterinjector.TestParameter;
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -270,26 +290,28 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
 
   private EvaluationResult<SkyValue> evaluate(GraphTester tester, SkyKey key, long version)
       throws InterruptedException {
-    ParallelEvaluator evaluator =
-        new ParallelEvaluator(
-            graph,
-            IntVersion.of(version),
-            Version.minimal(),
-            tester.getSkyFunctionMap(),
-            new StoredEventHandler(),
-            new EmittedEventState(),
-            EventFilter.FULL_STORAGE,
-            ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
-            new DirtyAndInflightTrackingProgressReceiver(EvaluationProgressReceiver.NULL),
-            GraphInconsistencyReceiver.THROWING,
-            AbstractQueueVisitor.create(
-                "disk-graph-test", 4, ParallelEvaluatorErrorClassifier.instance()),
-            new SimpleCycleDetector(true),
-            UnnecessaryTemporaryStateDropperReceiver.NULL,
-            unused -> false);
-    EvaluationResult<SkyValue> result = evaluator.eval(ImmutableList.of(key));
+    EvaluationResult<SkyValue> result = evaluator(tester, version).eval(ImmutableList.of(key));
     assertThat(result.hasError()).isFalse();
     return result;
+  }
+
+  private ParallelEvaluator evaluator(GraphTester tester, long version) {
+    return new ParallelEvaluator(
+        graph,
+        IntVersion.of(version),
+        Version.minimal(),
+        tester.getSkyFunctionMap(),
+        new StoredEventHandler(),
+        new EmittedEventState(),
+        EventFilter.FULL_STORAGE,
+        ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
+        new DirtyAndInflightTrackingProgressReceiver(EvaluationProgressReceiver.NULL),
+        GraphInconsistencyReceiver.THROWING,
+        AbstractQueueVisitor.create(
+            "disk-graph-test", 4, ParallelEvaluatorErrorClassifier.instance()),
+        new SimpleCycleDetector(true),
+        UnnecessaryTemporaryStateDropperReceiver.NULL,
+        unused -> false);
   }
 
   @Test
@@ -1141,6 +1163,387 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
 
   private static final class WindowState implements SkyKeyComputeState {
     int next;
+  }
+
+  @Test
+  public void invocationWindowReturnsCompactedCreditsWhileSiblingRemainsBlocked(
+      @TestParameter boolean cachedFirstFastChild) throws Exception {
+    try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
+      DiskController controller = new DiskController(ledger.id, ledger, 2);
+      openInvocationGraph(controller, new GrowthLimits(3, 2, 2, 2, 2, 64));
+      GraphTester tester = new GraphTester();
+      SettableFuture<Void> releaseSlow = SettableFuture.create();
+      SkyKey slow = key("receipt-slow");
+      tester
+          .getOrCreate(slow)
+          .setBuilder(
+              (unused, env) -> {
+                if (!releaseSlow.isDone()) {
+                  env.dependOnFuture(releaseSlow);
+                  return null;
+                }
+                return new StringValue("slow");
+              });
+      List<SkyKey> children = new ArrayList<>();
+      children.add(slow);
+      AtomicInteger fastComputations = new AtomicInteger();
+      for (int i = 0; i < 256; i++) {
+        boolean last = i == 255;
+        SkyKey child = key("receipt-fast-" + i);
+        children.add(child);
+        tester
+            .getOrCreate(child)
+            .setBuilder(
+                (unused, env) -> {
+                  fastComputations.incrementAndGet();
+                  assertThat(releaseSlow.isDone()).isFalse();
+                  if (last) {
+                    assertThat(ledger.records.get()).isEqualTo(255);
+                    releaseSlow.set(null);
+                  }
+                  return new StringValue("fast");
+                });
+      }
+      if (cachedFirstFastChild) {
+        evaluate(tester, children.get(1), 1);
+      }
+      ParallelEvaluator evaluator = evaluator(tester, 2);
+      AtomicBoolean droppedCursor = new AtomicBoolean();
+      AtomicInteger peakEdges = new AtomicInteger();
+      installInvocationController(
+          tester,
+          controller,
+          children,
+          () -> {
+            if (ledger.records.get() >= 128
+                && evaluator
+                        .evaluatorContext
+                        .invocationController(controller)
+                        .pendingCountForTesting()
+                    == 2
+                && droppedCursor.compareAndSet(false, true)) {
+              evaluator.stateCache.invalidateAll();
+            }
+          },
+          peakEdges);
+
+      EvaluationResult<SkyValue> result = evaluateInvocation(controller, evaluator);
+
+      assertThat(result.hasError()).isFalse();
+      assertThat(result.get(controller)).isEqualTo(new StringValue("receipts complete"));
+      assertThat(droppedCursor.get()).isTrue();
+      assertThat(fastComputations.get()).isEqualTo(256);
+      assertThat(ledger.records.get()).isEqualTo(257);
+      assertThat(peakEdges.get()).isAtMost(2);
+      assertThat(disk.get(null, Reason.OTHER, controller).getDirectDeps()).isEmpty();
+      assertThat(evaluator.evaluatorContext.invocationController(controller).retiredForTesting())
+          .isEqualTo(257);
+      assertThat(disk.snapshot().peakActiveDelegates()).isAtMost(3);
+      assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+      assertThat(disk.snapshot().capacityRejections()).isEqualTo(0);
+      for (SkyKey child : children) {
+        assertThat(disk.get(null, Reason.OTHER, child).getReverseDepsForDoneEntry()).isEmpty();
+      }
+      disk.remove(controller);
+      assertThat(disk.getIfPresent(controller)).isNull();
+      // Every native evaluation injects this sentinel independently of the controller's children.
+      assertThat(disk.getIfPresent(ErrorTransienceValue.KEY).isDone()).isTrue();
+      assertThat(disk.snapshot().doneNodes()).isEqualTo(children.size() + 1);
+      evaluate(tester, children.get(1), 3);
+      evaluate(tester, children.getLast(), 4);
+      assertThat(fastComputations.get()).isEqualTo(256);
+      GcFinalization.awaitDone(() -> disk.snapshot().liveWrappers() == 0);
+      assertThat(disk.snapshot().reservedBytes()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void ordinaryDependencyRemovalDoesNotReturnBackingCapacityCredit() throws Exception {
+    reopenWithGrowthLimits(new GrowthLimits(1, 1, 1, 1, 1, 16));
+    NodeEntry ordinary = startNode("ordinary-removal");
+    ordinary.addSingletonTemporaryDirectDep(key("first"));
+    ordinary.removeUnfinishedDeps(Set.of(key("first")));
+    assertThat(ordinary.getTemporaryDirectDeps().numElements()).isEqualTo(0);
+    assertThrows(
+        DiskBackedProcessableGraph.CapacityException.class,
+        () -> ordinary.addSingletonTemporaryDirectDep(key("second")));
+    assertThat(ordinary.getTemporaryDirectDeps().numElements()).isEqualTo(0);
+    disk.remove(key("ordinary-removal"));
+    assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+  }
+
+  @Test
+  public void failedInvocationRetirementCannotCertifyReusableGraph() throws Exception {
+    try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
+      DiskController controller = new DiskController(ledger.id, ledger, 1);
+      openInvocationGraph(controller, new GrowthLimits(1, 1, 1, 1, 1, 64));
+      NodeEntry entry =
+          disk.createIfAbsentBatch(null, Reason.OTHER, List.of(controller)).get(controller);
+      entry.addReverseDepAndCheckIfDone(null);
+      entry.markRebuilding();
+      entry.addSingletonTemporaryDirectDep(key("declared"));
+      assertThrows(
+          IllegalStateException.class,
+          () -> entry.retireInvocationDependencies(Set.of(key("undeclared"))));
+      assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, disk::snapshot);
+      disk.close();
+      assertThrows(
+          IOException.class,
+          () -> new DiskBackedProcessableGraph(path, new InvocationCodec(controller), LIMITS));
+    }
+  }
+
+  @Test
+  public void invocationLedgerFailureAbortsDiskGraphWithoutWaitingForBlockedSibling()
+      throws Exception {
+    try (InvocationLedger ledger = new InvocationLedger(temporaryFolder.newFile().toPath())) {
+      DiskController controller = new DiskController(ledger.id, ledger, 2);
+      openInvocationGraph(controller, new GrowthLimits(3, 2, 2, 2, 2, 64));
+      GraphTester tester = new GraphTester();
+      SkyKey slow = key("blocked-receipt");
+      SkyKey failure = key("failed-receipt");
+      SettableFuture<Void> blocked = SettableFuture.create();
+      tester
+          .getOrCreate(slow)
+          .setBuilder(
+              (unused, env) -> {
+                // Evaluator abort may cancel its wait, but must never release this external gate.
+                env.dependOnFuture(Futures.nonCancellationPropagating(blocked));
+                return null;
+              });
+      tester.set(failure, new StringValue("completed child"));
+      ledger.failRecord = failure;
+      installInvocationController(
+          tester, controller, List.of(slow, failure), () -> {}, new AtomicInteger());
+      try {
+        EvaluationResult<SkyValue> result = evaluateInvocation(controller, evaluator(tester, 1));
+        assertThat(result.hasError()).isTrue();
+        assertThat(result.getError(controller).getException())
+            .hasMessageThat()
+            .contains("ledger failed");
+        assertThat(blocked.isDone()).isFalse();
+        assertThat(blocked.isCancelled()).isFalse();
+        assertThat(ledger.records.get()).isEqualTo(0);
+        assertThat(ledger.contains(failure).get()).isFalse();
+        assertThat(disk.getIfPresent(controller).isDone()).isFalse();
+        // ParallelEvaluator leaves interrupted in-flight generations for its caller's cleanup.
+        // Retire the abandoned root and child only after eval has quiesced; the successful child
+        // stays on disk and remains reusable without a completion receipt.
+        NodeEntry completed = disk.get(null, Reason.OTHER, failure);
+        if (completed.getReverseDepsForDoneEntry().contains(controller)) {
+          completed.removeReverseDep(controller);
+        }
+        disk.remove(controller);
+        disk.remove(slow);
+        assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+        assertThat(disk.getIfPresent(controller)).isNull();
+        assertThat(disk.get(null, Reason.OTHER, failure).getReverseDepsForDoneEntry()).isEmpty();
+        assertThat(evaluate(tester, failure, 2).get(failure))
+            .isEqualTo(new StringValue("completed child"));
+      } finally {
+        blocked.cancel(true);
+      }
+    }
+  }
+
+  private void openInvocationGraph(DiskController controller, GrowthLimits growthLimits)
+      throws IOException {
+    disk.close();
+    path = temporaryFolder.getRoot().toPath().resolve("invocation-graph.sqlite");
+    disk =
+        new DiskBackedProcessableGraph(path, new InvocationCodec(controller), LIMITS, growthLimits);
+    graph = disk;
+  }
+
+  private static void installInvocationController(
+      GraphTester tester,
+      DiskController controller,
+      List<SkyKey> children,
+      Runnable observer,
+      AtomicInteger peakEdges) {
+    tester
+        .getOrCreate(controller)
+        .setBuilder(
+            (unused, env) -> {
+              peakEdges.accumulateAndGet(env.getTemporaryDirectDeps().numElements(), Math::max);
+              observer.run();
+              ClassToInstanceMapSkyKeyComputeState states =
+                  env.getState(ClassToInstanceMapSkyKeyComputeState::new);
+              PartialReevaluationMailbox.from(states).getMail();
+              InvocationCursor cursor =
+                  states.getInstance(InvocationCursor.class, InvocationCursor::new);
+              for (Iterator<SkyKey> iterator = cursor.pending.iterator(); iterator.hasNext(); ) {
+                if (env.requestInvocationCompletion(iterator.next())) {
+                  iterator.remove();
+                  cursor.completed++;
+                }
+              }
+              while (cursor.pending.size() < controller.maxPendingCompletions()
+                  && cursor.next < children.size()) {
+                SkyKey child = children.get(cursor.next++);
+                if (env.requestInvocationCompletion(child)) {
+                  cursor.completed++;
+                } else {
+                  cursor.pending.add(child);
+                }
+              }
+              return cursor.completed == children.size()
+                  ? new StringValue("receipts complete")
+                  : null;
+            });
+  }
+
+  private static EvaluationResult<SkyValue> evaluateInvocation(
+      DiskController controller, ParallelEvaluator evaluator) throws Exception {
+    AtomicReference<EvaluationResult<SkyValue>> result = new AtomicReference<>();
+    TestThread thread = new TestThread(() -> result.set(evaluator.eval(List.of(controller))));
+    thread.start();
+    try {
+      thread.joinAndAssertState(60_000);
+    } finally {
+      if (thread.isAlive()) {
+        thread.interrupt();
+        thread.join(10_000);
+      }
+    }
+    return result.get();
+  }
+
+  private static final class InvocationCursor implements SkyKeyComputeState {
+    int next;
+    int completed;
+    final LinkedHashSet<SkyKey> pending = new LinkedHashSet<>();
+  }
+
+  private record DiskController(
+      UUID invocationId, InvocationDependencyLedger completionLedger, int maxPendingCompletions)
+      implements InvocationControllerKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctionName.FOR_TESTING;
+    }
+  }
+
+  /** One live invocation identity only: deliberately no production key codec or restart claim. */
+  private static final class InvocationCodec extends TestCodec {
+    private final DiskController controller;
+
+    InvocationCodec(DiskController controller) {
+      this.controller = controller;
+    }
+
+    @Override
+    public String formatId() {
+      return "disk-graph-test-invocation-v1:" + controller.invocationId();
+    }
+
+    @Override
+    public byte[] encodeKey(SkyKey key, int limit) throws IOException {
+      if (key.equals(controller)) {
+        if (limit < 17) {
+          throw new IOException("Invocation key exceeds limit");
+        }
+        UUID id = controller.invocationId();
+        return ByteBuffer.allocate(17)
+            .put((byte) 4)
+            .putLong(id.getMostSignificantBits())
+            .putLong(id.getLeastSignificantBits())
+            .array();
+      }
+      return super.encodeKey(key, limit);
+    }
+
+    @Override
+    public SkyKey decodeKey(byte[] bytes) throws IOException {
+      if (bytes.length != 0 && bytes[0] == 4) {
+        if (!Arrays.equals(bytes, encodeKey(controller, 17))) {
+          throw new IOException("Foreign invocation identity");
+        }
+        return controller;
+      }
+      return super.decodeKey(bytes);
+    }
+  }
+
+  /** Asynchronous durable test ledger with exact rows and no resident completed-key index. */
+  private static final class InvocationLedger implements InvocationDependencyLedger, AutoCloseable {
+    final UUID id = UUID.randomUUID();
+    final AtomicInteger records = new AtomicInteger();
+    private final Path path;
+    private final AtomicBoolean claimed = new AtomicBoolean();
+    private final ListeningExecutorService io =
+        MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor());
+    @Nullable private volatile SkyKey failRecord;
+
+    InvocationLedger(Path path) {
+      this.path = path;
+    }
+
+    @Override
+    public void claim(UUID invocationId) {
+      if (!id.equals(invocationId) || !claimed.compareAndSet(false, true)) {
+        throw new IllegalStateException("Invocation ledger session cannot be reused");
+      }
+    }
+
+    private byte[] encode(SkyKey key) throws IOException {
+      return new TestCodec().encodeKey(key, 4096);
+    }
+
+    @Override
+    public ListenableFuture<Boolean> contains(SkyKey key) {
+      return io.submit(() -> containsBytes(encode(key)));
+    }
+
+    private boolean containsBytes(byte[] expected) throws IOException {
+      try (DataInputStream input = new DataInputStream(Files.newInputStream(path))) {
+        while (input.available() != 0) {
+          int size = input.readInt();
+          if (size <= 0 || size > 4096) {
+            throw new IOException("Invalid receipt size");
+          }
+          byte[] stored = input.readNBytes(size);
+          if (stored.length != size) {
+            throw new EOFException("Incomplete receipt");
+          }
+          if (Arrays.equals(expected, stored)) {
+            return true;
+          }
+        }
+        return false;
+      }
+    }
+
+    @Override
+    public ListenableFuture<Void> record(SkyKey key) {
+      return io.submit(
+          () -> {
+            if (key.equals(failRecord)) {
+              throw new IOException("Injected receipt write failure");
+            }
+            byte[] bytes = encode(key);
+            if (!containsBytes(bytes)) {
+              ByteBuffer buffer =
+                  ByteBuffer.allocate(Integer.BYTES + bytes.length).putInt(bytes.length).put(bytes);
+              buffer.flip();
+              try (FileChannel channel =
+                  FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+                while (buffer.hasRemaining()) {
+                  channel.write(buffer);
+                }
+                channel.force(true);
+              }
+              records.incrementAndGet();
+            }
+            return null;
+          });
+    }
+
+    @Override
+    public void close() throws InterruptedException {
+      io.shutdownNow();
+      assertThat(io.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   private static boolean hasCapacityCause(Throwable failure) {

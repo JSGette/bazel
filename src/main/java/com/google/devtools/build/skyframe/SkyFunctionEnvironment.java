@@ -85,7 +85,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   private boolean building = true;
   @Nullable private ParallelEvaluatorContext.ValueLeaseOwner valueLeases;
   @Nullable private SkyValueReference.UnavailableException referenceFailure;
-  @Nullable private InvocationDependencyState.Failure invocationFailure;
+  @Nullable private InvocationDependencyLedger.Failure invocationFailure;
   private boolean invocationChildRead;
   private SkyKey depErrorKey = null;
 
@@ -319,17 +319,20 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       boolean complete = controller.request(child);
       valuesMissing |= !complete;
       return complete;
-    } catch (InvocationDependencyState.Failure failure) {
+    } catch (InvocationDependencyLedger.Failure failure) {
       invocationFailure = failure;
       valuesMissing = true;
       return false;
     }
   }
 
-  private void checkInvocationValueRead() {
+  private void checkInvocationValueRead(@Nullable SkyKey depKey) {
     checkState(
-        !(skyKey instanceof InvocationControllerKey) || invocationChildRead,
-        "Invocation controllers may only request completion, not semantic values");
+        !(skyKey instanceof InvocationControllerKey controller)
+            || invocationChildRead
+            || (depKey != null && !controller.isCompletionOnlyDependency(depKey)),
+        "Invocation completion children are not semantic values: %s",
+        depKey);
   }
 
   @Nullable
@@ -359,9 +362,9 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   }
 
   void processInvocationCompletions(NodeEntry entry, @Nullable SkyValue result)
-      throws InvocationDependencyState.Failure, InterruptedException {
+      throws InvocationDependencyLedger.Failure, InterruptedException {
     if (result instanceof SkyFunction.Reset && evaluatorContext.hasInvocationController()) {
-      throw new InvocationDependencyState.Failure(
+      throw new InvocationDependencyLedger.Failure(
           "Reset and rewind are unsupported during an invocation controller evaluation", null);
     }
     if (invocationFailure != null) {
@@ -625,7 +628,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
           @Nullable Class<E4> exceptionClass4)
           throws E1, E2, E3, E4, InterruptedException {
     checkActive();
-    checkInvocationValueRead();
+    checkInvocationValueRead(depKey);
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     SkyValue depValue = lookupRequestedDep(depKey);
     if (depValue != null) {
@@ -645,7 +648,6 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   public SkyframeLookupResult getValuesAndExceptions(Iterable<? extends SkyKey> depKeys)
       throws InterruptedException {
     checkActive();
-    checkInvocationValueRead();
 
     // Lazily initialized when we encounter a missing key and the graph's lookup hint indicates that
     // the key should be requested in a batch. If the graph supports efficient lookups of individual
@@ -654,6 +656,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     for (SkyKey depKey : depKeys) {
+      checkInvocationValueRead(depKey);
       SkyValue value = lookupRequestedDep(depKey);
       if (value == PENDING_MARKER) {
         continue; // Duplicate key in this request.
@@ -759,7 +762,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
       @Nullable Class<E2> exceptionClass2,
       @Nullable Class<E3> exceptionClass3)
       throws E1, E2, E3 {
-    checkInvocationValueRead();
+    checkInvocationValueRead(depKey);
     return unwrapOrThrow(
         depKey,
         maybeGetValueFromErrorOrDeps(depKey),
@@ -771,7 +774,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   @Override // SkyframeLookupResult implementation.
   public boolean queryDep(SkyKey depKey, QueryDepCallback resultCallback) {
-    checkInvocationValueRead();
+    checkInvocationValueRead(depKey);
     SkyValue maybeWrappedValue = maybeGetValueFromErrorOrDeps(depKey);
     if (maybeWrappedValue == null) {
       BugReport.sendNonFatalBugReport(
@@ -960,7 +963,11 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   @Nullable
   private SkyValue resolveReference(@Nullable SkyValue value) {
-    return value instanceof SkyValueReference reference ? getValueFromReference(reference) : value;
+    // All entry points have already checked the dependency key's immutable partition. Do not
+    // expose this keyed authorization through the public, unkeyed reference API.
+    return value instanceof SkyValueReference reference
+        ? acquireValueFromReference(reference)
+        : value;
   }
 
   @Override
@@ -968,6 +975,7 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   public SkyValueReference getDependencyValueReference(SkyKey depKey, SkyValue resolvedValue) {
     checkActive();
     checkNotNull(depKey);
+    checkInvocationValueRead(depKey);
     checkNotNull(resolvedValue);
     SkyValue raw = newlyRequestedDepsValues.get(depKey);
     if (raw == null) {
@@ -995,7 +1003,12 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
   @Override
   @Nullable
   public SkyValue getValueFromReference(SkyValueReference reference) {
-    checkInvocationValueRead();
+    checkInvocationValueRead(null);
+    return acquireValueFromReference(reference);
+  }
+
+  @Nullable
+  private SkyValue acquireValueFromReference(SkyValueReference reference) {
     checkActive();
     if (valueLeases == null) {
       valueLeases = evaluatorContext.valueLeases(skyKey);
@@ -1205,6 +1218,13 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
     // callbacks return. Detach this generation first, but keep its pins through those callbacks.
     evaluatorContext.detachValueLeases(skyKey, valueLeases);
     try {
+      InvocationDependencyState controller = evaluatorContext.invocationController(skyKey);
+      if (controller != null) {
+        // Compute may return before an ordinary dependency's native signal arrives. Close only
+        // after commit readiness has been established, so that such a retry can still read its
+        // receipts. Fence future listeners before DONE to avoid resurrecting a completed mailbox.
+        controller.stopWakeups();
+      }
       Set<SkyKey> reverseDeps =
           primaryEntry.setValue(
               valueWithMetadata, evaluatorContext.getGraphVersion(), maxTransitiveSourceVersion);
@@ -1256,12 +1276,12 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   @Override
   public void registerDependencies(Iterable<SkyKey> keys) {
-    checkInvocationValueRead();
     checkState(
         maxTransitiveSourceVersion == null,
         "Dependency registration not supported when tracking max transitive source versions");
     int sizeBeforeRequest = newlyRequestedDepsValues.size();
     for (SkyKey key : keys) {
+      checkInvocationValueRead(key);
       if (!previouslyRequestedDepsValues.containsKey(key)) {
         newlyRequestedDepsValues.putIfAbsent(key, MANUALLY_REGISTERED_MARKER);
       }
@@ -1346,7 +1366,6 @@ public class SkyFunctionEnvironment extends AbstractSkyFunctionEnvironment
 
   @Override
   public SkyframeLookupResult getLookupHandleForPreviouslyRequestedDeps() {
-    checkInvocationValueRead();
     checkActive();
     return this;
   }
