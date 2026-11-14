@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.starlarkbuildapi.platform.PlatformConfigurationApi;
 import com.google.devtools.build.lib.util.RegexFilter;
 import java.util.Collection;
+import java.util.Objects;
 import java.util.regex.Pattern;
 
 /** A configuration fragment describing the current platform configuration. */
@@ -48,6 +49,35 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
     this.targetPlatform = platformOptions.computeTargetPlatform();
     this.extraToolchains = ImmutableList.copyOf(platformOptions.getExtraToolchains());
     this.toolchainResolutionDebugRegexFilter = platformOptions.getToolchainResolutionDebug();
+  }
+
+  private PlatformConfiguration(
+      Label hostPlatform,
+      ImmutableList<String> extraExecutionPlatforms,
+      Label targetPlatform,
+      ImmutableList<String> extraToolchains,
+      RegexFilter debugFilter) {
+    this.hostPlatform = Objects.requireNonNull(hostPlatform);
+    this.extraExecutionPlatforms = Objects.requireNonNull(extraExecutionPlatforms);
+    this.targetPlatform = Objects.requireNonNull(targetPlatform);
+    this.extraToolchains = Objects.requireNonNull(extraToolchains);
+    this.toolchainResolutionDebugRegexFilter = Objects.requireNonNull(debugFilter);
+  }
+
+  /** Restores observed fields without selecting a target platform or copying current options. */
+  public static PlatformConfiguration fromSerialization(
+      Label hostPlatform,
+      ImmutableList<String> extraExecutionPlatforms,
+      Label targetPlatform,
+      ImmutableList<String> extraToolchains,
+      RegexFilter debugFilter) {
+    return new PlatformConfiguration(
+        hostPlatform, extraExecutionPlatforms, targetPlatform, extraToolchains, debugFilter);
+  }
+
+  /** The exact filter occurrence, including sharing with an independently stored options leaf. */
+  public final RegexFilter toolchainResolutionDebugFilterForSerialization() {
+    return toolchainResolutionDebugRegexFilter;
   }
 
   @Override

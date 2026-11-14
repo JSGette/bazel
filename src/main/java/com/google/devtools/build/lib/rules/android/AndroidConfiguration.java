@@ -213,7 +213,6 @@ public class AndroidConfiguration extends Fragment implements AndroidConfigurati
         help = "Whether to include supported Java 8 libraries in apps for legacy devices.")
     public abstract boolean getDesugarJava8Libs();
 
-
     @Option(
         name = "experimental_incremental_dexing_after_proguard",
         defaultValue = "50",
@@ -226,9 +225,6 @@ public class AndroidConfiguration extends Fragment implements AndroidConfigurati
             "Whether to use incremental dexing tools when building proguarded Android binaries.  "
                 + "Values > 0 turn the feature on, values > 1 run that many dexbuilder shards.")
     public abstract int getIncrementalDexingShardsAfterProguard();
-
-
-
 
     // Do not use on the command line.
     // This flag is intended to be updated as we add supported flags to the incremental dexing tools
@@ -433,7 +429,6 @@ public class AndroidConfiguration extends Fragment implements AndroidConfigurati
         help = "Tracking flag for when multiplexed dexing and desugaring workers are enabled.")
     public abstract boolean getPersistentMultiplexDexDesugar();
 
-
     @Option(
         name = "legacy_main_dex_list_generator",
         // TODO(b/147692286): Update this default value to R8's GenerateMainDexList binary after
@@ -560,6 +555,111 @@ public class AndroidConfiguration extends Fragment implements AndroidConfigurati
     }
   }
 
+  /** Exact materialized state; does not run option normalization or native derivation again. */
+  private AndroidConfiguration(
+      ConfigurationDistinguisher configurationDistinguisher,
+      int incrementalDexingShardsAfterProguard,
+      ImmutableList<String> dexoptsSupportedInDexSharder,
+      boolean desugarJava8,
+      boolean desugarJava8Libs,
+      boolean useAndroidResourceShrinking,
+      boolean useAndroidResourceCycleShrinking,
+      boolean useAndroidResourcePathShortening,
+      boolean useAndroidResourceNameObfuscation,
+      ManifestMergerOrder manifestMergerOrder,
+      ApkSigningMethod apkSigningMethod,
+      boolean compressJavaResources,
+      boolean exportsManifestDefault,
+      boolean fixedResourceNeverlinking,
+      boolean persistentBusyboxTools,
+      boolean persistentMultiplexBusyboxTools,
+      boolean persistentDexDesugar,
+      boolean persistentMultiplexDexDesugar,
+      @Nullable Label legacyMainDexListGenerator,
+      @Nullable Label optimizingDexer,
+      boolean getJavaResourcesFromOptimizedJar,
+      boolean disableAndroidFragment) {
+    this.configurationDistinguisher = configurationDistinguisher;
+    this.incrementalDexingShardsAfterProguard = incrementalDexingShardsAfterProguard;
+    this.dexoptsSupportedInDexSharder = dexoptsSupportedInDexSharder;
+    this.desugarJava8 = desugarJava8;
+    this.desugarJava8Libs = desugarJava8Libs;
+    this.useAndroidResourceShrinking = useAndroidResourceShrinking;
+    this.useAndroidResourceCycleShrinking = useAndroidResourceCycleShrinking;
+    this.useAndroidResourcePathShortening = useAndroidResourcePathShortening;
+    this.useAndroidResourceNameObfuscation = useAndroidResourceNameObfuscation;
+    this.manifestMergerOrder = manifestMergerOrder;
+    this.apkSigningMethod = apkSigningMethod;
+    this.compressJavaResources = compressJavaResources;
+    this.exportsManifestDefault = exportsManifestDefault;
+    this.fixedResourceNeverlinking = fixedResourceNeverlinking;
+    this.persistentBusyboxTools = persistentBusyboxTools;
+    this.persistentMultiplexBusyboxTools = persistentMultiplexBusyboxTools;
+    this.persistentDexDesugar = persistentDexDesugar;
+    this.persistentMultiplexDexDesugar = persistentMultiplexDexDesugar;
+    this.legacyMainDexListGenerator = legacyMainDexListGenerator;
+    this.optimizingDexer = optimizingDexer;
+    this.getJavaResourcesFromOptimizedJar = getJavaResourcesFromOptimizedJar;
+    this.disableAndroidFragment = disableAndroidFragment;
+  }
+
+  /** Restores audited native fields without retaining or reconstructing an Options object. */
+  public static AndroidConfiguration fromSerialization(
+      ConfigurationDistinguisher configurationDistinguisher,
+      int incrementalDexingShardsAfterProguard,
+      ImmutableList<String> dexoptsSupportedInDexSharder,
+      boolean desugarJava8,
+      boolean desugarJava8Libs,
+      boolean useAndroidResourceShrinking,
+      boolean useAndroidResourceCycleShrinking,
+      boolean useAndroidResourcePathShortening,
+      boolean useAndroidResourceNameObfuscation,
+      ManifestMergerOrder manifestMergerOrder,
+      ApkSigningMethod apkSigningMethod,
+      boolean compressJavaResources,
+      boolean exportsManifestDefault,
+      boolean fixedResourceNeverlinking,
+      boolean persistentBusyboxTools,
+      boolean persistentMultiplexBusyboxTools,
+      boolean persistentDexDesugar,
+      boolean persistentMultiplexDexDesugar,
+      @Nullable Label legacyMainDexListGenerator,
+      @Nullable Label optimizingDexer,
+      boolean getJavaResourcesFromOptimizedJar,
+      boolean disableAndroidFragment) {
+    return new AndroidConfiguration(
+        configurationDistinguisher,
+        incrementalDexingShardsAfterProguard,
+        dexoptsSupportedInDexSharder,
+        desugarJava8,
+        desugarJava8Libs,
+        useAndroidResourceShrinking,
+        useAndroidResourceCycleShrinking,
+        useAndroidResourcePathShortening,
+        useAndroidResourceNameObfuscation,
+        manifestMergerOrder,
+        apkSigningMethod,
+        compressJavaResources,
+        exportsManifestDefault,
+        fixedResourceNeverlinking,
+        persistentBusyboxTools,
+        persistentMultiplexBusyboxTools,
+        persistentDexDesugar,
+        persistentMultiplexDexDesugar,
+        legacyMainDexListGenerator,
+        optimizingDexer,
+        getJavaResourcesFromOptimizedJar,
+        disableAndroidFragment);
+  }
+
+  public ConfigurationDistinguisher configurationDistinguisherForSerialization() {
+    return configurationDistinguisher;
+  }
+
+  public boolean disableAndroidFragmentForSerialization() {
+    return disableAndroidFragment;
+  }
+
   @Override
   public boolean shouldInclude() {
     return !disableAndroidFragment;
@@ -570,8 +670,6 @@ public class AndroidConfiguration extends Fragment implements AndroidConfigurati
   public int incrementalDexingShardsAfterProguard() {
     return incrementalDexingShardsAfterProguard;
   }
-
-
 
   /** dx flags supported in dexsharder actions. */
   @Override

@@ -11,6 +11,33 @@ filegroup(
 )
 
 java_library(
+    name = "native_android_configuration_codec",
+    srcs = ["NativeAndroidConfigurationCodec.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/rules/android",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
+    name = "native_platform_configuration_codec",
+    srcs = ["NativePlatformConfigurationCodec.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        "//src/main/java/com/google/devtools/build/lib/analysis:platform_configuration",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/util",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_proto_configuration_codec",
     srcs = ["NativeProtoConfigurationCodec.java"],
     deps = [

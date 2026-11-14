@@ -70,7 +70,7 @@ import net.starlark.java.eval.Tuple;
  * lookup, dynamic codec, class name loading, or shared-value service participates in restoration.
  * The supplied classes are trusted configuration of this codec, never names from a record. Their
  * OptionDefinitions establish the finite field/enum schema. Unknown value shapes fail explicitly.
- * Register with {@link #registerWith} so native option occurrences, PathFragments and
+ * Register with {@link #registerWith} so native option occurrences, PathFragments, RegexFilters and
  * identity-sensitive sharding strategies share the enclosing operation's memo. Other option fields
  * are restored by their typed value semantics; this codec does not claim general identity
  * preservation for every inner collection or scalar.
@@ -80,7 +80,7 @@ import net.starlark.java.eval.Tuple;
  * interners, and regex implementations still require separate ownership accounting.
  */
 public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> {
-  private static final int VERSION = 3;
+  private static final int VERSION = 4;
   private static final int MAX_CLASSES = 64;
   private static final int MAX_FIELDS = 1024;
   private static final Shape STRING = new Shape(String.class, null, null);
@@ -151,7 +151,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     var schemas = ImmutableList.<FragmentSchema>builder();
     var ids = ImmutableMap.<Class<? extends FragmentOptions>, Integer>builder();
     MessageDigest digest = digest();
-    schemaText(digest, "strict-native-build-options-v3");
+    schemaText(digest, "strict-native-build-options-v4");
     schemaText(digest, "shared-configuration-collections=" + memoizeConfigurationCollections);
     schemaText(digest, runtimeIdentity);
     schemaText(digest, System.getProperty("java.runtime.version", "unknown"));
@@ -201,7 +201,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
   }
 
   public String formatId() {
-    return "strict-native-build-options-v3:" + HexFormat.of().formatHex(schemaDigest);
+    return "strict-native-build-options-v4:" + HexFormat.of().formatHex(schemaDigest);
   }
 
   /** Registers the finite options and identity-sensitive scalar codecs into one operation memo. */
@@ -209,7 +209,55 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
     registry.add(this);
     registry.add(new FragmentOptionsCodec());
     registry.add(new PathFragmentCodec());
+    registry.add(new RegexFilterCodec());
     registry.add(new TestShardingStrategyCodec());
+  }
+
+  /**
+   * Exact pattern inputs, shared with materialized fragments rather than reparsed converter text.
+   */
+  private final class RegexFilterCodec implements ObjectCodec<RegexFilter> {
+    @Override
+    public Class<RegexFilter> getEncodedClass() {
+      return RegexFilter.class;
+    }
+
+    @Override
+    public boolean autoRegister() {
+      return false;
+    }
+
+    @Override
+    public void serialize(SerializationContext context, RegexFilter filter, CodedOutputStream out)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      admission.reserveObjects(1);
+      RegexFilter.SerializationData data = filter.serializationData();
+      checkPattern(data.inclusion());
+      checkPattern(data.exclusion());
+      writeValue(context, out, STRING, data.inclusion(), admission);
+      writeValue(context, out, STRING, data.exclusion(), admission);
+      writeValue(context, out, STRING, data.originalInput(), admission);
+    }
+
+    @Override
+    public RegexFilter deserialize(DeserializationContext context, CodedInputStream in)
+        throws SerializationException, IOException {
+      Admission admission = requireAdmission(context);
+      String include = (String) readValue(context, in, STRING, admission);
+      String exclude = (String) readValue(context, in, STRING, admission);
+      String original = (String) readValue(context, in, STRING, admission);
+      checkPattern(include);
+      checkPattern(exclude);
+      admission.reserveObjects(1 + (include == null ? 0 : 1) + (exclude == null ? 0 : 1));
+      admission.reserveBytes(32);
+      try {
+        return RegexFilter.fromSerializationData(
+            new RegexFilter.SerializationData(include, exclude, original));
+      } catch (PatternSyntaxException e) {
+        throw new SerializationException("Invalid option regex", e);
+      }
+    }
   }
 
   /** One finite schema, shared by BuildOptions and fragments retaining the same options leaf. */
@@ -722,12 +770,7 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         }
       } else if (type == RegexFilter.class) {
         requireClass(value, RegexFilter.class);
-        RegexFilter.SerializationData data = ((RegexFilter) value).serializationData();
-        checkPattern(data.inclusion());
-        checkPattern(data.exclusion());
-        writeValue(context, out, STRING, data.inclusion(), a);
-        writeValue(context, out, STRING, data.exclusion(), a);
-        writeValue(context, out, STRING, data.originalInput(), a);
+        context.serialize(value, out);
       } else if (type == PerLabelOptions.class) {
         requireClass(value, PerLabelOptions.class);
         writeValue(context, out, REGEX, ((PerLabelOptions) value).getRegexFilter(), a);
@@ -927,17 +970,11 @@ public final class NativeBuildOptionsCodec implements ObjectCodec<BuildOptions> 
         };
       }
       if (type == RegexFilter.class) {
-        String include = (String) readValue(context, in, STRING, a);
-        String exclude = (String) readValue(context, in, STRING, a);
-        String original = (String) readValue(context, in, STRING, a);
-        checkPattern(include);
-        checkPattern(exclude);
-        try {
-          return RegexFilter.fromSerializationData(
-              new RegexFilter.SerializationData(include, exclude, original));
-        } catch (PatternSyntaxException e) {
-          throw new SerializationException("Invalid option regex", e);
+        Object value = context.deserialize(in);
+        if (!(value instanceof RegexFilter filter)) {
+          throw failure("Expected native option regex memo value");
         }
+        return filter;
       }
       if (type == PerLabelOptions.class) {
         var filter = (RegexFilter) readValue(context, in, REGEX, a);
