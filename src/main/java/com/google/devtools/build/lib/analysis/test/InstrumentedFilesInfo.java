@@ -64,6 +64,23 @@ public final class InstrumentedFilesInfo extends NativeInfo implements Instrumen
     this.reportedToActualSources = reportedToActualSources;
   }
 
+  /** Exact materialized-field factory for audited local serialization. */
+  public static InstrumentedFilesInfo fromSerialization(
+      NestedSet<Artifact> instrumentedFiles,
+      NestedSet<Artifact> instrumentationMetadataFiles,
+      NestedSet<Artifact> baselineCoverageArtifacts,
+      NestedSet<Artifact> coverageSupportFiles,
+      ImmutableMap<String, String> coverageEnvironment,
+      NestedSet<Tuple> reportedToActualSources) {
+    return new InstrumentedFilesInfo(
+        instrumentedFiles,
+        instrumentationMetadataFiles,
+        baselineCoverageArtifacts,
+        coverageSupportFiles,
+        coverageEnvironment,
+        reportedToActualSources);
+  }
+
   @Override
   public InstrumentedFilesProvider getProvider() {
     return STARLARK_CONSTRUCTOR;
@@ -135,7 +152,7 @@ public final class InstrumentedFilesInfo extends NativeInfo implements Instrumen
    * "bazel-out/k8-fastbuild/bin/include/common/_virtual_includes/strategy/strategy.h", but its
    * actual source path is "include/common/strategy.h".
    */
-  NestedSet<Tuple> getReportedToActualSources() {
+  public NestedSet<Tuple> getReportedToActualSources() {
     return reportedToActualSources;
   }
 

@@ -332,6 +332,12 @@ public abstract class OutputGroupInfo extends StructImpl
     return new ArbitraryGroups(ImmutableSharedKeyMap.copyOf(outputGroups));
   }
 
+  /** Restores the native optimized representation with the exact group encounter order. */
+  public static OutputGroupInfo fromSerialization(
+      ImmutableMap<String, NestedSet<Artifact>> outputGroups) {
+    return createInternal(outputGroups);
+  }
+
   private OutputGroupInfo() {}
 
   @Override

@@ -182,6 +182,26 @@ public final class RuleConfiguredTarget extends AbstractConfiguredTarget {
     this.actions = actions;
   }
 
+  /** Reconstructs the complete local value without rebuilding or interning its provider payload. */
+  @VisibleForSerialization
+  public static RuleConfiguredTarget fromSerialization(
+      ActionLookupKey lookupKey,
+      NestedSet<PackageGroupContents> visibility,
+      TransitiveInfoProviderMap providers,
+      ImmutableMap<Label, ConfigMatchingProvider> configConditions,
+      ImmutableList<ConfiguredTargetKey> implicitDeps,
+      RuleClassId ruleClassId,
+      ImmutableList<ActionAnalysisMetadata> actions) {
+    return new RuleConfiguredTarget(
+        lookupKey, visibility, providers, configConditions, implicitDeps, ruleClassId, actions);
+  }
+
+  /** The exact local provider map, including native declared providers and insertion order. */
+  @VisibleForSerialization
+  public TransitiveInfoProviderMap getProvidersForSerialization() {
+    return providers;
+  }
+
   /**
    * Marker provider that indicates this target was instantiated within one or more symbolic macros.
    */

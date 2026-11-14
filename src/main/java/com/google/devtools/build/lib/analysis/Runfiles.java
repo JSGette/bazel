@@ -184,9 +184,9 @@ public final class Runfiles implements RunfilesApi {
 
   /**
    * Behavior upon finding a conflict between two runfile entries. A conflict means that two
-   * different artifacts have the same runfiles path specified.  For example, adding artifact
-   * "a.foo" at path "bar" when there is already an artifact "b.foo" at path "bar".  The policies
-   * are ordered from least strict to most strict.
+   * different artifacts have the same runfiles path specified. For example, adding artifact "a.foo"
+   * at path "bar" when there is already an artifact "b.foo" at path "bar". The policies are ordered
+   * from least strict to most strict.
    *
    * <p>Note that conflicts are found relatively late, when the manifest file is created, not when
    * the symlinks are added to runfiles.
@@ -212,6 +212,41 @@ public final class Runfiles implements RunfilesApi {
     this.rootSymlinks = Preconditions.checkNotNull(rootSymlinks);
     this.emptyFilesSupplier = Preconditions.checkNotNull(emptyFilesSupplier);
     this.conflictPolicy = conflictPolicy;
+  }
+
+  /** Exact fields for the native default-supplier subset, including an already computed cache. */
+  @VisibleForSerialization
+  public record SerializationData(
+      String prefix,
+      NestedSet<Artifact> artifacts,
+      NestedSet<SymlinkEntry> symlinks,
+      NestedSet<SymlinkEntry> rootSymlinks,
+      ConflictPolicy conflictPolicy,
+      @Nullable NestedSet<Artifact> cachedAllArtifacts) {}
+
+  /** Reads the optional cache without computing it or invoking an empty-files callback. */
+  @VisibleForSerialization
+  public SerializationData serializationData() {
+    Preconditions.checkState(
+        emptyFilesSupplier == DUMMY_EMPTY_FILES_SUPPLIER,
+        "Runfiles with a custom empty-files supplier require a separate codec");
+    return new SerializationData(
+        prefix, artifacts, symlinks, rootSymlinks, conflictPolicy, allArtifacts);
+  }
+
+  /** Restores materialized fields without builder normalization or eager cache construction. */
+  @VisibleForSerialization
+  public static Runfiles fromSerializationData(SerializationData data) {
+    Runfiles result =
+        new Runfiles(
+            Preconditions.checkNotNull(data.prefix()),
+            data.artifacts(),
+            data.symlinks(),
+            data.rootSymlinks(),
+            DUMMY_EMPTY_FILES_SUPPLIER,
+            Preconditions.checkNotNull(data.conflictPolicy()));
+    result.allArtifacts = data.cachedAllArtifacts();
+    return result;
   }
 
   @Override
@@ -437,9 +472,7 @@ public final class Runfiles implements RunfilesApi {
     return rootSymlinks;
   }
 
-  /**
-   * Returns the manifest expander specified for this runfiles tree.
-   */
+  /** Returns the manifest expander specified for this runfiles tree. */
   private EmptyFilesSupplier getEmptyFilesProvider() {
     return emptyFilesSupplier;
   }
@@ -466,9 +499,7 @@ public final class Runfiles implements RunfilesApi {
     return allArtifacts;
   }
 
-  /**
-   * Returns if there are no runfiles.
-   */
+  /** Returns if there are no runfiles. */
   public boolean isEmpty() {
     return artifacts.isEmpty() && symlinks.isEmpty() && rootSymlinks.isEmpty();
   }
@@ -547,9 +578,7 @@ public final class Runfiles implements RunfilesApi {
     /** Build the Runfiles object with this policy */
     private ConflictPolicy conflictPolicy = ConflictPolicy.WARN;
 
-    /**
-     * Only used for Runfiles.EMPTY.
-     */
+    /** Only used for Runfiles.EMPTY. */
     private Builder() {
       this.prefix = "";
     }
@@ -563,9 +592,7 @@ public final class Runfiles implements RunfilesApi {
       this.prefix = workspace;
     }
 
-    /**
-     * Builds a new Runfiles object.
-     */
+    /** Builds a new Runfiles object. */
     public Runfiles build() {
       return new Runfiles(
           prefix,
@@ -647,6 +674,7 @@ public final class Runfiles implements RunfilesApi {
       rootSymlinksBuilder.addTransitive(symlinks);
       return this;
     }
+
     /**
      * Specify a function that can create additional manifest entries based on the input entries,
      * see {@link EmptyFilesSupplier} for more details.

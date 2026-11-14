@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.PackageSpecification.PackageGroupContents;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.config.BuildConfigurationKey;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -58,6 +59,115 @@ public final class NativeAnalysisObjectCodecsTest {
         fileSystem,
         new NativeBuildOptionsCodec(ImmutableList.of(CoreOptions.class), IMPLEMENTATION),
         LIMITS);
+  }
+
+  private record TypedSets(ImmutableList<NestedSet<?>> values) {}
+
+  private NativeAnalysisObjectCodecs.Operation typedOperation(boolean checkWriter)
+      throws SerializationException {
+    var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false);
+    NativeAnalysisObjectCodecs.addTo(
+        registry, new NativeBuildOptionsCodec(ImmutableList.of(CoreOptions.class), IMPLEMENTATION));
+    registry.add(
+        NativeAnalysisObjectCodecs.typed(
+            TypedSets.class,
+            (c, value, out) -> {
+              c.serialize(value.values(), out);
+              if (checkWriter) {
+                for (NestedSet<?> set : value.values()) {
+                  NativeAnalysisObjectCodecs.checkedNestedSet(c, set, Artifact.class);
+                }
+              }
+            },
+            (c, in) -> {
+              ImmutableList<?> values = NativeAnalysisObjectCodecs.read(c, in, ImmutableList.class);
+              for (Object value : values) {
+                if (!(value instanceof NestedSet<?> set)) {
+                  throw NativeAnalysisObjectCodecs.invalid("Expected nested-set field");
+                }
+                NativeAnalysisObjectCodecs.checkedNestedSet(c, set, Artifact.class);
+              }
+              @SuppressWarnings("unchecked")
+              ImmutableList<NestedSet<?>> typed = (ImmutableList<NestedSet<?>>) values;
+              return new TypedSets(typed);
+            }));
+    return NativeAnalysisObjectCodecs.operation(registry.build(), fileSystem, LIMITS);
+  }
+
+  @Test
+  public void repeatedTypedFieldsValidateBackingDagOnceAndEachFieldInConstantWork()
+      throws Exception {
+    for (int fields : new int[] {128, 512, 2048}) {
+      var one = source("pkg/one", ArtifactOwner.NULL_OWNER);
+      var two = source("pkg/two", ArtifactOwner.NULL_OWNER);
+      NestedSet<Artifact> shared =
+          NestedSet.forDeserialization(Order.STABLE_ORDER, 2, new Object[] {one, two}, null, 0);
+      var input =
+          new TypedSets(ImmutableList.copyOf(java.util.Collections.nCopies(fields, shared)));
+      var bytes = new ByteArrayOutputStream();
+      var writer = typedOperation(true);
+      writer.serializeMemoizedToStream(input, bytes, 256);
+      var reader = typedOperation(true);
+      var restored = (TypedSets) reader.deserializeMemoized(bytes.toByteArray());
+      for (NestedSet<?> set : restored.values()) {
+        assertThat(set).isSameInstanceAs(restored.values().getFirst());
+      }
+      for (var operation : ImmutableList.of(writer, reader)) {
+        assertThat(operation.dagSnapshot().arrays()).isEqualTo(1);
+        assertThat(operation.dagSnapshot().elements()).isEqualTo(2);
+        assertThat(operation.dagSnapshot().typedChecks()).isEqualTo(fields);
+      }
+    }
+  }
+
+  @Test
+  public void memoizedNestedSetFieldsRejectWrongLeafTypesWithoutFlattening() throws Exception {
+    var artifact = source("pkg/one", ArtifactOwner.NULL_OWNER);
+    for (NestedSet<?> invalid :
+        ImmutableList.of(
+            NestedSetBuilder.create(Order.STABLE_ORDER, "wrong"),
+            NestedSet.forDeserialization(
+                Order.STABLE_ORDER,
+                3,
+                new Object[] {artifact, new Object[] {artifact, "wrong"}},
+                null,
+                0))) {
+      var input = new TypedSets(ImmutableList.of(invalid, invalid));
+      var output = new ByteArrayOutputStream();
+      // A test-only producer skips its field contract; the trusted reader must enforce it.
+      typedOperation(false).serializeMemoizedToStream(input, output, 256);
+      assertThat(
+              assertThrows(
+                  SerializationException.class,
+                  () -> typedOperation(true).deserializeMemoized(output.toByteArray())))
+          .hasMessageThat()
+          .contains("Unexpected native nested-set leaf type");
+      assertThrows(
+          SerializationException.class,
+          () ->
+              typedOperation(true)
+                  .serializeMemoizedToStream(input, new ByteArrayOutputStream(), 256));
+    }
+  }
+
+  @Test
+  public void envelopeBodyCopyReservesItsOwnObjectAndBytesBeforeAllocation() throws Exception {
+    var registry = ObjectCodecRegistry.newBuilder().setAllowDefaultCodec(false).build();
+    var exact =
+        NativeAnalysisObjectCodecs.operation(
+            registry, fileSystem, new SerializationLimits(3, 1, 1, 1, 1, 116));
+    byte[] input = {9, 8, 1, 2, 3, 4};
+    assertThat(exact.copyInput(input, 2)).isEqualTo(new byte[] {1, 2, 3, 4});
+    assertThat(exact.snapshot().objects()).isEqualTo(3);
+    assertThat(exact.snapshot().allocationBytes()).isEqualTo(116);
+    var shortBudget =
+        NativeAnalysisObjectCodecs.operation(
+            registry, fileSystem, new SerializationLimits(3, 1, 1, 1, 1, 115));
+    assertThrows(SerializationException.class, () -> shortBudget.copyInput(input, 2));
+    assertThat(shortBudget.snapshot().allocationBytes()).isEqualTo(96);
+    var used = codecs();
+    used.deserializeMemoized(encode("value"));
+    assertThrows(SerializationException.class, () -> used.copyInput(input, 2));
   }
 
   @Test

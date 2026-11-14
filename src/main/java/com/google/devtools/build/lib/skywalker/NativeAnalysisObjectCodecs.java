@@ -46,6 +46,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Optional;
 import javax.annotation.Nullable;
@@ -75,6 +76,12 @@ final class NativeAnalysisObjectCodecs {
       Package.ConfigSettingVisibilityPolicy.values();
   private static final Object EMPTY_CHILDREN =
       NestedSetBuilder.emptySet(Order.STABLE_ORDER).getChildren();
+  private static final int ARTIFACT_LEAF = 1;
+  private static final int METADATA_LEAF = 2;
+  private static final int VISIBILITY_LEAF = 4;
+  private static final int LABEL_LEAF = 8;
+  private static final int STRING_LEAF = 16;
+  private static final int OTHER_LEAF = 32;
 
   private NativeAnalysisObjectCodecs() {}
 
@@ -146,15 +153,35 @@ final class NativeAnalysisObjectCodecs {
     SerializationLimits.Snapshot snapshot() {
       return admission.snapshot();
     }
+
+    DagSnapshot dagSnapshot() {
+      return state.snapshot();
+    }
+
+    /** Charges the bounded extra body copy used by an envelope after validating its header. */
+    synchronized byte[] copyInput(byte[] record, int offset) throws SerializationException {
+      if (started || offset < 0 || offset > record.length) {
+        throw invalid("Invalid or already started analysis input slice");
+      }
+      int length = record.length - offset;
+      admission.reserveObjects(1);
+      admission.reserveBytes(16L + length);
+      return Arrays.copyOfRange(record, offset, record.length);
+    }
   }
+
+  record DagSnapshot(int arrays, long elements, long typedChecks) {}
 
   /** Actual DAG depth, independent of decode call depth and untrusted NestedSet metadata. */
   private static final class DagState {
     private final Admission admission;
     private final int maximumDepth;
+    private int arrays;
+    private long elements;
+    private long typedChecks;
     @Nullable private IdentityHashMap<Object[], Shape> shapes;
 
-    private record Shape(int depth, boolean canonical) {}
+    private record Shape(int depth, boolean canonical, int leafKinds) {}
 
     DagState(Admission admission, int maximumDepth) {
       this.admission = admission;
@@ -165,12 +192,18 @@ final class NativeAnalysisObjectCodecs {
       shapes = null;
     }
 
+    DagSnapshot snapshot() {
+      return new DagSnapshot(arrays, elements, typedChecks);
+    }
+
     void record(Object[] array) throws SerializationException {
       if (shapes != null && shapes.containsKey(array)) {
         return;
       }
       int depth = array.length == 0 ? 0 : 2;
       boolean canonical = array.length >= 2;
+      int leafKinds = 0;
+      elements += array.length;
       for (Object child : array) {
         if (child instanceof Object[] nested) {
           Shape shape = shapes == null ? null : shapes.get(nested);
@@ -181,7 +214,10 @@ final class NativeAnalysisObjectCodecs {
           } else {
             depth = Math.max(depth, shape.depth() + 1);
             canonical &= shape.canonical();
+            leafKinds |= shape.leafKinds();
           }
+        } else {
+          leafKinds |= leafKind(child);
         }
       }
       if (depth > maximumDepth) {
@@ -195,7 +231,8 @@ final class NativeAnalysisObjectCodecs {
         admission.reserveBytes(128);
         shapes = new IdentityHashMap<>(0);
       }
-      shapes.put(array, new Shape(depth, canonical));
+      shapes.put(array, new Shape(depth, canonical, leafKinds));
+      arrays++;
     }
 
     void validate(Object children, int declaredDepth) throws SerializationException {
@@ -210,6 +247,78 @@ final class NativeAnalysisObjectCodecs {
         throw invalid("Noncanonical nested-set DAG or understated depth");
       }
     }
+
+    void validateElements(Object children, int allowed) throws SerializationException {
+      typedChecks++;
+      int actual;
+      if (children == EMPTY_CHILDREN) {
+        return;
+      }
+      if (children instanceof Object[] array) {
+        Shape shape = shapes == null ? null : shapes.get(array);
+        if (shape == null) {
+          throw invalid("Missing typed analysis DAG metadata");
+        }
+        actual = shape.leafKinds();
+      } else {
+        actual = leafKind(children);
+      }
+      if ((actual & ~allowed) != 0) {
+        throw invalid("Unexpected native nested-set leaf type");
+      }
+    }
+  }
+
+  private static int leafKind(Object value) {
+    if (value instanceof Artifact) {
+      return ARTIFACT_LEAF;
+    }
+    if (value instanceof Package.Metadata) {
+      return METADATA_LEAF;
+    }
+    if (value instanceof PackageGroupContents) {
+      return VISIBILITY_LEAF;
+    }
+    if (value instanceof Label) {
+      return LABEL_LEAF;
+    }
+    if (value instanceof String) {
+      return STRING_LEAF;
+    }
+    return OTHER_LEAF;
+  }
+
+  /**
+   * Validates a typed field using metadata computed once for each backing array, without
+   * flattening.
+   */
+  @SuppressWarnings("unchecked")
+  static <T> NestedSet<T> checkedNestedSet(
+      SerializationDependencyProvider c, NestedSet<?> set, Class<T> type)
+      throws SerializationException {
+    if (set.isFromStorage() || !set.isReady()) {
+      throw invalid("Stored/future typed nested set is unsupported");
+    }
+    int allowed;
+    if (type == Artifact.class) {
+      allowed = ARTIFACT_LEAF;
+    } else if (type == Package.Metadata.class) {
+      allowed = METADATA_LEAF;
+    } else if (type == PackageGroupContents.class) {
+      allowed = VISIBILITY_LEAF;
+    } else if (type == Label.class) {
+      allowed = LABEL_LEAF;
+    } else if (type == String.class) {
+      allowed = STRING_LEAF;
+    } else {
+      throw invalid("Unsupported native nested-set field type");
+    }
+    DagState state = dagState(c);
+    Object children = set.getChildren();
+    validateNestedSet(set.getApproxDepth(), children, set.getOwner(), set.getIndex());
+    state.validate(children, set.getApproxDepth());
+    state.validateElements(children, allowed);
+    return (NestedSet<T>) set;
   }
 
   private static DagState dagState(SerializationDependencyProvider c)
