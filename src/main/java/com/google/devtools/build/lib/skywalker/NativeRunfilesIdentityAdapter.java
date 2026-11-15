@@ -882,12 +882,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
             staged.add(new Slot(canonical[i], collected, part, charge));
           }
         }
-        for (Slot slot : staged) {
+        for (int i = 0; i < staged.size(); i++) {
+          Slot slot = staged.get(i);
           Slot replaced = slots.put(slot.partition.id(), slot);
+          // The first staged.size() entries correspond one-for-one to newly acquired leases.
+          // Transfer this exact charge without searching/shifting the pending refund list.
+          refunds.set(i, null);
           if (replaced != null) {
             refunds.add(replaced.charge);
           }
-          refunds.remove(slot.charge);
         }
         if (lowerOnly) {
           for (int i = 0; i < canonical.length; i++) {
@@ -899,7 +902,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         return true;
       }
     } finally {
-      refunds.forEach(ByteBudget.Lease::close);
+      for (ByteBudget.Lease refund : refunds) {
+        if (refund != null) {
+          refund.close();
+        }
+      }
     }
   }
 
@@ -1059,6 +1066,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     final Kind kind;
     final Object value;
     ImmutableList<Integer> children;
+    int height;
 
     Node(Kind kind, Object value) {
       this.kind = kind;
@@ -1094,6 +1102,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       final List<Object> childValues;
       final ImmutableList.Builder<Integer> children;
       int nextChild;
+      int height;
 
       Frame(int index, int depth, List<Object> childValues) {
         this.index = index;
@@ -1109,14 +1118,27 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       while (!stack.isEmpty()) {
         Frame frame = stack.peek();
         if (frame.nextChild == frame.childValues.size()) {
-          nodes.get(frame.index).children = frame.children.build();
+          checkDepth(frame.depth + frame.height);
+          Node node = nodes.get(frame.index);
+          node.children = frame.children.build();
+          node.height = frame.height;
           postorder.add(frame.index);
           stack.pop();
+          if (!stack.isEmpty()) {
+            stack.peek().height = Math.max(stack.peek().height, frame.height + 1);
+          }
           continue;
         }
         work.edge();
         Object child = frame.childValues.get(frame.nextChild++);
-        frame.children.add(enter(child, frame.depth + 1, stack));
+        int childIndex = enter(child, frame.depth + 1, stack);
+        frame.children.add(childIndex);
+        if (childIndex >= 0 && nodes.get(childIndex).children != null) {
+          // A black node may have first been visited through a shorter path. Its complete
+          // subtree height still contributes at this alias, without revisiting its edges.
+          frame.height = Math.max(frame.height, nodes.get(childIndex).height + 1);
+          checkDepth(frame.depth + frame.height);
+        }
       }
       return root;
     }
@@ -1126,8 +1148,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       if (value == null || value instanceof NestedSet<?> set && set.isEmpty()) {
         return -1;
       }
-      require(depth <= 32, "Runfiles identity graph is too deep");
-      work.maximumDepth = Math.max(work.maximumDepth, depth);
+      checkDepth(depth);
       Integer prior = indices.get(value);
       if (prior != null) {
         require(nodes.get(prior).children != null, "Cyclic runfiles identity graph");
@@ -1246,6 +1267,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         }
       }
       require(segments <= 16, "Runfiles identity path has too many segments");
+    }
+
+    private void checkDepth(int depth) throws IOException {
+      require(depth <= 32, "Runfiles identity graph is too deep");
+      work.maximumDepth = Math.max(work.maximumDepth, depth);
     }
 
     void checkShape(ImmutableList<Partition> expected) throws IOException {

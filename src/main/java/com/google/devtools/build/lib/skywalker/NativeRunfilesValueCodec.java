@@ -824,40 +824,90 @@ public final class NativeRunfilesValueCodec {
       if (set.isFromStorage() || !set.isReady()) {
         throw invalid("Stored/future runfiles nested sets require an ownership codec");
       }
-      admission(context).reserveObjects(2);
-      admission(context).reserveBytes(96);
-      var visited = new IdentityHashMap<Object[], Boolean>(0);
+      admission(context).reserveObjects(3);
+      // The explicit stack has one slot per admitted array depth. Charge its full capacity
+      // before allocating it; map entries and frames are charged before each insertion.
+      admission(context).reserveBytes(96 + 64 + 8 * 65);
+      var visited = new IdentityHashMap<Object[], Frame>(0);
+      var stack = new Frame[65];
       try {
-        walk(set.getChildren(), symlinks, visited, 0);
+        int count = enter(set.getChildren(), symlinks, visited, stack, 0) < 0 ? 1 : 0;
+        while (count > 0) {
+          Frame frame = stack[count - 1];
+          if (frame.next == frame.children.length) {
+            checkDepth(frame.depth + frame.height);
+            frame.complete = true;
+            stack[--count] = null;
+            if (count > 0) {
+              stack[count - 1].height = Math.max(stack[count - 1].height, frame.height + 1);
+            }
+            continue;
+          }
+          int height = enter(frame.children[frame.next++], symlinks, visited, stack, count);
+          if (height < 0) {
+            count++;
+          } else {
+            frame.height = Math.max(frame.height, height + 1);
+            checkDepth(frame.depth + frame.height);
+          }
+        }
       } finally {
+        Arrays.fill(stack, null);
         visited.clear();
       }
     }
 
-    private void walk(
-        Object node, boolean symlinks, IdentityHashMap<Object[], Boolean> visited, int depth)
+    private static final class Frame {
+      final Object[] children;
+      final int depth;
+      int next;
+      int height;
+      boolean complete;
+
+      Frame(Object[] children, int depth) {
+        this.children = children;
+        this.depth = depth;
+      }
+    }
+
+    private static void checkDepth(int depth) throws SerializationException {
+      if (depth > 64) {
+        throw invalid("Runfiles nested DAG exceeds finite traversal bound");
+      }
+    }
+
+    /** Returns a completed subtree height, or -1 after pushing a newly encountered array. */
+    private int enter(
+        Object node,
+        boolean symlinks,
+        IdentityHashMap<Object[], Frame> visited,
+        Frame[] stack,
+        int depth)
         throws SerializationException {
-      if (depth > 64 || ++slots > MAX_ENTRIES) {
+      checkDepth(depth);
+      if (++slots > MAX_ENTRIES) {
         throw invalid("Runfiles nested DAG exceeds finite traversal bound");
       }
       if (node instanceof Object[] children) {
-        Boolean prior = visited.get(children);
+        Frame prior = visited.get(children);
         if (prior != null) {
-          if (!prior) {
+          if (!prior.complete) {
             throw invalid("Cyclic runfiles nested DAG");
           }
-          return;
+          // A black subtree may first have been reached by a shallower path. Its complete
+          // height applies at every alias, without repeating any of its edge or path work.
+          checkDepth(depth + prior.height);
+          return prior.height;
         }
         if (children.length > MAX_ENTRIES - slots) {
           throw invalid("Runfiles nested array exceeds finite traversal bound");
         }
-        admission(context).reserveObjects(1);
-        admission(context).reserveBytes(96);
-        visited.put(children, false);
-        for (Object child : children) {
-          walk(child, symlinks, visited, depth + 1);
-        }
-        visited.put(children, true);
+        admission(context).reserveObjects(2);
+        admission(context).reserveBytes(192);
+        var frame = new Frame(children, depth);
+        visited.put(children, frame);
+        stack[depth] = frame;
+        return -1;
       } else if (symlinks && node instanceof SymlinkEntry link) {
         requireLink(link.getPath(), link.getArtifact());
         requirePresent(link.getArtifact());
@@ -869,6 +919,7 @@ public final class NativeRunfilesValueCodec {
       } else {
         throw invalid("Unexpected runfiles nested-set leaf type");
       }
+      return 0;
     }
 
     private void requirePresent(Artifact artifact) throws SerializationException {

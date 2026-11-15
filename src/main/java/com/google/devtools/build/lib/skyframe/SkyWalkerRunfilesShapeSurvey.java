@@ -32,12 +32,13 @@ import javax.annotation.Nullable;
  * admission.
  *
  * <p>Only the declared typed object graph is counted, uniquely within each completion observation.
- * Native metadata interiors, owners, roots, path objects and arbitrary provider closure are not
- * traversed. Existing mapping cells may be read, never populated. No payload/native alias survives
- * an observation, and the shared reservation is released only after traversal frames are cleared.
- * The reservation is a declared workspace allowance, not a measured Java heap bound. Native
- * semantic fields and existing mappings must be quiescent during observation; detected iterator
- * races produce truncation, not an atomic snapshot or concurrent-mutation proof.
+ * The exact native resolved-wrapper delegate edge is included; other native metadata interiors,
+ * owners, roots, path objects and arbitrary provider closure are not traversed. Existing mapping
+ * cells may be read, never populated. No payload/native alias survives an observation, and the
+ * shared reservation is released only after traversal frames are cleared. The reservation is a
+ * declared workspace allowance, not a measured Java heap bound. Native semantic fields and existing
+ * mappings must be quiescent during observation; detected iterator races produce truncation, not an
+ * atomic snapshot or concurrent-mutation proof.
  */
 final class SkyWalkerRunfilesShapeSurvey {
   static final String PREFIX = "SkyWalker runfiles-shape survey v3 ";
@@ -408,7 +409,7 @@ final class SkyWalkerRunfilesShapeSurvey {
       var frame = new Frame(value, kind, node, depth);
       switch (kind) {
         case ARTIFACT -> path(((Artifact) value).getExecPath().getPathString());
-        case METADATA -> metadata((FileArtifactValue) value);
+        case METADATA -> metadata((FileArtifactValue) value, frame);
         case LINK -> {
           path(((SymlinkEntry) value).getPath().getPathString());
           frame.size = 1;
@@ -482,7 +483,7 @@ final class SkyWalkerRunfilesShapeSurvey {
       return switch (frame.kind) {
         case ARRAY -> ((Object[]) frame.value)[(int) index];
         case LINK -> ((SymlinkEntry) frame.value).getArtifact();
-        case SET, CACHE -> frame.data;
+        case SET, CACHE, METADATA -> frame.data;
         case RUNFILES -> {
           var data = (Runfiles.SerializationData) frame.data;
           yield switch ((int) index) {
@@ -567,10 +568,11 @@ final class SkyWalkerRunfilesShapeSurvey {
       return count;
     }
 
-    void metadata(FileArtifactValue value) {
+    void metadata(FileArtifactValue value, Frame frame) {
       // Exact private native classes are identified by BOTH binary name and native classloader.
       // In particular, a resolved wrapper's type/digest/size delegate to arbitrary metadata: never
-      // call them. Its own final resolvedPath field is safe to read but the delegate stays opaque.
+      // call them. Read its own final path and delegate fields, then classify the delegate as a
+      // separately charged child. Unknown delegates remain opaque without any getter invocation.
       Class<?> type = value.getClass();
       if (type.getClassLoader() != FileArtifactValue.class.getClassLoader()) {
         boundary();
@@ -585,7 +587,8 @@ final class SkyWalkerRunfilesShapeSurvey {
           if (resolved != null) {
             path(resolved.getPathString());
           }
-          boundary();
+          frame.data = value.getResolvedSymlinkDelegateForSerialization();
+          frame.size = 1;
         }
         case "com.google.devtools.build.lib.actions.FileArtifactValue$UnresolvedSymlinkArtifactValue" ->
             path(value.getUnresolvedSymlinkTarget());
@@ -784,8 +787,8 @@ final class SkyWalkerRunfilesShapeSurvey {
     json.bool("truncated", !result.complete() || json.truncated);
     json.field(
         "scope",
-        "Per-record typed resident structure and outer metadata classes/paths; no native metadata"
-            + " interiors, cross-record identity, admission or heap qualification",
+        "Typed structure, resolved-wrapper delegate edges and outer metadata classes/paths; no"
+            + " other metadata interiors, cross-record identity, admission or heap qualification",
         192);
     json.text.append('}');
     if (json.text.length() > limits.recordCharacters()) {

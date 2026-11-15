@@ -398,6 +398,126 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
   }
 
   @Test
+  public void resolvedRegularDelegateAddsExactlyOneChargedNodeAndEdge() throws Exception {
+    var original = shape(2, 2, ImmutableList::toArray).rich();
+    var metadata = original.serializationData().fileValues();
+    var resolved =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            metadata.get(0), PathFragment.create("/real/resolved/path"));
+    var rich = withMetadata(original, ImmutableList.of(resolved, metadata.get(1)));
+    var before = SkyWalkerRunfilesShapeSurvey.inspect(original, LIMITS);
+    var after = SkyWalkerRunfilesShapeSurvey.inspect(rich, LIMITS);
+    assertThat(after.complete()).isTrue();
+    assertThat(after.opaqueBoundaries()).isEqualTo(0);
+    assertThat(after.uniqueObjects()).isEqualTo(before.uniqueObjects() + 1);
+    assertThat(after.examinedEdges()).isEqualTo(before.examinedEdges() + 1);
+    assertThat(after.filesVisited()).isEqualTo(2);
+    assertThat(after.classes().stream().mapToInt(c -> c.metadataEntries()).sum()).isEqualTo(2);
+    assertThat(after.classes().stream().mapToInt(c -> c.uniqueObjects()).sum())
+        .isEqualTo(after.uniqueObjects());
+
+    var bounded =
+        SkyWalkerRunfilesShapeSurvey.inspect(
+            rich, limits(16384, after.examinedEdges() - 1, 256, 8192, 2 << 20, 64));
+    assertThat(bounded.complete()).isFalse();
+    assertThat(bounded.stop()).isEqualTo("edges");
+    assertThat(bounded.examinedEdges()).isEqualTo(after.examinedEdges() - 1);
+  }
+
+  private static RunfilesArtifactValue withMetadata(
+      RunfilesArtifactValue original, ImmutableList<FileArtifactValue> metadata) {
+    var data = original.serializationData();
+    return new RunfilesArtifactValue(
+        data.runfilesTree(),
+        data.files(),
+        metadata,
+        data.trees(),
+        data.treeValues(),
+        data.filesets(),
+        data.filesetValues());
+  }
+
+  @Test
+  public void resolvedDelegatesPreserveSharedAndEqualButDistinctCensusIdentities()
+      throws Exception {
+    var original = shape(2, 2, ImmutableList::toArray).rich();
+    var first = FileArtifactValue.createForNormalFile(new byte[] {1}, null, 1);
+    var equal = FileArtifactValue.createForNormalFile(new byte[] {1}, null, 1);
+    var path = PathFragment.create("/shared/file");
+    var wrapped = FileArtifactValue.createFromExistingWithResolvedPath(first, path);
+    var shared =
+        withMetadata(
+            original,
+            ImmutableList.of(
+                wrapped, FileArtifactValue.createFromExistingWithResolvedPath(first, path)));
+    var distinct =
+        withMetadata(
+            original,
+            ImmutableList.of(
+                wrapped, FileArtifactValue.createFromExistingWithResolvedPath(equal, path)));
+    var sharedResult = SkyWalkerRunfilesShapeSurvey.inspect(shared, LIMITS);
+    var distinctResult = SkyWalkerRunfilesShapeSurvey.inspect(distinct, LIMITS);
+    assertThat(sharedResult.complete()).isTrue();
+    assertThat(distinctResult.complete()).isTrue();
+    assertThat(distinctResult.uniqueObjects()).isEqualTo(sharedResult.uniqueObjects() + 1);
+    assertThat(distinctResult.examinedEdges()).isEqualTo(sharedResult.examinedEdges());
+    assertThat(sharedResult.filesVisited()).isEqualTo(2);
+    var repeated =
+        SkyWalkerRunfilesShapeSurvey.inspect(
+            withMetadata(original, ImmutableList.of(wrapped, wrapped)), LIMITS);
+    assertThat(repeated.uniqueObjects()).isEqualTo(sharedResult.uniqueObjects() - 1);
+    assertThat(repeated.examinedEdges()).isEqualTo(sharedResult.examinedEdges() - 1);
+    assertThat(repeated.filesVisited()).isEqualTo(2);
+  }
+
+  @Test
+  public void resolvedDelegateUsesDepthBudgetAndNativeNestedWrappersStayFlattened()
+      throws Exception {
+    var original = shape(2, 2, ImmutableList::toArray).rich();
+    var metadata = original.serializationData().fileValues();
+    var path = PathFragment.create("/real/file");
+    FileArtifactValue nested = metadata.get(0);
+    for (int i = 0; i < 100; i++) {
+      nested = FileArtifactValue.createFromExistingWithResolvedPath(nested, path);
+    }
+    var rich = withMetadata(original, ImmutableList.of(nested, metadata.get(1)));
+    var normal = SkyWalkerRunfilesShapeSurvey.inspect(rich, LIMITS);
+    assertThat(normal.complete()).isTrue();
+    var bounded =
+        SkyWalkerRunfilesShapeSurvey.inspect(rich, limits(16384, 131072, 1, 8192, 2 << 20, 64));
+    assertThat(bounded.stop()).isEqualTo("depth");
+    assertThat(bounded.maximumDepth()).isEqualTo(1); // The depth-two child was not admitted.
+    assertThat(bounded.filesVisited()).isEqualTo(1);
+    assertThat(bounded.examinedEdges()).isEqualTo(3);
+    assertThat(nested.getResolvedSymlinkDelegateForSerialization())
+        .isSameInstanceAs(metadata.get(0));
+  }
+
+  @Test
+  public void resolvedUnknownNativeDelegateRemainsAnExplicitBoundary() throws Exception {
+    var original = shape(2, 2, ImmutableList::toArray).rich();
+    var delegate = FileArtifactValue.createForDirectoryWithMtime(1);
+    var wrapped =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            delegate, PathFragment.create("/unknown/directory"));
+    var result =
+        SkyWalkerRunfilesShapeSurvey.inspect(
+            withMetadata(
+                original,
+                ImmutableList.of(wrapped, original.serializationData().fileValues().get(1))),
+            LIMITS);
+    assertThat(result.complete()).isFalse();
+    assertThat(result.entryCensusComplete()).isTrue();
+    assertThat(result.opaqueBoundaries()).isEqualTo(1);
+    assertThat(
+            result.classes().stream()
+                .filter(c -> c.name().equals(delegate.getClass().getName()))
+                .mapToInt(c -> c.uniqueObjects())
+                .sum())
+        .isEqualTo(1);
+  }
+
+  @Test
   public void resolvedWrapperInspectsOwnPathButNeverInvokesItsForeignDelegate() throws Exception {
     var original = shape(2, 2, ImmutableList::toArray).rich().serializationData();
     var foreign = mock(FileArtifactValue.class);
@@ -420,6 +540,12 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
     assertThat(result.opaqueBoundaries()).isEqualTo(1);
     assertThat(result.pathsComplete()).isFalse();
     assertThat(result.maximumPathCharacters()).isAtLeast("/real/resolved/path".length());
+    assertThat(
+            result.classes().stream()
+                .filter(c -> c.name().equals(foreign.getClass().getName()))
+                .mapToInt(c -> c.uniqueObjects())
+                .sum())
+        .isEqualTo(1);
   }
 
   @Test

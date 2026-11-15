@@ -297,6 +297,49 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
     Reference.reachabilityFence(allowed);
   }
 
+  private static Object[] deeperSharedAlias(ImmutableList<Artifact> files, int extraDepth) {
+    Object[] shared = chain(files, 14);
+    Object[] deeper = shared;
+    for (int i = 0; i < extraDepth; i++) {
+      deeper = new Object[] {deeper, files.getFirst()};
+    }
+    return new Object[] {shared, deeper};
+  }
+
+  @Test
+  public void laterDeeperSharedAliasIncludesItsEntireSubtreeAtExactDepthBoundary()
+      throws Exception {
+    var shape = shape("walk-deeper-alias", 29, files -> deeperSharedAlias(files, 13));
+    var work = NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value());
+    assertThat(work.maximumDepth()).isEqualTo(32);
+    assertThat(work.nodes()).isEqualTo(39);
+    var page = encodeValue(shape.key(), shape.value());
+    assertThat(work.examinedEdges())
+        .isEqualTo(descriptor(page).partitions().stream().mapToInt(p -> p.children().size()).sum());
+    var restored = reload(page);
+    assertThat(rich(restored)).isSameInstanceAs(rich(shape.value()));
+    Reference.reachabilityFence(shape);
+  }
+
+  @Test
+  public void laterDeeperSharedAliasOverDepthLimitFailsBeforeIdentityAdmission() throws Exception {
+    var shape = shape("walk-deeper-alias-overflow", 30, files -> deeperSharedAlias(files, 14));
+    long before = budget.snapshot().usedBytes();
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value())))
+        .hasMessageThat()
+        .contains("too deep");
+    assertThat(assertThrows(IOException.class, () -> encodeValue(shape.key(), shape.value())))
+        .hasMessageThat()
+        .contains("too deep");
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+  }
+
   private static Object[] denseEdges(ImmutableList<Artifact> files, int finalWidth) {
     Object[] branches = new Object[8];
     for (int i = 0; i < branches.length; i++) {
@@ -432,6 +475,51 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
       assertThat(adapter.snapshot().livePartitions()).isEqualTo(13);
       Reference.reachabilityFence(restored);
     }
+  }
+
+  @Test(timeout = 60000)
+  public void coldCanonicalAdmissionRefundsPartialStagingAndTransfersOnlyCommittedCharges()
+      throws Exception {
+    var cold = coldShape();
+    for (var original : cold.originals()) {
+      GcFinalization.awaitClear(original);
+    }
+    adapter.collect();
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+    long retained = budget.snapshot().usedBytes();
+    var page = cold.page();
+    int partitions = descriptor(page).partitions().size();
+    // The operation and attempt fit; exactly five of thirteen new slot charges fit. Failure
+    // therefore exercises partially staged canonical admission, not the earlier workspace guard.
+    long available = adapter.operationBytes() + 256 + 5 * 1024;
+    try (var occupied = budget.tryAcquire(budget.snapshot().limitBytes() - retained - available)) {
+      long before = budget.snapshot().usedBytes();
+      var refundOutsideMonitor = new AtomicReference<Boolean>();
+      budget
+          .whenAvailable(budget.snapshot().limitBytes())
+          .addListener(() -> refundOutsideMonitor.set(!Thread.holdsLock(adapter)), Runnable::run);
+      assertThat(assertThrows(IOException.class, () -> reload(page)))
+          .hasMessageThat()
+          .contains("capacity exhausted");
+      assertThat(refundOutsideMonitor.get()).isTrue();
+      assertThat(adapter.snapshot().pages()).isEqualTo(1);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+    }
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(retained);
+    var restored = reload(page);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(partitions);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(retained + 1024L * partitions);
+    assertThat(rich(reload(page))).isSameInstanceAs(rich(restored));
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(retained + 1024L * partitions);
+    adapter.retire(descriptor(page));
+    // Page ownership ends, but each live raw canonical alias keeps its own slot charge.
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(partitions);
+    assertThat(budget.snapshot().usedBytes())
+        .isEqualTo(retained + 1024L * partitions - (1024L + 1024L * partitions));
+    Reference.reachabilityFence(restored);
   }
 
   @Test

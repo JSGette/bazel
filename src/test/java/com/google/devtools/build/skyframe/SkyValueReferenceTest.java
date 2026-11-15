@@ -610,6 +610,7 @@ public final class SkyValueReferenceTest {
     var calls = new AtomicInteger();
     var events = new StoredEventHandler();
     var completedReadInstalled = new CountDownLatch(1);
+    var activeEvaluator = new AtomicReference<ParallelEvaluator>();
     tester
         .getOrCreate(producer)
         .setBuilder(
@@ -626,11 +627,17 @@ public final class SkyValueReferenceTest {
               @Override
               public void stateEnding(SkyKey key, NodeState state) {
                 if (key.equals(producer) && state == NodeState.COMMIT) {
-                  completedReadInstalled.countDown();
+                  // The first COMMIT ends before completeReferenceValue even acquires the cold
+                  // result. Wait for the later COMMIT that actually installs its continuation.
+                  var owner = activeEvaluator.get().evaluatorContext.existingValueLeases(producer);
+                  if (owner != null && owner.completedValueRead() != null) {
+                    completedReadInstalled.countDown();
+                  }
                 }
               }
             },
             events);
+    activeEvaluator.set(evaluator);
     var failure = new AtomicReference<RuntimeException>();
     TestThread reader =
         new TestThread(
@@ -641,6 +648,7 @@ public final class SkyValueReferenceTest {
             });
     reader.start();
     NodeEntry replacement;
+    Throwable setupFailure = null;
     try {
       reference.delegate.awaitRequest();
       assertThat(completedReadInstalled.await(30, TimeUnit.SECONDS)).isTrue();
@@ -664,9 +672,22 @@ public final class SkyValueReferenceTest {
       replacement.markRebuilding();
       assertThat(replacement.isReadyToEvaluate()).isTrue();
       assertThat(evaluator.evaluatorContext.existingValueLeases(producer)).isSameInstanceAs(owner);
+    } catch (Exception | Error failureDuringSetup) {
+      setupFailure = failureDuringSetup;
+      throw failureDuringSetup;
     } finally {
-      reference.delegate.restore();
-      reader.joinAndAssertState(30_000);
+      try {
+        reference.delegate.restore();
+        reader.joinAndAssertState(30_000);
+      } catch (Exception | Error readerFailure) {
+        // If replacement setup failed, restoring the original node may legitimately succeed.
+        // Do not let the reader's expected-failure assertion hide that primary setup failure.
+        if (setupFailure != null) {
+          setupFailure.addSuppressed(readerFailure);
+        } else {
+          throw readerFailure;
+        }
+      }
     }
     assertThat(Throwables.getRootCause(failure.get()))
         .hasMessageThat()

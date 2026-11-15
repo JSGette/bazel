@@ -1120,6 +1120,77 @@ public final class NativeRunfilesValueCodecTest {
     assertThrows(SerializationException.class, () -> encode(codec(), original));
   }
 
+  private ActionExecutionValue sharedDagValue(int maximumDepth) {
+    var file = source("pkg/deep-shared", ArtifactOwner.NULL_OWNER);
+    Object[] shared = {file, file};
+    Object deep = shared;
+    for (int i = 0; i < maximumDepth - 2; i++) {
+      deep = new Object[] {deep, file};
+    }
+    // The shared array is first visited at depth1, then at maximumDepth-1. Its leaf
+    // still adds one level when reached through the later, deeper alias.
+    Object[] children = {shared, deep};
+    NestedSet<Artifact> artifacts =
+        NestedSet.forDeserialization(Order.STABLE_ORDER, maximumDepth + 1, children, null, 0);
+    var runfiles =
+        Runfiles.fromSerializationData(
+            new Runfiles.SerializationData(
+                "workspace",
+                artifacts,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                Runfiles.ConflictPolicy.WARN,
+                artifacts));
+    return value(
+        tree(runfiles, null, false, true, RunfileSymlinksMode.CREATE),
+        ImmutableList.of(file),
+        ImmutableList.of(metadata(0)));
+  }
+
+  @Test
+  public void deepSharedDagRoundTripsAtTheActualDepthBoundary() throws Exception {
+    for (int depth : new int[] {58, 64}) {
+      var original = sharedDagValue(depth);
+      var restored = rich(codec().read(key, encode(codec(), original)));
+      var restoredTree = (RunfilesTreeImpl) restored.getRunfilesTree();
+      var data = restoredTree.serializationData().runfiles().serializationData();
+      Object[] root = (Object[]) data.artifacts().getChildren();
+      Object deep = root[1];
+      for (int i = 0; i < depth - 2; i++) {
+        deep = ((Object[]) deep)[0];
+      }
+      assertThat(deep).isSameInstanceAs(root[0]);
+      assertThat(data.cachedAllArtifacts()).isSameInstanceAs(data.artifacts());
+      assertThat(((Object[]) deep)[0])
+          .isSameInstanceAs(restored.serializationData().files().get(0));
+      assertThat(fingerprint(restoredTree, true))
+          .isEqualTo(fingerprint(rich(original).getRunfilesTree(), true));
+    }
+  }
+
+  @Test
+  public void laterDeeperAliasCannotHideAnOverDepthSubtree() throws Exception {
+    var original = sharedDagValue(65);
+    assertThat(assertThrows(SerializationException.class, () -> encode(codec(), original)))
+        .hasMessageThat()
+        .contains("Runfiles nested DAG exceeds finite traversal bound");
+  }
+
+  @Test
+  public void activeAncestorAliasIsRejectedWithoutRecursiveTraversal() throws Exception {
+    var original = sharedDagValue(4);
+    var tree = (RunfilesTreeImpl) rich(original).getRunfilesTree();
+    Object[] root =
+        (Object[])
+            tree.serializationData().runfiles().serializationData().artifacts().getChildren();
+    // Construct native metadata while the graph is valid, then present a quiescent malformed DAG
+    // to the codec. The rejection must happen before native mapping reconstruction.
+    root[1] = root;
+    assertThat(assertThrows(SerializationException.class, () -> encode(codec(), original)))
+        .hasMessageThat()
+        .contains("Cyclic runfiles nested DAG");
+  }
+
   @Test
   public void recordByteLimitBoundsPartialWritesAndRejectsOversizedReads() throws Exception {
     var file = source("pkg/" + "x".repeat(900), ArtifactOwner.NULL_OWNER);

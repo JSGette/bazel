@@ -211,6 +211,66 @@ public final class FileArtifactValueTest {
   }
 
   @Test
+  public void resolvedDelegateAccessorPreservesNativeIdentityAndFlattening() {
+    var delegate = FileArtifactValue.createForNormalFile(new byte[] {1}, null, 1);
+    var path = PathFragment.create("/resolved/file");
+    FileArtifactValue wrapped = delegate;
+    for (int i = 0; i < 100; i++) {
+      wrapped = FileArtifactValue.createFromExistingWithResolvedPath(wrapped, path);
+      assertThat(wrapped.getResolvedSymlinkDelegateForSerialization()).isSameInstanceAs(delegate);
+    }
+    assertThat(delegate.getResolvedSymlinkDelegateForSerialization()).isNull();
+    assertThat(FileArtifactValue.RUNFILES_TREE_MARKER.getResolvedSymlinkDelegateForSerialization())
+        .isNull();
+  }
+
+  @Test
+  public void resolvedDelegateAccessorNeverDispatchesForeignGetters() {
+    boolean[] armed = {false};
+    var foreign =
+        new FileArtifactValue() {
+          @Override
+          public PathFragment getResolvedPath() {
+            if (armed[0]) {
+              throw new AssertionError("foreign resolved-path callback");
+            }
+            return null; // Native constructor validation only, before the sentinel is armed.
+          }
+
+          @Override
+          public FileStateType getType() {
+            throw new AssertionError("foreign type callback");
+          }
+
+          @Override
+          public byte[] getDigest() {
+            throw new AssertionError("foreign digest callback");
+          }
+
+          @Override
+          public long getSize() {
+            throw new AssertionError("foreign size callback");
+          }
+
+          @Override
+          public long getModifiedTime() {
+            throw new AssertionError("foreign timestamp callback");
+          }
+
+          @Override
+          public boolean wasModifiedSinceDigest(Path path) {
+            throw new AssertionError("foreign filesystem callback");
+          }
+        };
+    var wrapped =
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            foreign, PathFragment.create("/resolved/file"));
+    armed[0] = true;
+    assertThat(wrapped.getResolvedSymlinkDelegateForSerialization()).isSameInstanceAs(foreign);
+    assertThat(foreign.getResolvedSymlinkDelegateForSerialization()).isNull();
+  }
+
+  @Test
   public void testResolvedSymlinkToDirectory() throws Exception {
     Path path = scratchDir("/dir", /* mtime= */ 1L);
     FileArtifactValue delegate = FileArtifactValue.createForTesting(path);

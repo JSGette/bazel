@@ -288,6 +288,19 @@ public abstract class FileArtifactValue implements SkyValue, FileArtifactMetadat
   }
 
   /**
+   * Returns the existing delegate of the exact native resolved-symlink wrapper, or null.
+   *
+   * <p>This final accessor reads only the wrapper's field. It does not invoke any delegate method,
+   * resolve a path, compute metadata, or allocate a replacement. The returned object is not thereby
+   * admitted for serialization: callers must independently classify it before reading its fields.
+   */
+  @VisibleForSerialization
+  @Nullable
+  public final FileArtifactValue getResolvedSymlinkDelegateForSerialization() {
+    return this instanceof ResolvedSymlinkArtifactValue resolved ? resolved.delegate : null;
+  }
+
+  /**
    * Marker interface for singleton implementations of this class.
    *
    * <p>Needed for a correct implementation of {@code equals}.
