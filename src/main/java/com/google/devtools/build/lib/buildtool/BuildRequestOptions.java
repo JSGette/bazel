@@ -696,8 +696,10 @@ public abstract class BuildRequestOptions extends OptionsBase {
       help =
           "Use a fresh command-owned disk graph with bounded opaque native-object handles."
               + " Requires a SkyWalker build, incremental edges, remote analysis caching OFF and"
-              + " all optional payload pagers OFF. Original objects remain strongly pinned under"
-              + " finite counts and declared weights; transitive native heap remains unqualified."
+              + " rich runfiles/package/native-filegroup pagers OFF. Optional ordinary action"
+              + " paging shares this command's declared budget and graph ownership. Other original"
+              + " objects remain strongly pinned under finite counts and declared weights;"
+              + " transitive native heap remains unqualified."
               + " No cross-command adoption, reopen, or serialization fallback is supported.")
   public abstract boolean getSkyWalkerCommandDiskGraph();
 
@@ -708,8 +710,10 @@ public abstract class BuildRequestOptions extends OptionsBase {
       metadataTags = OptionMetadataTag.EXPERIMENTAL,
       effectTags = {OptionEffectTag.EXECUTION},
       help =
-          "Declared command-disk-graph capacity, split equally between graph buffers and the"
-              + " opaque registry/control/native-pin ledger. Range 64 MiB to 4 GiB. This is not a"
+          "Declared command-disk-graph capacity. Optional ordinary action paging first reserves"
+              + " its configured buffer capacity plus 16 MiB of store pending capacity; the"
+              + " remainder (at least 64 MiB) is split equally between graph buffers and the opaque"
+              + " registry/control/native-pin ledger. Range 64 MiB to 4 GiB. This is not a"
               + " Java heap measurement or bound. Registry caps are 32768 key representatives,"
               + " 32768 key equality identities, 32768 values and 1024 versions.")
   public abstract long getSkyWalkerCommandDiskGraphBudgetBytes();

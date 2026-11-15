@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.events.Reportable;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -364,6 +365,9 @@ class ParallelEvaluatorContext {
     private final Map<SkyValueReference, SkyValueReference.Lease> leases = new IdentityHashMap<>();
     private final Map<SkyValueReference.Lease, Boolean> closingLeases = new IdentityHashMap<>();
     private final Map<SkyValueReference, ReadScopeOwner> readScopes = new IdentityHashMap<>();
+    // One index entry per opted-in owned scope, never one per observed wrapper/restart. Ordinary
+    // and legacy scoped references retain O(1) identity lookups even in a mixed working set.
+    @Nullable private Map<SkyValueReference.ReadScopeIdentity, SkyValueReference> sharedReadScopes;
     private final Map<ReadScopeOwner, Boolean> closingScopes = new IdentityHashMap<>();
     @Nullable private PendingValuePublication publication;
     @Nullable private PendingCompletedValueRead completedValueRead;
@@ -407,7 +411,18 @@ class ParallelEvaluatorContext {
 
     @Nullable
     synchronized SkyValueReference.Lease get(SkyValueReference reference) {
-      return leases.get(reference);
+      return leases.get(ownedReference(reference));
+    }
+
+    // Caller holds this monitor. Certificates are pure immutable backend ownership identities.
+    private SkyValueReference ownedReference(SkyValueReference reference) {
+      var identity = reference.readScopeIdentity();
+      checkState(
+          identity == null || reference.usesReadScopes(),
+          "Borrowed reference supplied a scoped identity");
+      return identity == null || sharedReadScopes == null
+          ? reference
+          : sharedReadScopes.getOrDefault(identity, reference);
     }
 
     @Nullable
@@ -419,15 +434,34 @@ class ParallelEvaluatorContext {
       boolean open;
       synchronized (this) {
         checkState(!closing, "Lease generation is retiring");
+        reference = ownedReference(reference);
         owner = readScopes.get(reference);
         open = owner == null;
         if (open) {
           owner = new ReadScopeOwner(this::scopeChanged);
           readScopes.put(reference, owner);
+          var identity = reference.readScopeIdentity();
+          if (identity != null) {
+            if (sharedReadScopes == null) {
+              sharedReadScopes = new HashMap<>();
+            }
+            sharedReadScopes.put(identity, reference);
+          }
         }
       }
       if (open) {
-        owner.open(reference);
+        try {
+          owner.open(reference);
+        } catch (RuntimeException | Error failure) {
+          // A failed backend admission retains/retire its own partial work. Do not retain an
+          // unadmitted certificate after ReadScopeOwner marked this opening terminal.
+          synchronized (this) {
+            if (readScopes.remove(reference, owner)) {
+              removeSharedReadScope(reference);
+            }
+          }
+          throw failure;
+        }
       }
       return owner.scope();
     }
@@ -441,7 +475,16 @@ class ParallelEvaluatorContext {
 
     synchronized void put(SkyValueReference reference, SkyValueReference.Lease lease) {
       checkState(!closing, "Lease generation is retiring");
-      leases.put(reference, lease);
+      leases.put(ownedReference(reference), lease);
+    }
+
+    private void removeSharedReadScope(SkyValueReference reference) {
+      if (sharedReadScopes == null
+          || !sharedReadScopes.remove(reference.readScopeIdentity(), reference)) {
+        return;
+      }
+      // Drop peak table capacity before closing the corresponding scope can refund its credits.
+      sharedReadScopes = sharedReadScopes.isEmpty() ? null : new HashMap<>(sharedReadScopes);
     }
 
     void release(SkyValue value) {
@@ -455,6 +498,7 @@ class ParallelEvaluatorContext {
             ReadScopeOwner scope = readScopes.remove(entry.getKey());
             if (scope != null) {
               closingScopes.put(scope, Boolean.TRUE);
+              removeSharedReadScope(entry.getKey());
             }
             iterator.remove();
           }
@@ -485,6 +529,7 @@ class ParallelEvaluatorContext {
         leases.clear();
         readScopes.values().forEach(scope -> closingScopes.put(scope, Boolean.TRUE));
         readScopes.clear();
+        sharedReadScopes = null;
       }
       try {
         RuntimeException failure = null;

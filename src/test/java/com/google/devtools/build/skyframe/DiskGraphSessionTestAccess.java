@@ -9,11 +9,15 @@ public final class DiskGraphSessionTestAccess {
   private DiskGraphSessionTestAccess() {}
 
   public static AtomicInteger failFirstPhysicalClose(DiskBackedProcessableGraph graph) {
+    return failPhysicalCloses(graph, 1);
+  }
+
+  public static AtomicInteger failPhysicalCloses(DiskBackedProcessableGraph graph, int failures) {
     var attempts = new AtomicInteger();
     graph.setCloseHookForTesting(
         point -> {
           if (point == DiskBackedProcessableGraph.ClosePoint.BEFORE_CONNECTION_CLOSE
-              && attempts.incrementAndGet() == 1) {
+              && attempts.incrementAndGet() <= failures) {
             throw new IllegalStateException("injected close failure");
           }
         });

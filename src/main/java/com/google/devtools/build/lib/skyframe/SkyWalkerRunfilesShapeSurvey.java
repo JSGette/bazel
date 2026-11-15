@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.TreeMap;
 import javax.annotation.Nullable;
 
@@ -40,12 +41,13 @@ import javax.annotation.Nullable;
  * mappings must be quiescent during observation; detected iterator races produce truncation, not an
  * atomic snapshot or concurrent-mutation proof.
  */
-final class SkyWalkerRunfilesShapeSurvey {
+final class SkyWalkerRunfilesShapeSurvey implements AutoCloseable {
   static final String PREFIX = "SkyWalker runfiles-shape survey v3 ";
   static final int MAX_RECORDS = 64;
   static final int MAX_CONCURRENT = 4;
   static final SurveyLimits LIMITS =
       new SurveyLimits(16384, 131072, 256, 8192, 2 << 20, 64, 16384, 8L << 20);
+  static final long RESERVED_WORKSPACE_BYTES = MAX_CONCURRENT * LIMITS.workspaceBytes();
 
   record SurveyLimits(
       int objects,
@@ -78,7 +80,8 @@ final class SkyWalkerRunfilesShapeSurvey {
   }
 
   private final EventHandler reporter;
-  private final ByteBudget budget;
+  @Nullable private final ByteBudget.Lease workspaceReservation;
+  @Nullable private final ByteBudget workspace;
   private final SurveyLimits limits;
   private int active;
   private long eligible;
@@ -97,9 +100,25 @@ final class SkyWalkerRunfilesShapeSurvey {
   }
 
   SkyWalkerRunfilesShapeSurvey(EventHandler reporter, ByteBudget budget, SurveyLimits limits) {
-    this.reporter = reporter;
-    this.budget = budget;
-    this.limits = limits;
+    this.reporter = Objects.requireNonNull(reporter);
+    this.limits = Objects.requireNonNull(limits);
+    // Reserve all four existing workspaces before workers start. Pager traffic may consume the
+    // remaining root capacity, but cannot steal an already admitted survey's workspace.
+    workspaceReservation =
+        budget.snapshot().limitBytes() < RESERVED_WORKSPACE_BYTES
+            ? null
+            : budget.tryAcquire(RESERVED_WORKSPACE_BYTES);
+    try {
+      workspace =
+          workspaceReservation == null
+              ? null
+              : workspaceReservation.subBudget(RESERVED_WORKSPACE_BYTES);
+    } catch (RuntimeException | Error failure) {
+      if (workspaceReservation != null) {
+        workspaceReservation.close();
+      }
+      throw failure;
+    }
   }
 
   /** Called synchronously with a resident result, before optional pager publication. */
@@ -123,10 +142,9 @@ final class SkyWalkerRunfilesShapeSurvey {
         concurrencySkipped = increment(concurrencySkipped);
         return;
       }
-      reservation =
-          budget.snapshot().limitBytes() < limits.workspaceBytes()
-              ? null
-              : budget.tryAcquire(limits.workspaceBytes());
+      // A failed command admission stays explicit for the whole observation lifetime. Never
+      // race later pager releases or queue a native payload waiting for global capacity.
+      reservation = workspace == null ? null : workspace.tryAcquire(limits.workspaceBytes());
       if (reservation == null) {
         budgetSkipped = increment(budgetSkipped);
         return;
@@ -197,7 +215,27 @@ final class SkyWalkerRunfilesShapeSurvey {
               + ",\"scope\":\"Completion observations only; no cross-record identity, admission,"
               + " heap or M3 qualification\"}";
     }
-    reporter.handle(Event.info(summary));
+    try {
+      reporter.handle(Event.info(summary));
+    } finally {
+      close();
+    }
+  }
+
+  /**
+   * Abandons future observations; active borrowed workspaces retain the root credit until clear.
+   */
+  @Override
+  public void close() {
+    synchronized (this) {
+      finished = true;
+    }
+    // Closing the backing lease fences future sub-budget admission and defers its refund until
+    // every active observation releases its cleared traversal/reporting frame. Budget callbacks
+    // may reenter this observer, so no observer monitor is held across the refund.
+    if (workspaceReservation != null) {
+      workspaceReservation.close();
+    }
   }
 
   private static long increment(long value) {

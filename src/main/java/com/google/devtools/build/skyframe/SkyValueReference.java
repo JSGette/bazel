@@ -53,6 +53,27 @@ public interface SkyValueReference extends SkyValue {
   }
 
   /**
+   * An immutable backend certificate for one exact stored read generation. Equality must include
+   * the owning authority and its complete incarnation/generation/payload binding. It must never
+   * substitute semantic key equality or decoded value equality for native object identity.
+   *
+   * <p>Equal certificates permit one consumer to reuse its already owned scope across replacement
+   * reference wrappers. They do not permit sharing ownership between independent consumers. Backend
+   * admission must account for a retained certificate as part of the scope's structural ownership.
+   */
+  interface ReadScopeIdentity {}
+
+  /**
+   * Pure, nonallocating optional certificate lookup; null preserves reference-identity semantics.
+   * Only scoped references may opt in. The immutable certificate and its equals/hashCode must not
+   * perform I/O, access decoded payloads, call external callbacks, or acquire backend locks.
+   */
+  @Nullable
+  default ReadScopeIdentity readScopeIdentity() {
+    return null;
+  }
+
+  /**
    * Opens a nonblocking, independently owned read session, or null for existing borrowed-handle
    * semantics. Callers must retain a returned scope even before its first decoded lease exists. A
    * failed call must retain or retire any partial acquisition internally. Implementations whose

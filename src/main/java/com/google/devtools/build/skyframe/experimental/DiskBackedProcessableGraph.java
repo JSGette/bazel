@@ -858,7 +858,10 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       return Futures.immediateFailedFuture(
           new IOException("External graph operation capacity exhausted"));
     }
-    if (externalOperations++ == 0) {
+    if (externalOperations++ == 0 && externalIdle.isDone()) {
+      // A completed release can enqueue the next retired owner after its operation count reaches
+      // zero, but before its release listener completes the coordinator fence. Keep that pending
+      // idle epoch across the entire drain; replacing it would abandon already-issued waiters.
       externalIdle = SettableFuture.create();
     }
     ListenableFuture<T> result =
@@ -1110,12 +1113,47 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
+  /** No native payload/key equality: this is the authenticated persisted ownership certificate. */
+  private static final class StoredReadIdentity implements SkyValueReference.ReadScopeIdentity {
+    private final DiskBackedProcessableGraph authority;
+    private final ExternalValueOwner owner;
+    private final byte[] descriptor;
+    private final int hash;
+
+    StoredReadIdentity(
+        DiskBackedProcessableGraph authority, ExternalValueOwner owner, byte[] descriptor) {
+      this.authority = authority;
+      this.owner = owner;
+      // Keep the map key immutable even if a bridge incorrectly mutates its restore argument.
+      // Full bytes bind native key, candidate and certificate in NativeActionGraphAdapter. The
+      // extra encoded copy is covered by the independent scope's restoration reservation.
+      this.descriptor = descriptor.clone();
+      hash =
+          31 * (31 * System.identityHashCode(authority) + owner.hashCode())
+              + java.util.Arrays.hashCode(this.descriptor);
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return other instanceof StoredReadIdentity that
+          && authority == that.authority
+          && owner.equals(that.owner)
+          && java.util.Arrays.equals(descriptor, that.descriptor);
+    }
+  }
+
   private class StoredReference implements SkyValueReference, AutoCloseable {
     final DiskBackedProcessableGraph graphOwner = DiskBackedProcessableGraph.this;
     final SkyKey key;
     final ExternalValueOwner owner;
     final byte[] descriptor;
     @Nullable final SkyValueReference original;
+    @Nullable private final StoredReadIdentity readIdentity;
     @Nullable private StoredReadScope compatibilityScope;
     private boolean referenceClosed;
 
@@ -1125,6 +1163,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       this.owner = owner;
       this.descriptor = descriptor;
       this.original = original;
+      readIdentity = null;
     }
 
     StoredReference(SkyKey key, ExternalValueOwner owner, byte[] descriptor) {
@@ -1132,11 +1171,18 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       this.owner = owner;
       this.descriptor = descriptor;
       this.original = null;
+      readIdentity = new StoredReadIdentity(graphOwner, owner, descriptor);
     }
 
     @Override
     public boolean usesReadScopes() {
       return original == null || original.usesReadScopes();
+    }
+
+    @Override
+    @Nullable
+    public ReadScopeIdentity readScopeIdentity() {
+      return readIdentity;
     }
 
     @Override
@@ -1160,7 +1206,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         final long reservation;
         try {
           validateExternalDescriptor(owner, descriptor);
-          reservation = 512L + descriptor.length + keyBytes(key).length;
+          // Original scope control plus a declared certificate/local-index unit and both encoded
+          // descriptor copies. This is structural admission, not a decoded/native heap estimate.
+          reservation = 512L + 256L + 2L * descriptor.length + keyBytes(key).length;
         } catch (IOException e) {
           throw new SkyValueReference.UnavailableException("External graph descriptor is stale", e);
         }

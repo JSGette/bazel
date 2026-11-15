@@ -856,11 +856,13 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   @Nullable private CommandDiskGraphSession skyWalkerCommandDiskGraph;
   @Nullable private CommandDiskGraphSession.Snapshot lastCommandDiskGraphSnapshot;
   private long nextCommandDiskGraphBudget;
+  @Nullable private CommandDiskGraphSession.ActionPaging nextCommandDiskActionPaging;
 
   /** Selects a single fresh backend before sync injects any command precomputed values. */
   protected final boolean selectSkyWalkerCommandDiskGraph(
       OptionsProvider options, String commandName) throws AbruptExitException {
     nextCommandDiskGraphBudget = 0;
+    nextCommandDiskActionPaging = null;
     if (skyWalkerCommandDiskGraph != null) {
       finishSkyWalkerResultTargets();
     }
@@ -880,19 +882,37 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     if (!request.getSkyWalker()
         || !commandName.equals("build")
         || !tracksStateForIncrementality()
-        || request.getSkyWalkerPageActionValues()
         || request.getSkyWalkerPageRunfilesValues()
         || request.getSkyWalkerPagePackageValues()
         || request.getSkyWalkerPublishNativeFilegroups()
         || (remote != null && remote.getMode() != RemoteAnalysisCacheMode.OFF)) {
       throw commandDiskGraphOptionsFailure(
           "Command disk graph requires a SkyWalker build with incremental edges, remote analysis"
-              + " caching OFF, and all optional payload pagers OFF");
+              + " caching OFF, and rich runfiles/package/native-filegroup pagers OFF");
     }
     long bytes = request.getSkyWalkerCommandDiskGraphBudgetBytes();
     if (bytes < CommandDiskGraphSession.MINIMUM_BUDGET_BYTES || bytes > (4L << 30)) {
       throw commandDiskGraphOptionsFailure(
           "Command disk graph declared budget must be between 67108864 and 4294967296 bytes");
+    }
+    if (request.getSkyWalkerPageActionValues()) {
+      long actionBytes = request.getSkyWalkerPagingBudgetBytes();
+      if (actionBytes < (8L << 20) || request.getSkyWalkerActionPayloadTargetBytes() < 0) {
+        throw commandDiskGraphOptionsFailure("Invalid ordinary command action-paging limits");
+      }
+      if (actionBytes
+          > bytes
+              - CommandDiskGraphSession.MINIMUM_BUDGET_BYTES
+              - CommandDiskGraphSession.ACTION_STORE_PENDING_BYTES) {
+        throw commandDiskGraphOptionsFailure(
+            "Command disk graph budget must also admit its action buffers and 16777216 store"
+                + " pending bytes, in addition to 67108864 graph/opaque bytes");
+      }
+      nextCommandDiskActionPaging =
+          new CommandDiskGraphSession.ActionPaging(
+              directories.getOutputBase().getFileSystem(),
+              actionBytes,
+              request.getSkyWalkerActionPayloadTargetBytes());
     }
     nextCommandDiskGraphBudget = bytes;
     return true;
@@ -913,7 +933,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   @Nullable
   protected final CommandDiskGraphSession createSelectedCommandDiskGraph() {
     long bytes = nextCommandDiskGraphBudget;
+    var actionPaging = nextCommandDiskActionPaging;
     nextCommandDiskGraphBudget = 0;
+    nextCommandDiskActionPaging = null;
     if (bytes == 0) {
       return null;
     }
@@ -922,7 +944,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         new CommandDiskGraphSession(
             java.nio.file.Path.of(
                 directories.getOutputBase().getRelative("skywalker").getPathString()),
-            bytes);
+            bytes,
+            actionPaging);
     skyWalkerCommandDiskGraph = candidate;
     try {
       candidate.open();
@@ -984,6 +1007,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   @Nullable private volatile NativeConfiguredTargetPublisher skyWalkerNativePublisher;
   private volatile boolean skyWalkerNativePublicationActive;
   @Nullable private SqliteCompletionStore skyWalkerNativePublisherStore;
+  @Nullable private SqliteCompletionStore.OpenFailure skyWalkerNativePublisherFailedOpen;
   @Nullable private ThreadPoolExecutor skyWalkerNativePublisherIo;
   @Nullable private java.nio.file.Path skyWalkerNativePublisherDirectory;
   @Nullable private NativeConfiguredTargetPublisher.Snapshot lastNativePublicationSnapshot;
@@ -992,7 +1016,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public void configureSkyWalkerNativeFilegroupPublishing(boolean enabled, String runtimeSessionId)
       throws IOException {
     skyWalkerNativePublicationActive = false;
-    if (skyWalkerNativePublisherStore != null || skyWalkerNativePublisherDirectory != null) {
+    if (skyWalkerNativePublisherStore != null
+        || skyWalkerNativePublisherFailedOpen != null
+        || skyWalkerNativePublisherDirectory != null) {
       throw new IOException("Previous finite native filegroup publisher has not retired");
     }
     if (!enabled) {
@@ -1029,6 +1055,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
               NativeConfiguredTargetPublisher.defaultLimits());
       skyWalkerNativePublicationActive = true;
     } catch (IOException | RuntimeException | Error failure) {
+      if (failure instanceof SqliteCompletionStore.OpenFailure failedOpen) {
+        skyWalkerNativePublisherFailedOpen = failedOpen;
+      }
       try {
         retireSkyWalkerNativeFilegroupPublishing();
       } catch (IOException | RuntimeException cleanup) {
@@ -1058,6 +1087,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** Coordinator-only retirement after graph discard and after the final native result observer. */
   private void retireSkyWalkerNativeFilegroupPublishing() throws IOException {
     skyWalkerNativePublicationActive = false;
+    if (skyWalkerNativePublisherFailedOpen != null) {
+      skyWalkerNativePublisherFailedOpen.close();
+      skyWalkerNativePublisherFailedOpen = null;
+    }
     IOException reportedFailure = null;
     if (skyWalkerNativePublisher != null) {
       try {
@@ -1111,6 +1144,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   // This is the encoded-buffer domain, not a total graph or Java heap bound.
   private ByteBudget skyWalkerPagingBuffers = new ByteBudget(8L << 20);
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
+  @Nullable private SqliteCompletionStore.OpenFailure skyWalkerActionFailedOpen;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
   private boolean skyWalkerActionPagingActive;
   private boolean skyWalkerActionPagingRetiring;
@@ -1123,17 +1157,32 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     if (bytes < (8L << 20)) {
       throw new IOException("SkyWalker paging budget must be at least 8388608 bytes");
     }
+    if (skyWalkerCommandDiskGraph != null && skyWalkerCommandDiskGraph.actionPager() != null) {
+      skyWalkerCommandDiskGraph.validatePagingBudget(bytes);
+      return;
+    }
     if (bytes == skyWalkerPagingBuffers.snapshot().limitBytes()) {
       return;
     }
     if (bytes == (8L << 20)
-        && (skyWalkerActionValuePager != null || skyWalkerPackageValuePager != null)) {
+        && (skyWalkerActionValuePager != null
+            || skyWalkerActionFailedOpen != null
+            || skyWalkerActionValueStore != null
+            || skyWalkerPackageValuePager != null
+            || skyWalkerPackageFailedOpen != null
+            || skyWalkerPackageValueStore != null
+            || skyWalkerNativePublisherFailedOpen != null)) {
       // The default cannot shrink a root that still owns cold references from an earlier command.
       // Once those pagers retire, a new default-configured session returns to the 8 MiB root.
       return;
     }
     if (skyWalkerActionValuePager != null
+        || skyWalkerActionFailedOpen != null
+        || skyWalkerActionValueStore != null
         || skyWalkerPackageValuePager != null
+        || skyWalkerPackageFailedOpen != null
+        || skyWalkerPackageValueStore != null
+        || skyWalkerNativePublisherFailedOpen != null
         || skyWalkerPagingBuffers.snapshot().usedBytes() != 0) {
       throw new IOException("Discard the existing evaluator before changing its paging budget");
     }
@@ -1161,12 +1210,25 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes, boolean runfiles)
       throws IOException {
     retryPendingEvaluatorDiscard();
-    suspendSkyWalkerActionValuePaging();
-    if (!enabled) {
+    if (skyWalkerCommandDiskGraph != null) {
+      var session = skyWalkerCommandDiskGraph;
+      session.validateActionPaging(enabled, runfiles, encodedResidentTargetBytes);
+      skyframeActionExecutor.setCompletedActionValueFactory(null);
+      skyWalkerActionPagingActive = false;
+      if (enabled) {
+        checkState(hasActiveSkyWalkerCommandDiskGraph(), "Command disk evaluator was released");
+        var pager = checkNotNull(session.actionPager());
+        skyframeActionExecutor.setCompletedActionValueFactory(pager::register);
+        skyWalkerActionPagingActive = true;
+      }
       return;
     }
+    suspendSkyWalkerActionValuePaging();
     if (skyWalkerActionPagingRetiring) {
       retireSkyWalkerActionValuePaging();
+    }
+    if (!enabled) {
+      return;
     }
     if (skyWalkerActionValuePager == null) {
       // Own storage under this output base. Never place JDBC extraction, WAL or pages in the repo.
@@ -1176,37 +1238,39 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                   .getOutputBase()
                   .getRelative("skywalker/action-values.sqlite")
                   .getPathString());
-      SqliteCompletionStore store = SqliteCompletionStore.open(database, 16L << 20, 1024);
-      ThreadPoolExecutor io =
-          new ThreadPoolExecutor(
-              2,
-              2,
-              0,
-              MILLISECONDS,
-              new ArrayBlockingQueue<>(64),
-              Thread.ofPlatform().daemon(true).name("skywalker-action-store-", 0).factory(),
-              new ThreadPoolExecutor.AbortPolicy());
       try {
+        // Retain each exact resource before any later initialization or cleanup can fail.
+        skyWalkerActionValueStore = SqliteCompletionStore.open(database, 16L << 20, 1024);
+        skyWalkerActionValueIo =
+            new ThreadPoolExecutor(
+                2,
+                2,
+                0,
+                MILLISECONDS,
+                new ArrayBlockingQueue<>(64),
+                Thread.ofPlatform().daemon(true).name("skywalker-action-store-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         // The first enabling command names this pager session, not every subsequent command.
         // Value generations distinguish later registrations while old graph references survive.
-        var pager =
+        skyWalkerActionValuePager =
             new SkyWalkerActionValuePager(
-                store,
+                skyWalkerActionValueStore,
                 directories.getOutputBase().getFileSystem(),
-                io,
+                skyWalkerActionValueIo,
                 runtimeSessionId,
                 1 << 20,
                 skyWalkerPagingBuffers);
-        pager.configureRunfilesPaging(
+        skyWalkerActionValuePager.configureRunfilesPaging(
             runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses());
-        skyWalkerActionValuePager = pager;
-        skyWalkerActionValueStore = store;
-        skyWalkerActionValueIo = io;
       } catch (IOException | RuntimeException | Error failure) {
-        io.shutdown();
+        if (failure instanceof SqliteCompletionStore.OpenFailure failedOpen) {
+          skyWalkerActionFailedOpen = failedOpen;
+        }
+        skyWalkerActionPagingRetiring = true;
         try {
-          store.close();
+          retireSkyWalkerActionValuePaging();
         } catch (IOException closeFailure) {
+          skyWalkerActionPagingRetirementFailure = closeFailure;
           failure.addSuppressed(closeFailure);
         }
         throw failure;
@@ -1222,29 +1286,29 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** Drops only registration ownership. Graph-retained references remain usable in later builds. */
   public void finishSkyWalkerActionValuePaging(ExtendedEventHandler reporter) {
     skyframeActionExecutor.setCompletedActionValueFactory(null);
+    var pager = currentSkyWalkerActionValuePager();
     try {
-      if (skyWalkerActionPagingActive && skyWalkerActionValuePager != null) {
+      if (skyWalkerActionPagingActive && pager != null) {
         reporter.handle(
             Event.info(
                 "SkyWalker cumulative async action-payload snapshot (publication may be pending): "
-                    + skyWalkerActionValuePager.snapshot()));
-        if (!skyWalkerActionValuePager.unsupportedReasons().isEmpty()) {
+                    + pager.snapshot()));
+        if (!pager.unsupportedReasons().isEmpty()) {
           reporter.handle(
               Event.info(
                   "SkyWalker cumulative unsupported registration attempts: "
-                      + skyWalkerActionValuePager.unsupportedReasons()));
+                      + pager.unsupportedReasons()));
         }
-        if (skyWalkerActionValuePager.hasRunfilesAuthority()) {
+        if (pager.hasRunfilesAuthority()) {
           reporter.handle(
               Event.info(
-                  "SkyWalker finite runfiles identity snapshot: "
-                      + skyWalkerActionValuePager.runfilesSnapshot()));
+                  "SkyWalker finite runfiles identity snapshot: " + pager.runfilesSnapshot()));
         }
       }
     } finally {
       skyWalkerActionPagingActive = false;
-      if (skyWalkerActionValuePager != null) {
-        skyWalkerActionValuePager.detachRegistrationIndex();
+      if (pager != null) {
+        pager.detachRegistrationIndex();
       }
     }
   }
@@ -1257,12 +1321,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    * Callers must not delete the store's directory when this throws.
    */
   public void closeSkyWalkerActionValuePaging() throws IOException {
-    if (skyWalkerActionValueStore == null) {
+    if (skyWalkerActionValueStore == null && skyWalkerActionFailedOpen == null) {
       return;
     }
     // Use the virtual reset to preserve subclass invalidation state, including diff awareness.
     resetEvaluator();
-    if (skyWalkerActionValueStore != null) {
+    if (skyWalkerActionValueStore != null || skyWalkerActionFailedOpen != null) {
       throw new IOException(
           "SkyWalker action payload retirement is incomplete; store remains open",
           skyWalkerActionPagingRetirementFailure);
@@ -1275,16 +1339,26 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   private void retireSkyWalkerActionValuePaging() throws IOException {
     skyframeActionExecutor.setCompletedActionValueFactory(null);
     skyWalkerActionPagingActive = false;
+    if (skyWalkerActionFailedOpen != null) {
+      skyWalkerActionFailedOpen.close();
+      skyWalkerActionFailedOpen = null;
+    }
     if (skyWalkerActionValueStore == null) {
+      skyWalkerActionPagingRetiring = false;
+      skyWalkerActionPagingRetirementFailure = null;
       return;
     }
     skyWalkerActionPagingRetiring = true;
-    skyWalkerActionValuePager.close();
-    skyWalkerActionValueIo.shutdown();
+    if (skyWalkerActionValuePager != null) {
+      skyWalkerActionValuePager.close();
+    }
+    if (skyWalkerActionValueIo != null) {
+      skyWalkerActionValueIo.shutdown();
+    }
     boolean interrupted = Thread.interrupted();
     try {
       long deadline = System.nanoTime() + SECONDS.toNanos(30);
-      while (!skyWalkerActionValueIo.isTerminated()) {
+      while (skyWalkerActionValueIo != null && !skyWalkerActionValueIo.isTerminated()) {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) {
           throw new IOException(
@@ -1297,7 +1371,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           interrupted = true;
         }
       }
-      skyWalkerActionValuePager.finishRetirement();
+      if (skyWalkerActionValuePager != null) {
+        skyWalkerActionValuePager.finishRetirement();
+      }
       skyWalkerActionValueStore.close();
       skyWalkerActionValuePager = null;
       skyWalkerActionValueStore = null;
@@ -1314,11 +1390,26 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   @VisibleForTesting
   @Nullable
   public SkyWalkerActionValuePager getSkyWalkerActionValuePagerForTesting() {
-    return skyWalkerActionValuePager;
+    return currentSkyWalkerActionValuePager();
+  }
+
+  @Nullable
+  private SkyWalkerActionValuePager currentSkyWalkerActionValuePager() {
+    return skyWalkerCommandDiskGraph != null && skyWalkerCommandDiskGraph.actionPager() != null
+        ? skyWalkerCommandDiskGraph.actionPager()
+        : skyWalkerActionValuePager;
+  }
+
+  private ByteBudget currentSkyWalkerPagingBuffers() {
+    return skyWalkerCommandDiskGraph != null
+            && skyWalkerCommandDiskGraph.actionPagingBudget() != null
+        ? skyWalkerCommandDiskGraph.actionPagingBudget()
+        : skyWalkerPagingBuffers;
   }
 
   @Nullable private SkyWalkerPackageValuePager skyWalkerPackageValuePager;
   @Nullable private SqliteCompletionStore skyWalkerPackageValueStore;
+  @Nullable private SqliteCompletionStore.OpenFailure skyWalkerPackageFailedOpen;
   @Nullable private ThreadPoolExecutor skyWalkerPackageValueIo;
   private boolean skyWalkerPackagePagingActive;
   private boolean skyWalkerPackagePagingRetiring;
@@ -1338,11 +1429,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       throws IOException {
     retryPendingEvaluatorDiscard();
     suspendSkyWalkerPackageValuePaging();
-    if (!enabled) {
-      return;
-    }
     if (skyWalkerPackagePagingRetiring) {
       retireSkyWalkerPackageValuePaging();
+    }
+    if (!enabled) {
+      return;
     }
     if (skyWalkerPackageValuePager == null) {
       // Own storage under this output base. Never place JDBC extraction, WAL or pages in the repo.
@@ -1352,35 +1443,37 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                   .getOutputBase()
                   .getRelative("skywalker/package-values.sqlite")
                   .getPathString());
-      SqliteCompletionStore store = SqliteCompletionStore.open(database, 16L << 20, 1024);
-      ThreadPoolExecutor io =
-          new ThreadPoolExecutor(
-              2,
-              2,
-              0,
-              MILLISECONDS,
-              new ArrayBlockingQueue<>(64),
-              Thread.ofPlatform().daemon(true).name("skywalker-package-store-", 0).factory(),
-              new ThreadPoolExecutor.AbortPolicy());
       try {
+        skyWalkerPackageValueStore = SqliteCompletionStore.open(database, 16L << 20, 1024);
+        skyWalkerPackageValueIo =
+            new ThreadPoolExecutor(
+                2,
+                2,
+                0,
+                MILLISECONDS,
+                new ArrayBlockingQueue<>(64),
+                Thread.ofPlatform().daemon(true).name("skywalker-package-store-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         // The first enabling command names this pager session, not every subsequent command.
         // Value generations distinguish later registrations while old graph references survive.
         skyWalkerPackageValuePager =
             new SkyWalkerPackageValuePager(
-                store,
+                skyWalkerPackageValueStore,
                 directories.getOutputBase().getFileSystem(),
                 ruleClassProvider,
-                io,
+                skyWalkerPackageValueIo,
                 runtimeSessionId,
                 1 << 20,
                 skyWalkerPagingBuffers);
-        skyWalkerPackageValueStore = store;
-        skyWalkerPackageValueIo = io;
-      } catch (RuntimeException | Error failure) {
-        io.shutdown();
+      } catch (IOException | RuntimeException | Error failure) {
+        if (failure instanceof SqliteCompletionStore.OpenFailure failedOpen) {
+          skyWalkerPackageFailedOpen = failedOpen;
+        }
+        skyWalkerPackagePagingRetiring = true;
         try {
-          store.close();
+          retireSkyWalkerPackageValuePaging();
         } catch (IOException closeFailure) {
+          skyWalkerPackagePagingRetirementFailure = closeFailure;
           failure.addSuppressed(closeFailure);
         }
         throw failure;
@@ -1421,12 +1514,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    * Callers must not delete the store's directory when this throws.
    */
   public void closeSkyWalkerPackageValuePaging() throws IOException {
-    if (skyWalkerPackageValueStore == null) {
+    if (skyWalkerPackageValueStore == null && skyWalkerPackageFailedOpen == null) {
       return;
     }
     // Use the virtual reset to preserve subclass invalidation state, including diff awareness.
     resetEvaluator();
-    if (skyWalkerPackageValueStore != null) {
+    if (skyWalkerPackageValueStore != null || skyWalkerPackageFailedOpen != null) {
       throw new IOException(
           "SkyWalker package payload retirement is incomplete; store remains open",
           skyWalkerPackagePagingRetirementFailure);
@@ -1438,16 +1531,26 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    */
   private void retireSkyWalkerPackageValuePaging() throws IOException {
     skyWalkerPackagePagingActive = false;
+    if (skyWalkerPackageFailedOpen != null) {
+      skyWalkerPackageFailedOpen.close();
+      skyWalkerPackageFailedOpen = null;
+    }
     if (skyWalkerPackageValueStore == null) {
+      skyWalkerPackagePagingRetiring = false;
+      skyWalkerPackagePagingRetirementFailure = null;
       return;
     }
     skyWalkerPackagePagingRetiring = true;
-    skyWalkerPackageValuePager.close();
-    skyWalkerPackageValueIo.shutdown();
+    if (skyWalkerPackageValuePager != null) {
+      skyWalkerPackageValuePager.close();
+    }
+    if (skyWalkerPackageValueIo != null) {
+      skyWalkerPackageValueIo.shutdown();
+    }
     boolean interrupted = Thread.interrupted();
     try {
       long deadline = System.nanoTime() + SECONDS.toNanos(30);
-      while (!skyWalkerPackageValueIo.isTerminated()) {
+      while (skyWalkerPackageValueIo != null && !skyWalkerPackageValueIo.isTerminated()) {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) {
           throw new IOException(
@@ -1537,7 +1640,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         }
       }
     }
-    if (skyWalkerNativePublisherStore != null || skyWalkerNativePublisherDirectory != null) {
+    if (skyWalkerNativePublisherStore != null
+        || skyWalkerNativePublisherFailedOpen != null
+        || skyWalkerNativePublisherDirectory != null) {
       skyWalkerNativePublicationActive = false;
       // No final observer can still own an alias after ResultTargets.close above succeeds.
       // A failed discard retains the publisher and its I/O for the next retirement attempt.
@@ -1552,6 +1657,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     CommandDiskGraphSession graphSession = skyWalkerCommandDiskGraph;
     if (graphSession != null) {
       nextCommandDiskGraphBudget = 0;
+      nextCommandDiskActionPaging = null;
       if (graphSession.evaluatorClaimed() && !graphSession.evaluatorReleased()) {
         // The one-shot selector is detached before reset/init. An early reset may already have
         // released this evaluator, while final native aliases remained pinned by the command.
@@ -2973,14 +3079,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       OptionsProvider options,
       ActionCacheChecker actionCacheChecker,
       ActionOutputDirectoryHelper outputDirectoryHelper) {
+    // Release the previous observation lifetime before admitting a replacement. Preparation may
+    // throw before the evaluator's cleanup boundary, so reserve the new workspace only afterward.
+    skyframeActionExecutor.setRunfilesShapeSurvey(null);
     boolean keepStateAfterBuild =
         tracksStateForIncrementality()
             && options.getOptions(KeepStateAfterBuildOption.class).getKeepStateAfterBuild();
-    skyframeActionExecutor.setRunfilesShapeSurvey(
-        SkyWalkerRunfilesShapeSurvey.create(
-            options.getOptions(BuildRequestOptions.class).getSkyWalkerRunfilesShapeSurvey(),
-            reporter,
-            skyWalkerPagingBuffers));
     skyframeActionExecutor.prepareForExecution(
         reporter,
         executor,
@@ -2989,6 +3093,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         outputDirectoryHelper,
         outputService,
         keepStateAfterBuild);
+    skyframeActionExecutor.setRunfilesShapeSurvey(
+        SkyWalkerRunfilesShapeSurvey.create(
+            options.getOptions(BuildRequestOptions.class).getSkyWalkerRunfilesShapeSurvey(),
+            reporter,
+            currentSkyWalkerPagingBuffers()));
   }
 
   /** Asks the Skyframe evaluator to run a single exclusive test. */
@@ -3583,8 +3692,25 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** Called after a single Skyframe evaluation that involves action execution. */
   private void cleanUpAfterSingleEvaluationWithActionExecution(ExtendedEventHandler eventHandler) {
     setExecutionProgressReceiver(null);
-    actionRewindStrategy.reset(eventHandler);
-    skyframeActionExecutor.executionOver();
+    Throwable resetFailure = null;
+    try {
+      actionRewindStrategy.reset(eventHandler);
+    } catch (RuntimeException | Error failure) {
+      resetFailure = failure;
+      throw failure;
+    } finally {
+      try {
+        skyframeActionExecutor.executionOver();
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (resetFailure != null) {
+          if (resetFailure != cleanupFailure) {
+            resetFailure.addSuppressed(cleanupFailure);
+          }
+        } else {
+          throw cleanupFailure;
+        }
+      }
+    }
   }
 
   /**

@@ -68,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2336,6 +2337,236 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void freshSqlDescriptorsReuseOnePendingConsumerScopeAndKeepOtherConsumersIndependent()
+      throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("repeated-descriptor");
+    var prepared =
+        disk.prepareExternalValue(key("repeated-descriptor"), new FakeReference("persisted"))
+            .get(10, TimeUnit.SECONDS);
+    assertThat(prepared.readScopeIdentity()).isNull();
+    node.setValue(prepared, IntVersion.of(1), null);
+    var retirement = new ParallelEvaluatorContext.ValueLeaseRetirement();
+    var first = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
+    var second = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
+    values.restoreGate = SettableFuture.create();
+    var initial = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var scope = first.readScope(initial);
+    var ready = scope.requestResident();
+    try {
+      for (int i = 0; i < 80; i++) {
+        var fresh = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+        assertThat(fresh).isNotSameInstanceAs(initial);
+        assertThat(fresh.readScopeIdentity()).isEqualTo(initial.readScopeIdentity());
+        assertThat(initial.readScopeIdentity()).isEqualTo(fresh.readScopeIdentity());
+        assertThat(first.get(fresh)).isNull();
+        assertThat(first.readScope(fresh)).isSameInstanceAs(scope);
+      }
+      assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(1);
+      values.restoreGate.set(new FakeReference("persisted"));
+      ready.get(10, TimeUnit.SECONDS);
+      first.put(initial, scope.acquireResident());
+      for (int i = 0; i < 80; i++) {
+        var fresh = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+        assertThat(first.get(fresh)).isSameInstanceAs(first.get(initial));
+        assertThat(first.readScope(fresh)).isSameInstanceAs(scope);
+      }
+      assertThat(values.restores.get()).isEqualTo(1);
+      assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(1);
+      // Each independent consumer still acquires its own backend pin.
+      values.restoreGate = null;
+      var other = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+      var independent = second.readScope(other);
+      independent.requestResident().get(10, TimeUnit.SECONDS);
+      second.put(other, independent.acquireResident());
+      assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(2);
+      first.release(first.get(initial).value());
+      disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+      assertThat(values.restoredReleases.get()).isEqualTo(1);
+      assertThat(second.get(other).value()).isEqualTo(new StringValue("persisted"));
+      assertThat(first.get(other)).isNull();
+      var reopened = first.readScope(other);
+      assertThat(reopened).isNotSameInstanceAs(scope);
+      reopened.requestResident().get(10, TimeUnit.SECONDS);
+      assertThat(values.restores.get()).isEqualTo(3);
+    } finally {
+      first.close();
+      second.close();
+      disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    }
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThat(values.restoredReleases.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void nativeMissingDependencyRestartsReuseSqlScopeWithoutProducerReplay() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values, new GrowthLimits(64, 128, 128, 128, 128, 65536));
+    var leaf = key("stored-leaf");
+    var node = startNode("stored-leaf");
+    node.setValue(
+        disk.prepareExternalValue(leaf, new FakeReference("native payload"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var tester = new GraphTester();
+    tester
+        .getOrCreate(leaf)
+        .setBuilder(
+            (unused, env) -> {
+              throw new AssertionError("Stored producer must not rerun");
+            });
+    var dependencies = new ArrayList<SkyKey>();
+    for (int i = 0; i < 40; i++) {
+      var child = key("restart-" + i);
+      dependencies.add(child);
+      tester.set(child, new StringValue("ready"));
+    }
+    var calls = new AtomicInteger();
+    var retained = new AtomicReference<SkyValue>();
+    var parent = key("restarting-consumer");
+    tester
+        .getOrCreate(parent)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              var payload = env.getValue(leaf);
+              if (payload == null) {
+                return null;
+              }
+              retained.compareAndSet(null, payload);
+              assertThat(payload).isSameInstanceAs(retained.get());
+              for (var dependency : dependencies) {
+                if (env.getValue(dependency) == null) {
+                  return null;
+                }
+              }
+              return new StringValue("completed");
+            });
+    assertThat(evaluate(tester, parent, 1).get(parent)).isEqualTo(new StringValue("completed"));
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    assertThat(calls.get()).isGreaterThan(40);
+    assertThat(values.restores.get()).isEqualTo(1);
+    assertThat(values.restoredReleases.get()).isEqualTo(1);
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    assertThat(disk.snapshot().capacityRejections()).isEqualTo(0);
+  }
+
+  @Test
+  public void sqlReadIdentityIsPureAndSeparatesAuthorityAndDeletedIncarnations() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("identity");
+    node.setValue(
+        disk.prepareExternalValue(key("identity"), new FakeReference("same"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var old = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var again = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var before = disk.snapshot();
+    assertThat(old.readScopeIdentity()).isEqualTo(again.readScopeIdentity());
+    assertThat(old.readScopeIdentity().hashCode()).isEqualTo(again.readScopeIdentity().hashCode());
+    assertThat(disk.snapshot()).isEqualTo(before);
+    assertThat(values.restores.get()).isEqualTo(0);
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+    node.markDirty(DirtyType.CHANGE);
+    node.addReverseDepAndCheckIfDone(null);
+    node.markRebuilding();
+    node.setValue(
+        disk.prepareExternalValue(key("identity"), new FakeReference("same"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(2),
+        null);
+    var nextGeneration = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    assertThat(nextGeneration.readScopeIdentity()).isNotEqualTo(old.readScopeIdentity());
+    assertThrows(SkyValueReference.UnavailableException.class, old::openReadScope);
+    old = nextGeneration;
+    disk.close();
+    disk =
+        new DiskBackedProcessableGraph(
+            path, new TestCodec(), LIMITS, new GrowthLimits(64, 16, 16, 16, 16, 4096), values);
+    graph = disk;
+    node = disk.getIfPresent(key("identity"));
+    var reopened = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    // Same database, runtime and descriptor bytes; a different authority cannot borrow old scopes.
+    assertThat(reopened.readScopeIdentity()).isNotEqualTo(old.readScopeIdentity());
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, old::openReadScope);
+    disk.remove(key("identity"));
+    var replacement = startNode("identity");
+    replacement.setValue(
+        disk.prepareExternalValue(key("identity"), new FakeReference("same"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(2),
+        null);
+    var fresh = (SkyValueReference) replacement.getValueMaybeWithMetadataNonBlocking();
+    assertThat(fresh.readScopeIdentity()).isNotEqualTo(reopened.readScopeIdentity());
+    assertThrows(SkyValueReference.UnavailableException.class, reopened::openReadScope);
+  }
+
+  @Test
+  public void descriptorMutationCannotChangeAnIssuedCertificateOrAdmitMalformedSql()
+      throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("immutable-certificate");
+    node.setValue(
+        disk.prepareExternalValue(key("immutable-certificate"), new FakeReference("persisted"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var original = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var certificate = original.readScopeIdentity();
+    int hash = certificate.hashCode();
+    values.mutateRestoreDescriptor = true;
+    var scope = original.openReadScope();
+    scope.requestResident().get(10, TimeUnit.SECONDS);
+    var fresh = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    assertThat(certificate.hashCode()).isEqualTo(hash);
+    assertThat(certificate).isEqualTo(fresh.readScopeIdentity());
+    scope.closeAsync().get(10, TimeUnit.SECONDS);
+    // A changed descriptor in SQL must fail its original checksum before a new certificate can
+    // reach the evaluator index. Restore the fixture row only to permit ordinary resource cleanup.
+    try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + path)) {
+      long id;
+      long generation;
+      byte[] descriptor;
+      try (Statement select = connection.createStatement();
+          ResultSet rows =
+              select.executeQuery(
+                  "SELECT node_id,generation,descriptor FROM external_values WHERE state=1")) {
+        assertThat(rows.next()).isTrue();
+        id = rows.getLong(1);
+        generation = rows.getLong(2);
+        descriptor = rows.getBytes(3);
+      }
+      byte[] changed = descriptor.clone();
+      changed[0] ^= 1;
+      try (PreparedStatement update =
+          connection.prepareStatement(
+              "UPDATE external_values SET descriptor=? WHERE node_id=? AND generation=?")) {
+        update.setLong(2, id);
+        update.setLong(3, generation);
+        try {
+          update.setBytes(1, changed);
+          update.executeUpdate();
+          var failure =
+              assertThrows(
+                  DiskBackedProcessableGraph.GraphStorageException.class,
+                  node::getValueMaybeWithMetadataNonBlocking);
+          assertThat(failure).hasCauseThat().hasMessageThat().contains("checksum");
+        } finally {
+          update.setBytes(1, descriptor);
+          update.executeUpdate();
+        }
+      }
+    }
+    assertThat(values.restores.get()).isEqualTo(1);
+    assertThat(disk.restorationOwnerCountForTesting()).isEqualTo(0);
+  }
+
+  @Test
   public void externalDescriptorReadPinPrecedesDeletionAndMetadataDoesNotRestore()
       throws Exception {
     FakeExternalValues values = new FakeExternalValues();
@@ -2800,6 +3031,128 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void terminalDiscardFenceSpansChainedAsynchronousOwnerReleases() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var gates = new ArrayList<SettableFuture<Void>>();
+    for (int i = 0; i < 3; i++) {
+      String name = "chained-release-" + i;
+      startNode(name)
+          .setValue(
+              disk.prepareExternalValue(key(name), new FakeReference(name))
+                  .get(10, TimeUnit.SECONDS),
+              IntVersion.of(1),
+              null);
+      var gate = SettableFuture.<Void>create();
+      gates.add(gate);
+      values.releaseGates.add(gate);
+    }
+    var previousIdle = disk.whenExternalOperationsComplete();
+    assertThat(previousIdle.isDone()).isTrue();
+    assertThrows(IOException.class, disk::discardAndClose);
+    var fence = disk.whenExternalOperationsComplete();
+    var cancelledView = disk.whenExternalOperationsComplete();
+    cancelledView.cancel(false);
+    assertThat(fence.isDone()).isFalse();
+    assertThat(values.releases.get()).isEqualTo(1);
+    assertThat(values.owners).hasSize(3);
+    for (int i = 0; i < gates.size(); i++) {
+      assertThat(gates.get(i).isCancelled()).isFalse();
+      gates.get(i).set(null);
+      assertThat(values.owners).hasSize(2 - i);
+      if (i < 2) {
+        assertThat(values.releases.get()).isEqualTo(i + 2);
+        assertThat(fence.isDone()).isFalse();
+        assertThat(disk.isResourceClosedForTesting()).isFalse();
+      }
+    }
+    // The fence captured before the first release must settle after the final owner retires.
+    assertThat(fence.isDone()).isTrue();
+    fence.get(10, TimeUnit.SECONDS);
+    assertThat(values.releases.get()).isEqualTo(3);
+    disk.discardAndClose();
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+  }
+
+  @Test
+  public void chainedReleaseFailureSettlesOriginalFenceAndRetryStartsNewEpoch() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    for (int i = 0; i < 2; i++) {
+      String name = "chained-failure-" + i;
+      startNode(name)
+          .setValue(
+              disk.prepareExternalValue(key(name), new FakeReference(name))
+                  .get(10, TimeUnit.SECONDS),
+              IntVersion.of(1),
+              null);
+    }
+    var first = SettableFuture.<Void>create();
+    var second = SettableFuture.<Void>create();
+    values.releaseGates.add(first);
+    values.releaseGates.add(second);
+    assertThrows(IOException.class, disk::discardAndClose);
+    var fence = disk.whenExternalOperationsComplete();
+    first.set(null);
+    assertThat(values.releases.get()).isEqualTo(2);
+    assertThat(fence.isDone()).isFalse();
+    second.setException(new IOException("injected chained owner failure"));
+    assertThat(fence.isDone()).isTrue();
+    assertThrows(
+        java.util.concurrent.ExecutionException.class, () -> fence.get(10, TimeUnit.SECONDS));
+    assertThat(values.owners).hasSize(1);
+    assertThat(disk.isResourceClosedForTesting()).isFalse();
+    var retryGate = SettableFuture.<Void>create();
+    values.releaseGates.add(retryGate);
+    var retry = disk.retryExternalCleanup();
+    assertThat(retry.isDone()).isFalse();
+    assertThat(values.releases.get()).isEqualTo(3);
+    retryGate.set(null);
+    assertThat(retry.isDone()).isTrue();
+    retry.get(10, TimeUnit.SECONDS);
+    assertThrows(
+        java.util.concurrent.ExecutionException.class, () -> fence.get(10, TimeUnit.SECONDS));
+    assertThat(values.owners).isEmpty();
+    disk.discardAndClose();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+  }
+
+  @Test
+  public void independentReleaseWaveGetsFreshPendingFence() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    for (int i = 0; i < 2; i++) {
+      String name = "independent-release-" + i;
+      startNode(name)
+          .setValue(
+              disk.prepareExternalValue(key(name), new FakeReference(name))
+                  .get(10, TimeUnit.SECONDS),
+              IntVersion.of(1),
+              null);
+    }
+    var first = SettableFuture.<Void>create();
+    values.releaseGates.add(first);
+    disk.remove(key("independent-release-0"));
+    var completedFence = disk.whenExternalOperationsComplete();
+    assertThat(completedFence.isDone()).isFalse();
+    first.set(null);
+    completedFence.get(10, TimeUnit.SECONDS);
+    var second = SettableFuture.<Void>create();
+    values.releaseGates.add(second);
+    disk.remove(key("independent-release-1"));
+    var newFence = disk.whenExternalOperationsComplete();
+    assertThat(newFence.isDone()).isFalse();
+    assertThat(completedFence.isDone()).isTrue();
+    second.set(null);
+    newFence.get(10, TimeUnit.SECONDS);
+    assertThat(values.owners).isEmpty();
+    assertThat(values.releases.get()).isEqualTo(2);
+    disk.discardAndClose();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+  }
+
+  @Test
   public void terminalDiscardFailureKeepsInstalledOwnerAndSameGraphForRetry() throws Exception {
     var values = new FakeExternalValues();
     openExternalGraph(values);
@@ -2868,11 +3221,14 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   private void openExternalGraph(FakeExternalValues values) throws IOException {
+    openExternalGraph(values, new GrowthLimits(64, 16, 16, 16, 16, 4096));
+  }
+
+  private void openExternalGraph(FakeExternalValues values, GrowthLimits growth)
+      throws IOException {
     disk.close();
     path = temporaryFolder.getRoot().toPath().resolve("external-graph.sqlite");
-    disk =
-        new DiskBackedProcessableGraph(
-            path, new TestCodec(), LIMITS, new GrowthLimits(64, 16, 16, 16, 16, 4096), values);
+    disk = new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS, growth, values);
     graph = disk;
   }
 
@@ -2971,9 +3327,12 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     final AtomicInteger restoredReleases = new AtomicInteger();
     final AtomicBoolean failRestoredLease = new AtomicBoolean();
     volatile ListenableFuture<Void> restoredRelease = Futures.immediateVoidFuture();
+    final ConcurrentLinkedQueue<ListenableFuture<Void>> releaseGates =
+        new ConcurrentLinkedQueue<>();
     boolean failRetainAfterCommit;
     boolean failDiscard;
     boolean failRelease;
+    boolean mutateRestoreDescriptor;
     SettableFuture<SkyValueReference> restoreGate;
     SettableFuture<byte[]> retainGate;
 
@@ -3021,10 +3380,13 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
         SkyKey key, DiskBackedProcessableGraph.ExternalValueOwner owner, byte[] descriptor) {
       restores.incrementAndGet();
       assertThat(owners.get(owner).getValue()).isEqualTo(new String(descriptor, UTF_8));
+      String payload = new String(descriptor, UTF_8);
+      if (mutateRestoreDescriptor) {
+        descriptor[0] ^= 1;
+      }
       return restoreGate != null
           ? restoreGate
-          : Futures.immediateFuture(
-              new FakeReference(new String(descriptor, UTF_8), failRestoredLease));
+          : Futures.immediateFuture(new FakeReference(payload, failRestoredLease));
     }
 
     @Override
@@ -3047,8 +3409,14 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
         return Futures.immediateFailedFuture(
             new IOException("injected graph owner release failure"));
       }
-      owners.remove(owner);
-      return Futures.immediateVoidFuture();
+      var gate = releaseGates.poll();
+      return Futures.transform(
+          gate == null ? Futures.immediateVoidFuture() : gate,
+          unused -> {
+            owners.remove(owner);
+            return null;
+          },
+          MoreExecutors.directExecutor());
     }
 
     @Override

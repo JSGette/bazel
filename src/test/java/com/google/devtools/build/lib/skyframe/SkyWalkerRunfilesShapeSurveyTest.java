@@ -4,7 +4,11 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -32,6 +36,7 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
+import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.util.Fingerprint;
@@ -51,6 +56,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -60,6 +66,8 @@ import org.junit.runners.JUnit4;
 public final class SkyWalkerRunfilesShapeSurveyTest {
   private static final SkyWalkerRunfilesShapeSurvey.SurveyLimits LIMITS =
       SkyWalkerRunfilesShapeSurvey.LIMITS;
+  private static final long RESERVED_WORKSPACE_BYTES =
+      SkyWalkerRunfilesShapeSurvey.RESERVED_WORKSPACE_BYTES;
   private static final Artifact OUTPUT =
       new SourceArtifact(
           ArtifactRoot.asSourceRoot(
@@ -666,17 +674,21 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
           }
         };
     var rich = emptyRich(tree);
-    var budget = new ByteBudget(LIMITS.workspaceBytes());
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
     List<Event> events = new ArrayList<>();
-    var survey = SkyWalkerRunfilesShapeSurvey.create(true, events::add, budget);
+    SkyWalkerRunfilesShapeSurvey survey;
     try (var occupied = budget.tryAcquire(1)) {
+      survey = SkyWalkerRunfilesShapeSurvey.create(true, events::add, budget);
       survey.observe(key("//p:t"), value(rich));
       assertThat(events).isEmpty();
       assertThat(calls.get()).isEqualTo(0);
       assertThat(budget.snapshot().usedBytes()).isEqualTo(1);
     }
+    // Returning global capacity does not opportunistically admit a previously rejected observer.
+    survey.observe(key("//p:t"), value(rich));
+    assertThat(calls.get()).isEqualTo(0);
     survey.finish();
-    assertThat(json(events.getFirst()).get("budget_skipped").getAsInt()).isEqualTo(1);
+    assertThat(json(events.getFirst()).get("budget_skipped").getAsInt()).isEqualTo(2);
     assertThat(json(events.getFirst()).get("records").getAsInt()).isEqualTo(0);
     assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
   }
@@ -684,7 +696,7 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
   @Test
   public void emittedRecordsAndSummaryHaveExactCountsBoundedTextAndNoNativeRetention()
       throws Exception {
-    var budget = new ByteBudget(LIMITS.workspaceBytes());
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
     List<Event> events = new ArrayList<>();
     var survey = SkyWalkerRunfilesShapeSurvey.create(true, events::add, budget);
     WeakReference<RunfilesArtifactValue> weak = observeCollectible(survey);
@@ -714,7 +726,7 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
   @Test
   public void quotaTruncatedIdentityIsNotCountedAsACompleteRecord() throws Exception {
     List<Event> events = new ArrayList<>();
-    var budget = new ByteBudget(LIMITS.workspaceBytes());
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
     var survey = SkyWalkerRunfilesShapeSurvey.create(true, events::add, budget);
     survey.observe(
         key("//p:" + "x".repeat(10000)), value(shape(2, 2, ImmutableList::toArray).rich()));
@@ -750,7 +762,11 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
             budget);
     var shape = shape(2, 2, ImmutableList::toArray);
     var key = key("//p:t");
-    try (var workers = Executors.newFixedThreadPool(4)) {
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(RESERVED_WORKSPACE_BYTES);
+    // This models pager traffic taking every remaining root byte after the survey was admitted.
+    try (var competingPager = budget.tryAcquire(RESERVED_WORKSPACE_BYTES);
+        var workers = Executors.newFixedThreadPool(4)) {
+      assertThat(competingPager).isNotNull();
       var tasks = new ArrayList<java.util.concurrent.Future<?>>();
       for (int i = 0; i < 4; i++) {
         tasks.add(workers.submit(() -> survey.observe(key, value(shape.rich()))));
@@ -759,7 +775,7 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
         assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
         survey.observe(key, value(shape.rich()));
         assertThrows(IllegalStateException.class, survey::finish);
-        assertThat(budget.snapshot().usedBytes()).isEqualTo(4 * LIMITS.workspaceBytes());
+        assertThat(budget.snapshot().usedBytes()).isEqualTo(2 * RESERVED_WORKSPACE_BYTES);
       } finally {
         release.countDown();
       }
@@ -775,7 +791,238 @@ public final class SkyWalkerRunfilesShapeSurveyTest {
     assertThat(summary.get("eligible").getAsInt()).isEqualTo(66);
     assertThat(summary.get("records").getAsInt()).isEqualTo(64);
     assertThat(summary.get("concurrency_skipped").getAsInt()).isEqualTo(1);
+    assertThat(summary.get("budget_skipped").getAsInt()).isEqualTo(0);
     assertThat(summary.get("record_limit_skipped").getAsInt()).isEqualTo(1);
     assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void tooSmallRootIsExplicitlyUnadmittedWithoutAllocation() throws Exception {
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES - 1);
+    List<Event> events = new ArrayList<>();
+    var survey = SkyWalkerRunfilesShapeSurvey.create(true, events::add, budget);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    survey.observe(key("//p:t"), value(shape(2, 2, ImmutableList::toArray).rich()));
+    survey.finish();
+    assertThat(events).hasSize(1);
+    assertThat(json(events.getFirst()).get("eligible").getAsInt()).isEqualTo(1);
+    assertThat(json(events.getFirst()).get("budget_skipped").getAsInt()).isEqualTo(1);
+    assertThat(json(events.getFirst()).get("records").getAsInt()).isEqualTo(0);
+    assertThat(budget.snapshot().peakBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void recordReporterFailureReleasesBorrowedWorkspaceAndFinishRefundsParent()
+      throws Exception {
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
+    var expected = new IllegalStateException("record reporter failed");
+    List<Event> events = new ArrayList<>();
+    var survey =
+        SkyWalkerRunfilesShapeSurvey.create(
+            true,
+            event -> {
+              if (json(event).get("type").getAsString().equals("record")) {
+                throw expected;
+              }
+              events.add(event);
+            },
+            budget);
+    var shape = shape(2, 2, ImmutableList::toArray);
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () -> survey.observe(key("//p:t"), value(shape.rich()))))
+        .isSameInstanceAs(expected);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(RESERVED_WORKSPACE_BYTES);
+    survey.finish();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    assertThat(json(events.getFirst()).get("complete").getAsInt()).isEqualTo(0);
+  }
+
+  @Test
+  public void summaryReporterFailureStillRefundsOutsideMonitorWithReentrantListener() {
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
+    var expected = new IllegalStateException("summary reporter failed");
+    var survey =
+        SkyWalkerRunfilesShapeSurvey.create(
+            true,
+            unused -> {
+              throw expected;
+            },
+            budget);
+    var callback = new AtomicReference<Boolean>();
+    budget
+        .whenAvailable(RESERVED_WORKSPACE_BYTES)
+        .addListener(
+            () -> {
+              callback.set(!Thread.holdsLock(survey));
+              survey.close();
+              survey.finish();
+              try (var reclaimed = budget.tryAcquire(RESERVED_WORKSPACE_BYTES)) {
+                assertThat(reclaimed).isNotNull();
+              }
+            },
+            Runnable::run);
+    assertThat(assertThrows(IllegalStateException.class, survey::finish))
+        .isSameInstanceAs(expected);
+    assertThat(callback.get()).isTrue();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    survey.close();
+    survey.finish();
+  }
+
+  @Test
+  public void cancellationDefersWholeReservationUntilActiveObservationsClear() throws Exception {
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
+    var entered = new CountDownLatch(4);
+    var release = new CountDownLatch(1);
+    var events = new java.util.concurrent.ConcurrentLinkedQueue<Event>();
+    var survey =
+        SkyWalkerRunfilesShapeSurvey.create(
+            true,
+            event -> {
+              events.add(event);
+              entered.countDown();
+              try {
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+              }
+            },
+            budget);
+    var shape = shape(2, 2, ImmutableList::toArray);
+    var key = key("//p:t");
+    try (var workers = Executors.newFixedThreadPool(4)) {
+      var tasks = new ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 4; i++) {
+        tasks.add(workers.submit(() -> survey.observe(key, value(shape.rich()))));
+      }
+      try {
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        survey.close();
+        survey.close();
+        survey.observe(key, value(shape.rich()));
+        assertThat(events).hasSize(4);
+        assertThat(budget.snapshot().usedBytes()).isEqualTo(RESERVED_WORKSPACE_BYTES);
+      } finally {
+        release.countDown();
+      }
+      for (var task : tasks) {
+        task.get(10, TimeUnit.SECONDS);
+      }
+    }
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    survey.finish();
+    assertThat(events).hasSize(4); // Cancellation does not certify a completed census.
+  }
+
+  @Test
+  public void executorReplacementAndDisableRetireOnlyThePreviousReservation() {
+    // Only the actual observer setter is exercised; unrelated executor services are unused.
+    var executor = mock(SkyframeActionExecutor.class, CALLS_REAL_METHODS);
+    var budget = new ByteBudget(2 * RESERVED_WORKSPACE_BYTES);
+    var first = SkyWalkerRunfilesShapeSurvey.create(true, unused -> {}, budget);
+    var second = SkyWalkerRunfilesShapeSurvey.create(true, unused -> {}, budget);
+    executor.setRunfilesShapeSurvey(first);
+    executor.setRunfilesShapeSurvey(first);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(2 * RESERVED_WORKSPACE_BYTES);
+    executor.setRunfilesShapeSurvey(second);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(RESERVED_WORKSPACE_BYTES);
+    executor.setRunfilesShapeSurvey(null);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void earlierExecutorCleanupFailureStillRetiresSurveyAndPreservesPrimaryError() {
+    // An unprepared executor has no concurrency meter: its real cleanup fails before the survey
+    // finalizer. This exercises the outer finally without constructing unrelated native services.
+    var executor = mock(SkyframeActionExecutor.class, CALLS_REAL_METHODS);
+    var budget = new ByteBudget(RESERVED_WORKSPACE_BYTES);
+    var summaryFailure = new IllegalStateException("summary reporter failed");
+    executor.setRunfilesShapeSurvey(
+        SkyWalkerRunfilesShapeSurvey.create(
+            true,
+            unused -> {
+              throw summaryFailure;
+            },
+            budget));
+    var primary = assertThrows(NullPointerException.class, executor::executionOver);
+    assertThat(primary.getSuppressed()).asList().containsExactly(summaryFailure);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    executor.setRunfilesShapeSurvey(null);
+  }
+
+  private record CleanupFixture(
+      SkyframeExecutor executor, ActionRewindStrategy rewind, SkyframeActionExecutor actions) {
+    static CleanupFixture create() throws Exception {
+      var executor = mock(SkyframeExecutor.class, CALLS_REAL_METHODS);
+      // Exercise the real public cleanup path without preparing unrelated native services. The
+      // collaborator fields are injected only in this test; no production test hook is needed.
+      doNothing().when(executor).setExecutionProgressReceiver(null);
+      var rewind = mock(ActionRewindStrategy.class);
+      var actions = mock(SkyframeActionExecutor.class);
+      var rewindField = SkyframeExecutor.class.getDeclaredField("actionRewindStrategy");
+      rewindField.setAccessible(true);
+      rewindField.set(executor, rewind);
+      var actionsField = SkyframeExecutor.class.getDeclaredField("skyframeActionExecutor");
+      actionsField.setAccessible(true);
+      actionsField.set(executor, actions);
+      return new CleanupFixture(executor, rewind, actions);
+    }
+
+    void verifyCleanupOrder() {
+      var order = inOrder(rewind, actions);
+      order.verify(rewind).reset(null);
+      order.verify(actions).executionOver();
+      order.verifyNoMoreInteractions();
+    }
+  }
+
+  @Test
+  public void rewindResetFailureRemainsPrimaryWhenExecutionCleanupAlsoFails() throws Exception {
+    var fixture = CleanupFixture.create();
+    var resetFailure = new IllegalStateException("rewind reset failed");
+    var cleanupFailure = new AssertionError("execution cleanup failed");
+    doThrow(resetFailure).when(fixture.rewind()).reset(null);
+    doThrow(cleanupFailure).when(fixture.actions()).executionOver();
+
+    assertThat(
+            assertThrows(
+                IllegalStateException.class,
+                () -> fixture.executor().clearExecutionStatesSkymeld(null)))
+        .isSameInstanceAs(resetFailure);
+    assertThat(resetFailure.getSuppressed()).asList().containsExactly(cleanupFailure);
+    fixture.verifyCleanupOrder();
+  }
+
+  @Test
+  public void sameRewindResetAndExecutionCleanupFailureIsNotSelfSuppressed() throws Exception {
+    var fixture = CleanupFixture.create();
+    var failure = new AssertionError("shared reset and cleanup failure");
+    doThrow(failure).when(fixture.rewind()).reset(null);
+    doThrow(failure).when(fixture.actions()).executionOver();
+
+    assertThat(
+            assertThrows(
+                AssertionError.class, () -> fixture.executor().clearExecutionStatesSkymeld(null)))
+        .isSameInstanceAs(failure);
+    assertThat(failure.getSuppressed()).isEmpty();
+    fixture.verifyCleanupOrder();
+  }
+
+  @Test
+  public void executionCleanupFailurePropagatesWhenRewindResetSucceeds() throws Exception {
+    var fixture = CleanupFixture.create();
+    var failure = new IllegalArgumentException("execution cleanup failed");
+    doThrow(failure).when(fixture.actions()).executionOver();
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> fixture.executor().clearExecutionStatesSkymeld(null)))
+        .isSameInstanceAs(failure);
+    assertThat(failure.getSuppressed()).isEmpty();
+    fixture.verifyCleanupOrder();
   }
 }

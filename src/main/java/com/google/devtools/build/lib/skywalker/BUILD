@@ -17,11 +17,16 @@ java_library(
         "CommandDiskGraphSession.java",
     ],
     deps = [
+        ":action_value_pager",
         ":byte_budget",
+        ":completion_store",
+        ":native_action_graph",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/skyframe",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//src/main/java/com/google/devtools/build/skyframe:version",
         "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/jsr305_annotations",
     ],
 )

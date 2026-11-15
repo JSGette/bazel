@@ -63,12 +63,13 @@ public final class SqliteCompletionStore implements AutoCloseable {
   private static final int MAX_GRAPH_OWNER_PAGE_ROWS = 32;
   private static final int MAX_GRAPH_OWNER_PAGE_BYTES = 256 * 1024;
   private final Connection connection;
-  private final FileChannel ownershipChannel;
-  private final FileLock ownershipLock;
+  private final Resources resources;
   private final ByteBudget pendingBudget;
   private final Map<CandidateKey, Integer> pins = new HashMap<>();
   private final HashSet<Batch> batches = new HashSet<>();
   private boolean closed;
+  private boolean closeComplete;
+  private boolean closeRunning;
   @Nullable private MutableAuthority mutableAuthority;
   private Consumer<CommitPoint> commitHook = unused -> {};
   private Consumer<GraphOwnerCommitPoint> graphOwnerCommitHook = unused -> {};
@@ -109,9 +110,72 @@ public final class SqliteCompletionStore implements AutoCloseable {
 
   public static SqliteCompletionStore open(Path database, long pendingBytes, int cacheKiB)
       throws IOException {
+    return open(
+        database,
+        pendingBytes,
+        cacheKiB,
+        path -> DriverManager.getConnection("jdbc:sqlite:" + path));
+  }
+
+  @FunctionalInterface
+  interface ConnectionFactory {
+    Connection open(Path path) throws SQLException;
+  }
+
+  /**
+   * Failed initialization that still owns resources. Retain this exact owner and its reservations
+   * until close succeeds; retries only close resources and never replay initialization.
+   */
+  public static final class OpenFailure extends IOException implements AutoCloseable {
+    private final Resources resources;
+
+    private OpenFailure(Throwable failure, Resources resources, Throwable cleanup) {
+      super("could not open completion store; failed cleanup remains owned", failure);
+      this.resources = resources;
+      addSuppressed(cleanup);
+    }
+
+    @Override
+    public void close() throws IOException {
+      resources.close();
+    }
+  }
+
+  /** Keep the owner lock until the exact JDBC connection has successfully closed. */
+  private static final class Resources implements AutoCloseable {
+    private final FileChannel channel;
+    @Nullable private FileLock lock;
+    @Nullable private Connection connection;
+
+    Resources(FileChannel channel) {
+      this.channel = channel;
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+      if (connection != null) {
+        try {
+          connection.close();
+        } catch (SQLException | RuntimeException failure) {
+          throw new IOException("could not close completion store connection", failure);
+        }
+        connection = null;
+      }
+      if (lock != null) {
+        lock.close();
+        lock = null;
+      }
+      channel.close();
+    }
+  }
+
+  static SqliteCompletionStore open(
+      Path database, long pendingBytes, int cacheKiB, ConnectionFactory connectionFactory)
+      throws IOException {
     if (cacheKiB <= 0) {
       throw new IllegalArgumentException("SQLite cache size must be positive");
     }
+    ByteBudget pendingBudget = new ByteBudget(pendingBytes);
     Path absolute = canonicalDatabasePath(database);
     Path ownerPath = absolute.resolveSibling(absolute.getFileName() + ".owner");
     if (Files.isSymbolicLink(ownerPath)) {
@@ -123,19 +187,19 @@ public final class SqliteCompletionStore implements AutoCloseable {
             StandardOpenOption.CREATE,
             StandardOpenOption.WRITE,
             LinkOption.NOFOLLOW_LINKS);
-    FileLock lock = null;
-    Connection db = null;
+    Resources resources = new Resources(owner);
     try {
       try {
-        lock = owner.tryLock();
+        resources.lock = owner.tryLock();
       } catch (OverlappingFileLockException e) {
         throw new IOException("completion store already has a daemon owner", e);
       }
-      if (lock == null) {
+      if (resources.lock == null) {
         throw new IOException("completion store already has a daemon owner");
       }
       Class.forName("org.sqlite.JDBC");
-      db = DriverManager.getConnection("jdbc:sqlite:" + absolute);
+      Connection db = connectionFactory.open(absolute);
+      resources.connection = db;
       try (var statement = db.createStatement()) {
         try (var mode = statement.executeQuery("PRAGMA journal_mode=WAL")) {
           if (!mode.next() || !"wal".equalsIgnoreCase(mode.getString(1))) {
@@ -217,19 +281,13 @@ public final class SqliteCompletionStore implements AutoCloseable {
                 + " ON mutable_generations(semantic_key,snapshot,codec) WHERE retired!=1");
         statement.execute("PRAGMA user_version=" + FORMAT_VERSION);
       }
-      return new SqliteCompletionStore(db, owner, lock, new ByteBudget(pendingBytes));
+      return new SqliteCompletionStore(db, resources, pendingBudget);
     } catch (SQLException | ClassNotFoundException | IOException | RuntimeException e) {
-      if (db != null) {
-        try {
-          db.close();
-        } catch (SQLException close) {
-          e.addSuppressed(close);
-        }
+      try {
+        resources.close();
+      } catch (IOException | RuntimeException cleanup) {
+        throw new OpenFailure(e, resources, cleanup);
       }
-      if (lock != null) {
-        lock.close();
-      }
-      owner.close();
       throw new IOException("could not open completion store", e);
     }
   }
@@ -258,10 +316,9 @@ public final class SqliteCompletionStore implements AutoCloseable {
   }
 
   private SqliteCompletionStore(
-      Connection connection, FileChannel owner, FileLock lock, ByteBudget pendingBudget) {
+      Connection connection, Resources resources, ByteBudget pendingBudget) {
     this.connection = connection;
-    this.ownershipChannel = owner;
-    this.ownershipLock = lock;
+    this.resources = resources;
     this.pendingBudget = pendingBudget;
   }
 
@@ -1683,25 +1740,33 @@ public final class SqliteCompletionStore implements AutoCloseable {
   public void close() throws IOException {
     List<Batch> abandoned;
     synchronized (this) {
-      if (closed) {
+      if (closeComplete) {
         return;
+      }
+      if (closeRunning) {
+        throw new IOException("completion store retirement is already running; owner retained");
       }
       if (mutableAuthority != null) {
         throw new IOException("mutable generation authority must drain before closing its store");
       }
       closed = true;
       abandoned = List.copyOf(batches);
-    }
-    for (var batch : abandoned) {
-      batch.close();
+      closeRunning = true;
     }
     try {
-      connection.close();
-    } catch (SQLException e) {
-      throw new IOException("could not close completion store", e);
+      // Batch completion and budget listeners may reenter the store. No callback or JDBC close
+      // runs under its monitor. A failure leaves admission closed and this exact owner retryable.
+      for (var batch : abandoned) {
+        batch.close();
+      }
+      resources.close();
+      synchronized (this) {
+        closeComplete = true;
+      }
     } finally {
-      ownershipLock.close();
-      ownershipChannel.close();
+      synchronized (this) {
+        closeRunning = false;
+      }
     }
   }
 }

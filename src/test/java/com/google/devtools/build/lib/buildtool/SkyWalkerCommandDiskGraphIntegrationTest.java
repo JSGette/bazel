@@ -41,12 +41,11 @@ public final class SkyWalkerCommandDiskGraphIntegrationTest extends BuildIntegra
   private static final String COPY = "//commanddisk:copy";
   private static final String MODES_FAILURE =
       "Command disk graph requires a SkyWalker build with incremental edges, remote analysis"
-          + " caching OFF, and all optional payload pagers OFF";
+          + " caching OFF, and rich runfiles/package/native-filegroup pagers OFF";
   private static final String BUDGET_FAILURE =
       "Command disk graph declared budget must be between 67108864 and 4294967296 bytes";
   private static final List<String> OPTIONAL_PAGERS =
       List.of(
-          "experimental_skywalker_page_action_values",
           "experimental_skywalker_page_package_values",
           "experimental_skywalker_page_runfiles_values",
           "experimental_skywalker_publish_native_filegroups");

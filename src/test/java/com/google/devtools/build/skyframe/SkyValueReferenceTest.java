@@ -1005,6 +1005,118 @@ public final class SkyValueReferenceTest {
   }
 
   @Test
+  public void exactScopedIdentityReusesPendingAndResidentPinsAcrossReplacementWrappers()
+      throws Exception {
+    var retirement = new ParallelEvaluatorContext.ValueLeaseRetirement();
+    var first = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
+    var second = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
+    var nativeReference = new ScopedReference(new StringValue("one native payload"));
+    var authority = new Object();
+    var queries = new AtomicInteger();
+    var initial =
+        new CertifiedReference(
+            nativeReference, new ScopeCertificate(authority, 1, "candidate"), queries);
+    var scope = first.readScope(initial);
+    var cancelledView = scope.requestResident();
+    cancelledView.cancel(false);
+    assertThat(nativeReference.delegate.hydrationCancelled()).isFalse();
+    for (int i = 0; i < 80; i++) {
+      var replacement =
+          new CertifiedReference(
+              nativeReference, new ScopeCertificate(authority, 1, "candidate"), queries);
+      assertThat(first.get(replacement)).isNull();
+      assertThat(first.readScope(replacement)).isSameInstanceAs(scope);
+    }
+    assertThat(nativeReference.opened.get()).isEqualTo(1);
+    nativeReference.delegate.restore();
+    var lease = scope.acquireResident();
+    first.put(initial, lease);
+    var replacement =
+        new CertifiedReference(
+            nativeReference, new ScopeCertificate(authority, 1, "candidate"), queries);
+    assertThat(first.get(replacement)).isSameInstanceAs(lease);
+    var independent = second.readScope(replacement);
+    assertThat(independent).isNotSameInstanceAs(scope);
+    second.put(replacement, independent.acquireResident());
+    assertThat(nativeReference.delegate.readers()).isEqualTo(2);
+    first.close();
+    assertThat(nativeReference.closed.get()).isEqualTo(1);
+    assertThat(second.get(replacement).value()).isSameInstanceAs(nativeReference.delegate.payload);
+    assertThat(nativeReference.delegate.readers()).isEqualTo(1);
+    second.close();
+    assertThat(nativeReference.closed.get()).isEqualTo(2);
+    assertThat(nativeReference.delegate.readers()).isEqualTo(0);
+    assertThat(first.isTerminal()).isTrue();
+    assertThat(second.isTerminal()).isTrue();
+  }
+
+  @Test
+  public void scopedIdentityReleaseRemovesIndexAndDifferentBindingsStayIndependent() {
+    var owner =
+        new ParallelEvaluatorContext.ValueLeaseOwner(
+            new ParallelEvaluatorContext.ValueLeaseRetirement());
+    var nativeReference = new ScopedReference(new StringValue("equal content"));
+    nativeReference.delegate.restore();
+    var authority = new Object();
+    var queries = new AtomicInteger();
+    var original =
+        new CertifiedReference(
+            nativeReference, new ScopeCertificate(authority, 1, "candidate"), queries);
+    var first = owner.readScope(original);
+    owner.put(original, first.acquireResident());
+    owner.release(nativeReference.delegate.payload);
+    assertThat(nativeReference.closed.get()).isEqualTo(1);
+    var again =
+        new CertifiedReference(
+            nativeReference, new ScopeCertificate(authority, 1, "candidate"), queries);
+    assertThat(owner.get(again)).isNull();
+    assertThat(owner.readScope(again)).isNotSameInstanceAs(first);
+    for (var binding :
+        List.of(
+            new ScopeCertificate(new Object(), 1, "candidate"),
+            new ScopeCertificate(authority, 2, "candidate"),
+            new ScopeCertificate(authority, 1, "other candidate"),
+            new ScopeCertificate(authority, 1, "Aa"),
+            new ScopeCertificate(authority, 1, "BB"))) {
+      var distinct = new CertifiedReference(nativeReference, binding, queries);
+      assertThat(owner.readScope(distinct)).isNotSameInstanceAs(owner.readScope(again));
+      assertThat(owner.get(distinct)).isNull();
+    }
+    assertThat(new ScopeCertificate(authority, 1, "Aa").hashCode())
+        .isEqualTo(new ScopeCertificate(authority, 1, "BB").hashCode());
+    assertThat(nativeReference.opened.get()).isEqualTo(7);
+    owner.close();
+    assertThat(nativeReference.closed.get()).isEqualTo(7);
+    assertThat(owner.isTerminal()).isTrue();
+  }
+
+  @Test
+  public void mixedDefaultScopedReferencesDoNotTriggerIdentityScans() {
+    var owner =
+        new ParallelEvaluatorContext.ValueLeaseOwner(
+            new ParallelEvaluatorContext.ValueLeaseRetirement());
+    var nativeReference = new ScopedReference(new StringValue("mixed"));
+    var queries = new AtomicInteger();
+    for (int i = 0; i < 256; i++) {
+      var ordinary = new CertifiedReference(nativeReference, null, queries);
+      assertThat(owner.get(ordinary)).isNull();
+      owner.readScope(ordinary);
+    }
+    var authority = new Object();
+    for (int i = 0; i < 80; i++) {
+      var replacement =
+          new CertifiedReference(
+              nativeReference, new ScopeCertificate(authority, 1, "same"), queries);
+      assertThat(owner.get(replacement)).isNull();
+      owner.readScope(replacement);
+    }
+    assertThat(nativeReference.opened.get()).isEqualTo(257);
+    assertThat(queries.get()).isAtMost(4 * (256 + 80));
+    owner.close();
+    assertThat(nativeReference.closed.get()).isEqualTo(257);
+  }
+
+  @Test
   public void completedReadCancellationFailureSurvivesSuccessfulRetryUntilOwnerObservesIt() {
     var retirement = new ParallelEvaluatorContext.ValueLeaseRetirement();
     var owner = new ParallelEvaluatorContext.ValueLeaseOwner(retirement);
@@ -1816,6 +1928,55 @@ public final class SkyValueReferenceTest {
     @Override
     public boolean storeForReplay() {
       return true;
+    }
+  }
+
+  private record ScopeCertificate(Object authority, long generation, String binding)
+      implements SkyValueReference.ReadScopeIdentity {}
+
+  /** New wrappers share only an exact certificate; borrowed payload methods always fail. */
+  private static final class CertifiedReference implements SkyValueReference {
+    private final ScopedReference delegate;
+    @Nullable private final ReadScopeIdentity identity;
+    private final AtomicInteger queries;
+
+    CertifiedReference(
+        ScopedReference delegate, @Nullable ReadScopeIdentity identity, AtomicInteger queries) {
+      this.delegate = delegate;
+      this.identity = identity;
+      this.queries = queries;
+    }
+
+    @Override
+    public boolean usesReadScopes() {
+      return true;
+    }
+
+    @Override
+    @Nullable
+    public ReadScopeIdentity readScopeIdentity() {
+      queries.incrementAndGet();
+      return identity;
+    }
+
+    @Override
+    public ReadScope openReadScope() {
+      return delegate.openReadScope();
+    }
+
+    @Override
+    public Lease acquireResident() {
+      throw new AssertionError("Borrowed certified read");
+    }
+
+    @Override
+    public ListenableFuture<Void> requestResident() {
+      throw new AssertionError("Borrowed certified hydration");
+    }
+
+    @Override
+    public void graphPublished(SkyKey key, Version version) {
+      throw new AssertionError("Read-only certificate");
     }
   }
 

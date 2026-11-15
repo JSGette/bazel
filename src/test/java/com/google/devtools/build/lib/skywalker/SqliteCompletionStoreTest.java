@@ -17,16 +17,22 @@ import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphSequence;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.MutableGeneration;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -40,6 +46,180 @@ public final class SqliteCompletionStoreTest {
   @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
   private static final Digest MUTABLE_NATIVE_KEY = new Digest("ac".repeat(32));
+
+  /** Delegates all real SQL to SQLite; only the physical close boundary is faulted. */
+  private static final class CloseFault implements SqliteCompletionStore.ConnectionFactory {
+    final AtomicInteger attempts = new AtomicInteger();
+    final AtomicInteger opens = new AtomicInteger();
+    final int failures;
+    final boolean closeBeforeFailure;
+    Connection delegate;
+    CountDownLatch entered;
+    CountDownLatch release;
+
+    CloseFault(int failures, boolean closeBeforeFailure) {
+      this.failures = failures;
+      this.closeBeforeFailure = closeBeforeFailure;
+    }
+
+    @Override
+    public Connection open(Path path) throws SQLException {
+      opens.incrementAndGet();
+      delegate = DriverManager.getConnection("jdbc:sqlite:" + path);
+      return (Connection)
+          Proxy.newProxyInstance(
+              Connection.class.getClassLoader(),
+              new Class<?>[] {Connection.class},
+              (proxy, method, args) -> {
+                if (method.getName().equals("close")) {
+                  int attempt = attempts.incrementAndGet();
+                  if (entered != null) {
+                    entered.countDown();
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                      throw new SQLException("test close gate timed out");
+                    }
+                  }
+                  if (attempt <= failures) {
+                    if (closeBeforeFailure) {
+                      delegate.close();
+                    }
+                    throw new SQLException("injected JDBC close failure " + attempt);
+                  }
+                }
+                try {
+                  return method.invoke(delegate, args);
+                } catch (InvocationTargetException failure) {
+                  throw failure.getCause();
+                }
+              });
+    }
+  }
+
+  @Test
+  public void failedPhysicalCloseKeepsOwnerAndRetriesSameConnection() throws Exception {
+    for (boolean closeBeforeFailure : List.of(false, true)) {
+      Path database =
+          temporary.newFolder("close-" + closeBeforeFailure).toPath().resolve("store.db");
+      var fault = new CloseFault(2, closeBeforeFailure);
+      var store = SqliteCompletionStore.open(database, 1 << 20, 128, fault);
+      try {
+        var batch = store.newBatch();
+        Digest value = batch.put(bytes("abandoned publication"), List.of());
+        var ready = batch.complete(KEY, value, value);
+        assertThat(store.pendingBytes().usedBytes()).isGreaterThan(0);
+        for (int attempt = 1; attempt <= 2; attempt++) {
+          IOException failure = assertThrows(IOException.class, store::close);
+          assertThat(failure)
+              .hasCauseThat()
+              .hasMessageThat()
+              .contains("injected JDBC close failure");
+          assertThat(fault.attempts.get()).isEqualTo(attempt);
+          assertThat(fault.delegate.isClosed()).isEqualTo(closeBeforeFailure);
+          assertThrows(IOException.class, store::newBatch);
+          assertThrows(IOException.class, () -> store.lookup(KEY));
+          assertThrows(IOException.class, () -> open(database));
+          assertThat(store.pendingBytes().usedBytes()).isEqualTo(0);
+          assertThat(store.pinCountForTesting()).isEqualTo(0);
+          assertThrows(ExecutionException.class, () -> ready.durableReady().get());
+        }
+        store.close();
+        store.close();
+        assertThat(fault.attempts.get()).isEqualTo(3);
+        assertThat(fault.opens.get()).isEqualTo(1);
+        assertThat(fault.delegate.isClosed()).isTrue();
+        try (var reopened = open(database)) {
+          assertThat(reopened.lookup(KEY)).isEmpty();
+        }
+      } finally {
+        store.close();
+      }
+    }
+  }
+
+  @Test
+  public void failedInitializationRetainsExactRetryableConnectionAndOwnerLock() throws Exception {
+    Path database = temporary.getRoot().toPath().resolve("failed-open.db");
+    Class.forName("org.sqlite.JDBC");
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + database);
+        var statement = db.createStatement()) {
+      statement.execute("PRAGMA user_version=999");
+    }
+    var fault = new CloseFault(2, false);
+    var failure =
+        assertThrows(
+            SqliteCompletionStore.OpenFailure.class,
+            () -> SqliteCompletionStore.open(database, 1 << 20, 128, fault));
+    try {
+      assertThat(failure)
+          .hasCauseThat()
+          .hasMessageThat()
+          .contains("unsupported completion-store version: 999");
+      assertThat(failure.getSuppressed()).hasLength(1);
+      assertThat(failure.getSuppressed()[0])
+          .hasCauseThat()
+          .hasMessageThat()
+          .contains("injected JDBC close failure 1");
+      var blockedOpen = new CloseFault(0, false);
+      assertThrows(
+          IOException.class, () -> SqliteCompletionStore.open(database, 1 << 20, 128, blockedOpen));
+      assertThat(blockedOpen.opens.get()).isEqualTo(0);
+      assertThrows(IOException.class, failure::close);
+      assertThat(fault.delegate.isClosed()).isFalse();
+      assertThat(failure.getSuppressed()).hasLength(1);
+      assertThrows(
+          IOException.class, () -> SqliteCompletionStore.open(database, 1 << 20, 128, blockedOpen));
+      assertThat(blockedOpen.opens.get()).isEqualTo(0);
+      failure.close();
+      failure.close();
+      assertThat(fault.delegate.isClosed()).isTrue();
+      assertThat(fault.opens.get()).isEqualTo(1);
+      assertThat(fault.attempts.get()).isEqualTo(3);
+      // An ordinary initialization failure now reaches SQLite and retires its resources normally.
+      assertThrows(
+          IOException.class, () -> SqliteCompletionStore.open(database, 1 << 20, 128, blockedOpen));
+      assertThat(blockedOpen.opens.get()).isEqualTo(1);
+      assertThat(blockedOpen.delegate.isClosed()).isTrue();
+    } finally {
+      failure.close();
+    }
+  }
+
+  @Test
+  public void concurrentCloseDoesNotReportSuccessBeforePhysicalRetirement() throws Exception {
+    Path database = temporary.getRoot().toPath().resolve("concurrent-close.db");
+    var fault = new CloseFault(0, false);
+    fault.entered = new CountDownLatch(1);
+    fault.release = new CountDownLatch(1);
+    var store = SqliteCompletionStore.open(database, 1 << 20, 128, fault);
+    try (var io = Executors.newSingleThreadExecutor()) {
+      var retirement =
+          io.submit(
+              () -> {
+                store.close();
+                return null;
+              });
+      try {
+        assertThat(fault.entered.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(assertThrows(IOException.class, store::close))
+            .hasMessageThat()
+            .contains("already running");
+        assertThrows(IOException.class, () -> open(database));
+        assertThrows(IOException.class, store::newBatch);
+        assertThat(fault.delegate.isClosed()).isFalse();
+      } finally {
+        fault.release.countDown();
+      }
+      retirement.get(10, TimeUnit.SECONDS);
+      store.close();
+      assertThat(fault.attempts.get()).isEqualTo(1);
+      try (var reopened = open(database)) {
+        assertThat(reopened.lookup(KEY)).isEmpty();
+      }
+    } finally {
+      fault.release.countDown();
+      store.close();
+    }
+  }
 
   private static MutableGeneration stageMutable(
       SqliteCompletionStore.Batch batch,

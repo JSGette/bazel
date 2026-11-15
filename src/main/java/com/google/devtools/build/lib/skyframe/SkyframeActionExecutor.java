@@ -453,10 +453,14 @@ public final class SkyframeActionExecutor {
   }
 
   /**
-   * Installs only command-local scalar survey state; workspace admission occurs per observation.
+   * Transfers the command's pre-admitted observer, abandoning any previous observation lifetime.
    */
   void setRunfilesShapeSurvey(@Nullable SkyWalkerRunfilesShapeSurvey survey) {
+    var previous = runfilesShapeSurvey;
     runfilesShapeSurvey = survey;
+    if (previous != null && previous != survey) {
+      previous.close();
+    }
   }
 
   SkyValue referenceCompletedActionValue(
@@ -607,41 +611,63 @@ public final class SkyframeActionExecutor {
   }
 
   void executionOver() {
-    lostInputRecoveryObserverForTesting = null;
-    // A reference-read failure can terminate evaluation after ActionExecutionFunction returned
-    // null, so its catch blocks cannot clean up a suspended lost-input attempt. Workers have
-    // stopped here. Transfer each remaining context once before discarding the per-build map.
-    if (buildActionMap != null) {
-      for (ActionExecutionState state : buildActionMap.values()) {
-        closeLostInputRecovery(state.abandonLostInputRecovery(), /* failure= */ null, null);
-      }
-    }
-    var diagnostics = actionPayloadDiagnostics;
-    actionPayloadDiagnostics = null;
     var survey = runfilesShapeSurvey;
     runfilesShapeSurvey = null;
-    // These may transitively holds a bunch of heavy objects, so it's important to clear it at the
-    // end of a build.
-    this.reporter = null;
-    this.options = null;
-    this.executorEngine = null;
-    this.progressEmittingEventHandler = null;
-    this.progressSuppressingEventHandler = null;
-    this.outputService = null;
-    this.buildActionMap = null;
-    this.completedActionValueFactory = null;
-    this.rewoundActions = null;
-    this.actionsWithLostOutputs = null;
-    this.actionCacheChecker = null;
-    this.bustActionCachesTarget = null;
-    this.outputDirectoryHelper = null;
-    this.actionConcurrencyMeter.stop();
-    this.actionConcurrencyMeter = null;
-    if (diagnostics != null) {
-      diagnostics.finish();
-    }
-    if (survey != null) {
-      survey.finish();
+    Throwable cleanupFailure = null;
+    try {
+      lostInputRecoveryObserverForTesting = null;
+      // A reference-read failure can terminate evaluation after ActionExecutionFunction returned
+      // null, so its catch blocks cannot clean up a suspended lost-input attempt. Workers have
+      // stopped here. Transfer each remaining context once before discarding the per-build map.
+      if (buildActionMap != null) {
+        for (ActionExecutionState state : buildActionMap.values()) {
+          closeLostInputRecovery(state.abandonLostInputRecovery(), /* failure= */ null, null);
+        }
+      }
+      var diagnostics = actionPayloadDiagnostics;
+      actionPayloadDiagnostics = null;
+      // These may transitively hold a bunch of heavy objects, so clear them at the end of a build.
+      this.reporter = null;
+      this.options = null;
+      this.executorEngine = null;
+      this.progressEmittingEventHandler = null;
+      this.progressSuppressingEventHandler = null;
+      this.outputService = null;
+      this.buildActionMap = null;
+      this.completedActionValueFactory = null;
+      this.rewoundActions = null;
+      this.actionsWithLostOutputs = null;
+      this.actionCacheChecker = null;
+      this.bustActionCachesTarget = null;
+      this.outputDirectoryHelper = null;
+      this.actionConcurrencyMeter.stop();
+      this.actionConcurrencyMeter = null;
+      if (diagnostics != null) {
+        diagnostics.finish();
+      }
+    } catch (RuntimeException | Error failure) {
+      cleanupFailure = failure;
+      throw failure;
+    } finally {
+      if (survey != null) {
+        try {
+          try {
+            survey.finish();
+          } finally {
+            // Even a rejected premature finish must fence admission. The backing reservation
+            // remains charged until any still-active observation releases its borrowed workspace.
+            survey.close();
+          }
+        } catch (RuntimeException | Error surveyFailure) {
+          if (cleanupFailure != null) {
+            if (cleanupFailure != surveyFailure) {
+              cleanupFailure.addSuppressed(surveyFailure);
+            }
+          } else {
+            throw surveyFailure;
+          }
+        }
+      }
     }
   }
 
