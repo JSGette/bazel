@@ -638,6 +638,20 @@ public final class SkyframeActionExecutor {
     return buildActionMap.get(new OwnerlessArtifactWrapper(action.getPrimaryOutput()));
   }
 
+  void retainInputDiscoveryFailure(
+      ActionLookupData owner, Action action, LostInputsActionExecutionException failure) {
+    // discoverInputs closed its context before propagating this exception. Only retain recovery
+    // intent here, in the same physical-owner registry used by execution, never in evictable state.
+    ActionExecutionState state =
+        buildActionMap.computeIfAbsent(
+            new OwnerlessArtifactWrapper(action.getPrimaryOutput()),
+            unused -> ActionExecutionState.forInputDiscoveryFailure(owner, failure));
+    checkState(
+        state.ownsLostInputFailure(owner, failure),
+        "Input discovery recovery cannot replace another action attempt: %s",
+        owner);
+  }
+
   @Nullable
   ActionCompletionEvent pendingLostInputCompletionEvent(ActionLookupData owner, Action action) {
     ActionExecutionState state = probeActionExecution(action);
@@ -830,8 +844,8 @@ public final class SkyframeActionExecutor {
     }
     ActionExecutionState state = buildActionMap.get(ownerlessArtifactWrapper);
     if (state != null) {
-      // If an action failed from lost inputs during input discovery then it won't have a state to
-      // obsolete.
+      // A failed discovery has a recovery-only state here. Its context already closed; only an
+      // execution runner transfers a still-open context for cleanup.
       ActionStepOrResult priorState =
           state.obsolete(failedKey, buildActionMap, ownerlessArtifactWrapper);
       if (priorState instanceof ActionRunner runner) {

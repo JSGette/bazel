@@ -12,6 +12,7 @@ import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
@@ -33,6 +34,7 @@ import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
 import javax.annotation.Nullable;
@@ -62,6 +64,9 @@ final class ActionExecutionValuePageCodec {
               FileArtifactValue.createForNormalFile(new byte[0], null, 0),
               PathFragment.create("/skywalker-metadata-class"))
           .getClass();
+  private static final String UNRESOLVED_METADATA_CLASS_NAME =
+      FileArtifactValue.class.getName() + "$UnresolvedSymlinkArtifactValue";
+  private static final int MAX_UNRESOLVED_TARGET_CHARS = 4096;
   private final FileSystem fileSystem;
   private final ObjectCodecRegistry registry;
   private final String identity;
@@ -75,7 +80,7 @@ final class ActionExecutionValuePageCodec {
             .computeChecksum(true)
             .build();
     identity =
-        "action-execution-local-files-trees-v3:" + HexFormat.of().formatHex(registry.getChecksum());
+        "action-execution-local-files-trees-v4:" + HexFormat.of().formatHex(registry.getChecksum());
   }
 
   String identity() {
@@ -109,7 +114,8 @@ final class ActionExecutionValuePageCodec {
     for (var entry : value.getAllFileValues().entrySet()) {
       Artifact artifact = entry.getKey();
       if (artifact.getClass() != DerivedArtifact.class
-          && artifact.getClass() != ConstantMetadataArtifact.class) {
+          && artifact.getClass() != ConstantMetadataArtifact.class
+          && artifact.getClass() != UnresolvedSymlinkArtifact.class) {
         return "nonordinary derived artifact";
       }
       if (!((DerivedArtifact) artifact).getGeneratingActionKey().equals(key)) {
@@ -119,6 +125,12 @@ final class ActionExecutionValuePageCodec {
         return "output belongs to another filesystem";
       }
       FileArtifactValue metadata = entry.getValue();
+      if (artifact.getClass() == UnresolvedSymlinkArtifact.class) {
+        if (!isNativeUnresolvedSymlinkMetadata(metadata)) {
+          return "invalid unresolved symlink metadata";
+        }
+        continue;
+      }
       if (metadata.getClass() != REGULAR_METADATA_CLASS
           && !isResolvedLocalRegularMetadata(metadata)) {
         return "nonlocal or nonregular output metadata";
@@ -184,6 +196,33 @@ final class ActionExecutionValuePageCodec {
       }
     }
     return null;
+  }
+
+  private boolean isNativeUnresolvedSymlinkMetadata(FileArtifactValue metadata) {
+    // The native class is private and final. Binary name plus its defining class loader uniquely
+    // identifies that class without reflection over fields or a factory that would read a link.
+    Class<?> type = metadata.getClass();
+    if (type.getClassLoader() != FileArtifactValue.class.getClassLoader()
+        || !type.getName().equals(UNRESOLVED_METADATA_CLASS_NAME)) {
+      return false;
+    }
+    String target = metadata.getUnresolvedSymlinkTarget();
+    if (target == null
+        || target.length() > MAX_UNRESOLVED_TARGET_CHARS
+        || metadata.getDigest() == null
+        || metadata.getSize() != 0) {
+      return false;
+    }
+    // Match the native constructor exactly. Native equals compares only digest, so checking the
+    // text/digest relationship separately also rejects a malformed record with altered link text.
+    byte[] expected =
+        fileSystem
+            .getDigestFunction()
+            .getHashFunction()
+            .hashString(target, StandardCharsets.ISO_8859_1)
+            .asBytes();
+    expected[0] ^= (byte) 0xff;
+    return Arrays.equals(expected, metadata.getDigest());
   }
 
   private static boolean isLocalRegularMetadata(FileArtifactValue metadata) {

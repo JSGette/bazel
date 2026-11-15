@@ -14,6 +14,7 @@ import com.google.devtools.build.lib.actions.Artifact.ConstantMetadataArtifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
+import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
@@ -36,13 +37,17 @@ import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamesp
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphRecord;
 import com.google.devtools.build.lib.testutil.Scratch;
+import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.QueryableGraph;
 import com.google.devtools.build.skyframe.RetainedGraphInventory;
 import com.google.devtools.build.skyframe.SkyValueReference;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -356,6 +361,187 @@ public final class SkyWalkerActionValuePagerTest {
   private static ActionExecutionValue fileValue(ImmutableMap<Artifact, FileArtifactValue> data) {
     return ActionExecutionValue.create(
         data, ImmutableMap.of(), null, NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+  }
+
+  @Test
+  public void unresolvedSymlinkPreservesNativeTextDigestClassAndOwnerWithoutFilesystemReads()
+      throws Exception {
+    var fs = new GuardedFileSystem();
+    var root = ArtifactRoot.asDerivedRoot(fs.getPath("/execroot"), RootType.OUTPUT, "out");
+    var data = ImmutableMap.<Artifact, FileArtifactValue>builder();
+    for (String target :
+        List.of("../dangling-target", "/missing/absolute", "../latin-\u00e9-\u03bb")) {
+      var artifact = unresolvedOutput(root, KEY, "link" + data.buildOrThrow().size());
+      data.put(artifact, unresolvedMetadata(artifact, target));
+    }
+    var original = fileValue(data.buildOrThrow());
+    fs.forbidIo = true;
+    var codec = new ActionExecutionValuePageCodec(fs);
+    byte[] bytes = codec.encode(KEY, original, PAGE_LIMIT);
+    for (var restored : List.of(codec.decode(KEY, bytes), codec.decode(KEY, bytes))) {
+      assertThat(restored).isEqualTo(original);
+      assertThat(restored.hashCode()).isEqualTo(original.hashCode());
+      for (var entry : restored.getAllFileValues().entrySet()) {
+        var artifact = (DerivedArtifact) entry.getKey();
+        var metadata = entry.getValue();
+        var old = original.getExistingFileArtifactValue(artifact);
+        assertThat(artifact.getClass()).isEqualTo(UnresolvedSymlinkArtifact.class);
+        assertThat(artifact.getGeneratingActionKey()).isSameInstanceAs(KEY);
+        assertThat(artifact.getPath().getFileSystem()).isSameInstanceAs(fs);
+        assertThat(metadata.getClass()).isEqualTo(old.getClass());
+        assertThat(metadata).isNotSameInstanceAs(old);
+        assertThat(metadata.getUnresolvedSymlinkTarget())
+            .isEqualTo(old.getUnresolvedSymlinkTarget());
+        assertThat(metadata.getDigest()).isEqualTo(old.getDigest());
+        assertThat(metadata.getType()).isEqualTo(FileStateType.SYMLINK);
+        assertThat(metadata.getSize()).isEqualTo(0);
+      }
+    }
+  }
+
+  @Test
+  public void unresolvedSymlinkPagesAndRestoresAfterNativeLinkIsDeleted() throws Exception {
+    var artifact = unresolvedOutput(outputRoot, KEY, "paged-link");
+    var metadata = unresolvedMetadata(artifact, "../nonexistent-target");
+    var original = fileValue(ImmutableMap.of(artifact, metadata));
+    var handle = published(original);
+    assertThat(artifact.getPath().delete()).isTrue();
+    assertThat(handle.tryEvict()).isTrue();
+    var ready = handle.requestResident();
+    executor.runAll();
+    ready.get(1, TimeUnit.SECONDS);
+    try (var lease = handle.acquireResident()) {
+      var restored = lease.value();
+      assertThat(restored).isEqualTo(original);
+      assertThat(restored.getExistingFileArtifactValue(artifact).getUnresolvedSymlinkTarget())
+          .isEqualTo("../nonexistent-target");
+    }
+    assertThat(pager.snapshot().unsupportedValues()).isEqualTo(0);
+    assertThat(pager.snapshot().deserializations()).isEqualTo(1);
+  }
+
+  @Test
+  public void unresolvedSymlinkRequiresExactArtifactMetadataPairAndNativeOwnerFilesystem()
+      throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var artifact = unresolvedOutput(outputRoot, KEY, "pair");
+    var metadata = unresolvedMetadata(artifact, "../pair-target");
+    for (var wrong :
+        List.of(
+            metadata(1),
+            new RegularLookingMetadata(metadata(1)),
+            FileArtifactValue.createFromExistingWithResolvedPath(
+                metadata(1), PathFragment.create("/resolved")))) {
+      var value = fileValue(ImmutableMap.of(artifact, wrong));
+      assertThat(codec.unsupportedReason(KEY, value))
+          .isEqualTo("invalid unresolved symlink metadata");
+      assertThrows(IOException.class, () -> codec.encode(KEY, value, PAGE_LIMIT));
+    }
+    var ordinary = fileValue(ImmutableMap.of(output(KEY, "ordinary"), metadata));
+    assertThat(codec.unsupportedReason(KEY, ordinary))
+        .isEqualTo("nonlocal or nonregular output metadata");
+    assertThrows(IOException.class, () -> codec.encode(KEY, ordinary, PAGE_LIMIT));
+    var wrongOwner =
+        fileValue(
+            ImmutableMap.of(unresolvedOutput(outputRoot, otherKey(), "wrong-owner"), metadata));
+    assertThat(codec.unsupportedReason(KEY, wrongOwner))
+        .isEqualTo("output belongs to another action key");
+    var otherFs = new GuardedFileSystem();
+    var otherRoot =
+        ArtifactRoot.asDerivedRoot(otherFs.getPath("/execroot"), RootType.OUTPUT, "out");
+    var wrongFs =
+        fileValue(ImmutableMap.of(unresolvedOutput(otherRoot, KEY, "wrong-fs"), metadata));
+    assertThat(codec.unsupportedReason(KEY, wrongFs))
+        .isEqualTo("output belongs to another filesystem");
+    for (var unsupported : List.of(wrongOwner, wrongFs)) {
+      assertThrows(IOException.class, () -> codec.encode(KEY, unsupported, PAGE_LIMIT));
+      assertThat(pager.register(KEY, unsupported)).isNull();
+    }
+  }
+
+  @Test
+  public void unresolvedSymlinkRejectsAlteredTextDigestTruncationAndOversizedRecords()
+      throws Exception {
+    var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
+    var artifact = unresolvedOutput(outputRoot, KEY, "malformed-link");
+    String target = "../uniquely-encoded-symlink-target";
+    var metadata = unresolvedMetadata(artifact, target);
+    var original = fileValue(ImmutableMap.of(artifact, metadata));
+    byte[] bytes = codec.encode(KEY, original, PAGE_LIMIT);
+    assertThrows(IOException.class, () -> codec.decode(KEY, new byte[0]));
+    assertThrows(
+        IOException.class, () -> codec.decode(KEY, Arrays.copyOf(bytes, bytes.length - 1)));
+    assertThrows(
+        IOException.class, () -> codec.decode(KEY, Arrays.copyOf(bytes, bytes.length + 1)));
+    assertThrows(IOException.class, () -> codec.encode(KEY, original, bytes.length - 1));
+    String encoded = new String(bytes, StandardCharsets.ISO_8859_1);
+    int targetOffset = encoded.indexOf(target);
+    assertThat(targetOffset).isAtLeast(0);
+    assertThat(encoded.lastIndexOf(target)).isEqualTo(targetOffset);
+    byte[] changedText = bytes.clone();
+    changedText[targetOffset] = 'x';
+    assertThrows(IOException.class, () -> codec.decode(KEY, changedText));
+    String rawDigest = new String(metadata.getDigest(), StandardCharsets.ISO_8859_1);
+    int digestOffset = encoded.indexOf(rawDigest);
+    assertThat(digestOffset).isAtLeast(0);
+    assertThat(encoded.lastIndexOf(rawDigest)).isEqualTo(digestOffset);
+    byte[] changedDigest = bytes.clone();
+    changedDigest[digestOffset] ^= 1;
+    assertThrows(IOException.class, () -> codec.decode(KEY, changedDigest));
+    assertThat(codec.decode(KEY, bytes)).isEqualTo(original);
+    var large = unresolvedOutput(outputRoot, KEY, "large-target");
+    var oversized = fileValue(ImmutableMap.of(large, unresolvedMetadata(large, "x".repeat(4097))));
+    assertThat(codec.unsupportedReason(KEY, oversized))
+        .isEqualTo("invalid unresolved symlink metadata");
+    assertThrows(IOException.class, () -> codec.encode(KEY, oversized, 1 << 20));
+  }
+
+  private static UnresolvedSymlinkArtifact unresolvedOutput(
+      ArtifactRoot root, ActionLookupData key, String name) {
+    var output =
+        UnresolvedSymlinkArtifact.create(
+            root, root.getExecPath().getRelative(name), key.getActionLookupKey());
+    output.setGeneratingActionKey(key);
+    return output;
+  }
+
+  private static FileArtifactValue unresolvedMetadata(Artifact artifact, String target)
+      throws IOException {
+    artifact.getPath().getParentDirectory().createDirectoryAndParents();
+    artifact.getPath().createSymbolicLink(PathFragment.create(target));
+    return FileArtifactValue.createForUnresolvedSymlink(artifact);
+  }
+
+  private static final class GuardedFileSystem extends InMemoryFileSystem {
+    boolean forbidIo;
+
+    GuardedFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public FileStatus stat(PathFragment path, boolean followSymlinks) throws IOException {
+      if (forbidIo) {
+        throw new AssertionError("Unexpected stat during unresolved-symlink restoration");
+      }
+      return super.stat(path, followSymlinks);
+    }
+
+    @Override
+    public InputStream getInputStream(PathFragment path) throws IOException {
+      if (forbidIo) {
+        throw new AssertionError("Unexpected read during unresolved-symlink restoration");
+      }
+      return super.getInputStream(path);
+    }
+
+    @Override
+    public PathFragment readSymbolicLink(PathFragment path) throws IOException {
+      if (forbidIo) {
+        throw new AssertionError("Unexpected readlink during unresolved-symlink restoration");
+      }
+      return super.readSymbolicLink(path);
+    }
   }
 
   /** Same public scalars as regular metadata, but an unrecognized class with dishonest equality. */
@@ -835,7 +1021,7 @@ public final class SkyWalkerActionValuePagerTest {
   public void nativeCodecPreservesEmptyMixedAndArchivedTreesWithExactParentAliases()
       throws Exception {
     var codec = new ActionExecutionValuePageCodec(scratch.getFileSystem());
-    assertThat(codec.identity()).startsWith("action-execution-local-files-trees-v3:");
+    assertThat(codec.identity()).startsWith("action-execution-local-files-trees-v4:");
     for (boolean archive : new boolean[] {false, true}) {
       for (int children : new int[] {0, 2}) {
         var parent = treeOutput(KEY, "tree");

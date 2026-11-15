@@ -4444,12 +4444,36 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     }
 
     @Override
+    public void computedResult(SkyKey skyKey) {
+      NativeExecutionTrace trace = nativeExecutionTrace;
+      if (trace != null && skyKey instanceof ActionLookupData action) {
+        trace.action(NativeExecutionTrace.Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION, action);
+      }
+      if (ignoreInvalidations) {
+        return;
+      }
+      skyframeBuildView.getProgressReceiver().computedResult(skyKey);
+      if (executionProgressReceiver != null) {
+        executionProgressReceiver.computedResult(skyKey);
+      }
+    }
+
+    @Override
     public void evaluated(
         SkyKey skyKey,
         EvaluationState state,
         @Nullable SkyValue newValue,
         @Nullable ErrorInfo newError,
         @Nullable GroupedDeps directDeps) {
+      NativeExecutionTrace trace = nativeExecutionTrace;
+      if (trace != null
+          && skyKey instanceof ActionLookupData action
+          && state.succeeded()
+          && directDeps != null) {
+        // Native setValue succeeded. A change-pruned/DONE lookup has no directDeps callback, and
+        // neither this notification nor the graph's in-memory DONE state certifies durable storage.
+        trace.action(NativeExecutionTrace.Event.ACTION_GRAPH_VALUE_COMMITTED, action);
+      }
       if (heuristicallyDropNodes) {
         Object argument = skyKey.argument();
         if (skyKey.functionName().equals(SkyFunctions.FILE)) {

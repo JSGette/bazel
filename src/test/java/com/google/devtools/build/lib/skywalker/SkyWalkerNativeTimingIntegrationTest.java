@@ -73,7 +73,9 @@ public final class SkyWalkerNativeTimingIntegrationTest extends BuildIntegration
             Event.COMPUTE_ATTEMPT,
             Event.ACTION_BINDING,
             Event.ACTION_CACHE_MISS,
-            Event.EXECUTION_OWNER_SELECTION);
+            Event.EXECUTION_OWNER_SELECTION,
+            Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION,
+            Event.ACTION_GRAPH_VALUE_COMMITTED);
     assertThat(coldKinds).doesNotContain(Event.ACTION_CACHE_HIT);
     var decision =
         cold.stream()
@@ -89,6 +91,7 @@ public final class SkyWalkerNativeTimingIntegrationTest extends BuildIntegration
     assertThat(decision.nanos() - demand).isAtLeast(0);
     assertThat(cold.stream().map(NativeTimingTestReader.Observation::identity).distinct().toList())
         .containsExactly(decision.identity());
+    assertCompletionEndpoints(cold);
 
     // Recreate the evaluator, keeping the real native local action cache and output files.
     getSkyframeExecutor().resetEvaluator();
@@ -102,11 +105,14 @@ public final class SkyWalkerNativeTimingIntegrationTest extends BuildIntegration
             Event.DEPENDENCY_DEMAND,
             Event.COMPUTE_ATTEMPT,
             Event.ACTION_BINDING,
-            Event.ACTION_CACHE_HIT);
+            Event.ACTION_CACHE_HIT,
+            Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION,
+            Event.ACTION_GRAPH_VALUE_COMMITTED);
     assertThat(warmKinds).doesNotContain(Event.ACTION_CACHE_MISS);
     assertThat(warmKinds).doesNotContain(Event.EXECUTION_OWNER_SELECTION);
     assertThat(warm.stream().map(NativeTimingTestReader.Observation::identity).distinct().toList())
         .containsExactly(decision.identity());
+    assertCompletionEndpoints(warm);
 
     // A retained DONE action is not a new cache decision or a new compute attempt.
     Path donePath = traceTo("done.trace");
@@ -118,7 +124,9 @@ public final class SkyWalkerNativeTimingIntegrationTest extends BuildIntegration
             Event.COMPUTE_ATTEMPT,
             Event.ACTION_CACHE_HIT,
             Event.ACTION_CACHE_MISS,
-            Event.RUNNER_DISPATCH);
+            Event.RUNNER_DISPATCH,
+            Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION,
+            Event.ACTION_GRAPH_VALUE_COMMITTED);
     try (var files = Files.list(traces.getRoot().toPath())) {
       assertThat(files.map(path -> path.getFileName().toString()).toList())
           .containsExactly("cold.trace", "warm.trace", "done.trace");
@@ -130,9 +138,39 @@ public final class SkyWalkerNativeTimingIntegrationTest extends BuildIntegration
     fileWriteFixture();
     assertThat(buildTarget("//timing:out").getSuccess()).isTrue();
     assertThat(runtimeWrapper.getLastCommandResult().getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertContents("native timing fixture", "//timing:out");
     try (var files = Files.list(traces.getRoot().toPath())) {
       assertThat(files.toList()).isEmpty();
     }
+    getSkyframeExecutor().resetEvaluator();
+    Path observed = traceTo("equivalent.trace");
+    assertThat(buildTarget("//timing:out").getSuccess()).isTrue();
+    assertThat(runtimeWrapper.getLastCommandResult().getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertContents("native timing fixture", "//timing:out");
+    assertCompletionEndpoints(targetEvents(observed));
+    addOptions("--experimental_skywalker_native_trace=");
+    getSkyframeExecutor().resetEvaluator();
+    assertThat(buildTarget("//timing:out").getSuccess()).isTrue();
+    assertContents("native timing fixture", "//timing:out");
+    try (var files = Files.list(traces.getRoot().toPath())) {
+      assertThat(files.map(path -> path.getFileName().toString()).toList())
+          .containsExactly("equivalent.trace");
+    }
+  }
+
+  private static void assertCompletionEndpoints(List<NativeTimingTestReader.Observation> events) {
+    var accepted =
+        events.stream()
+            .filter(event -> event.event() == Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION)
+            .toList();
+    var committed =
+        events.stream()
+            .filter(event -> event.event() == Event.ACTION_GRAPH_VALUE_COMMITTED)
+            .toList();
+    assertThat(accepted).hasSize(1);
+    assertThat(committed).hasSize(1);
+    assertThat(committed.getFirst().identity()).isEqualTo(accepted.getFirst().identity());
+    assertThat(committed.getFirst().nanos() - accepted.getFirst().nanos()).isAtLeast(0);
   }
 
   @Test(timeout = 180000)

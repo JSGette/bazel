@@ -79,6 +79,11 @@ public class InflightOnlyTrackingProgressReceiver implements InflightTrackingPro
   }
 
   @Override
+  public final void computedResult(SkyKey skyKey) {
+    progressReceiver.computedResult(skyKey);
+  }
+
+  @Override
   public final void evaluated(
       SkyKey skyKey,
       EvaluationState state,

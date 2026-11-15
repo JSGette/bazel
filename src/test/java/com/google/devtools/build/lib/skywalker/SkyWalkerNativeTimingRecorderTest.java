@@ -55,6 +55,8 @@ public final class SkyWalkerNativeTimingRecorderTest {
       trace.executionOwner(requested, selected);
       trace.action(
           Event.COMPUTE_ATTEMPT, ActionLookupData.create(WorkspaceStatusValue.BUILD_INFO_KEY, 0));
+      trace.action(Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION, requested);
+      trace.action(Event.ACTION_GRAPH_VALUE_COMMITTED, requested);
     }
     var first = NativeTimingTestReader.read(bytes.toByteArray());
     var second = NativeTimingTestReader.read(bytes.toByteArray());
@@ -69,7 +71,9 @@ public final class SkyWalkerNativeTimingRecorderTest {
             Event.DEPENDENCY_DEMAND,
             Event.DEPENDENCY_REGISTRATION,
             Event.EXECUTION_OWNER_SELECTION,
-            Event.COMPUTE_ATTEMPT)
+            Event.COMPUTE_ATTEMPT,
+            Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION,
+            Event.ACTION_GRAPH_VALUE_COMMITTED)
         .inOrder();
     var identity = first.events().getFirst().identity();
     assertThat(identity.label()).containsExactly("repo", "p", "ünicode").inOrder();
@@ -84,11 +88,33 @@ public final class SkyWalkerNativeTimingRecorderTest {
         .containsExactly("", "other", "winner")
         .inOrder();
     assertThat(first.events().get(5).identity().kind()).isEqualTo(2);
+    assertThat(first.events().get(6).identity()).isEqualTo(identity);
+    assertThat(first.events().get(7).identity()).isEqualTo(identity);
     for (var event : first.events()) {
       // Only JVM-local deltas are meaningful; absolute nanoTime values may be negative.
       assertThat(event.nanos() - first.start()).isAtLeast(0);
       assertThat(first.end() - event.nanos()).isAtLeast(0);
     }
+  }
+
+  @Test
+  public void completionEndpointsUseSameBoundedSlotsAndNewFormatVersion() throws Exception {
+    var bytes = new ByteArrayOutputStream();
+    var trace = new SkyWalkerNativeTimingRecorder(bytes, "completion-overflow", 2, 512);
+    var key = action("//p:t");
+    trace.action(Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION, key);
+    trace.action(Event.ACTION_GRAPH_VALUE_COMMITTED, key);
+    trace.action(Event.ACTION_GRAPH_VALUE_COMMITTED, key);
+    assertThat(assertThrows(IOException.class, trace::close))
+        .hasMessageThat()
+        .contains("exhausted");
+    var encoded = bytes.toByteArray();
+    var observed = NativeTimingTestReader.read(encoded);
+    assertThat(observed.complete()).isFalse();
+    assertThat(observed.events()).hasSize(2);
+    // The v5 reader contract consumes format 2. Old v4 bytes are never silently reinterpreted.
+    java.nio.ByteBuffer.wrap(encoded).putInt(Integer.BYTES, 1);
+    assertThrows(IOException.class, () -> NativeTimingTestReader.read(encoded));
   }
 
   @Test

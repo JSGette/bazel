@@ -90,6 +90,27 @@ final class ActionExecutionState {
     this.state = Preconditions.checkNotNull(state);
   }
 
+  /** Retains discovery failure after its context closed, before any execution attempt existed. */
+  static ActionExecutionState forInputDiscoveryFailure(
+      ActionLookupData owner, LostInputsActionExecutionException failure) {
+    checkArgument(failure.isFromInputDiscovery(), "Not an input-discovery failure");
+    checkArgument(failure.isPrimaryAction(owner), "Discovery failure has a different owner");
+    checkArgument(
+        !failure.isActionStartedEventAlreadyEmitted(), "Discovery already started execution");
+    return new ActionExecutionState(owner, failure);
+  }
+
+  private ActionExecutionState(
+      ActionLookupData owner, LostInputsActionExecutionException discoveryFailure) {
+    this(owner, InputDiscoveryRecovery.INSTANCE);
+    pendingLostInputs = discoveryFailure;
+  }
+
+  synchronized boolean ownsLostInputFailure(
+      ActionLookupData owner, LostInputsActionExecutionException failure) {
+    return actionLookupData.equals(owner) && pendingLostInputs == failure;
+  }
+
   /** Immutable physical-owner selection, including aliases requested by another graph key. */
   ActionLookupData executionOwner() {
     return actionLookupData;
@@ -460,6 +481,16 @@ final class ActionExecutionState {
     @Override
     public final ActionExecutionValue get(Environment env) {
       throw new IllegalStateException();
+    }
+  }
+
+  /** No runner, output context, or execution lifecycle exists for a failed discovery attempt. */
+  private static final class InputDiscoveryRecovery extends ActionStep {
+    private static final InputDiscoveryRecovery INSTANCE = new InputDiscoveryRecovery();
+
+    @Override
+    public ActionStepOrResult run(Environment env) {
+      throw new IllegalStateException("Discovery recovery must replay its retained failure");
     }
   }
 

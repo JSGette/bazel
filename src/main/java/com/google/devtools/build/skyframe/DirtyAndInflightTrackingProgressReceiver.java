@@ -157,6 +157,11 @@ public class DirtyAndInflightTrackingProgressReceiver implements InflightTrackin
   }
 
   @Override
+  public void computedResult(SkyKey skyKey) {
+    progressReceiver.computedResult(skyKey);
+  }
+
+  @Override
   public void evaluated(
       SkyKey skyKey,
       EvaluationState state,

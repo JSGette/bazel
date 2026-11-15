@@ -22,7 +22,11 @@ public interface NativeExecutionTrace extends ActionContext {
     SPAWN_CACHE_HIT,
     RUNNER_DISPATCH,
     SANDBOX_HELPER_LAUNCH_BEGIN,
-    SANDBOX_HELPER_LAUNCH_RETURN
+    SANDBOX_HELPER_LAUNCH_RETURN,
+    // Requested-node endpoints, including aliases and cache hits. Neither denotes physical
+    // execution or durable storage publication. Join EXECUTION_OWNER_SELECTION separately.
+    ACTION_RESULT_ACCEPTED_FOR_PUBLICATION,
+    ACTION_GRAPH_VALUE_COMMITTED
   }
 
   void requested(@Nullable SkyKey parent, SkyKey child, boolean registration);

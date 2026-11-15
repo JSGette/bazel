@@ -1,0 +1,621 @@
+// Copyright 2026 The Bazel Authors. All Rights Reserved.
+// Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+package com.google.devtools.build.lib.skywalker;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.testing.GcFinalization;
+import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
+import com.google.devtools.build.lib.actions.ArtifactOwner;
+import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
+import com.google.devtools.build.lib.actions.RunfilesTree;
+import com.google.devtools.build.lib.analysis.Runfiles;
+import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Descriptor;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Kind;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Partition;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
+import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import java.io.IOException;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+/**
+ * Finite standalone adapter checks, including the five unchanged native observer identity gates.
+ */
+@RunWith(JUnit4.class)
+public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdentityObserverTest {
+  private static final GraphNamespace NAMESPACE =
+      new GraphNamespace(
+          UUID.fromString("00000000-0000-0000-0000-000000000001"),
+          UUID.fromString("00000000-0000-0000-0000-000000000002"));
+  private final ByteBudget budget = new ByteBudget(2L << 30);
+  private NativeRunfilesIdentityAdapter adapter;
+  private long generation;
+
+  @Before
+  public void createAdapter() throws Exception {
+    adapter = newAdapter(256, 16, 4 << 20);
+  }
+
+  @After
+  public void closeAdapter() throws Exception {
+    adapter.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  private NativeRunfilesIdentityAdapter newAdapter(int partitions, int pages, int bytes)
+      throws IOException {
+    return new NativeRunfilesIdentityAdapter(codec(), NAMESPACE, budget, partitions, pages, bytes);
+  }
+
+  private GraphOwner nextOwner() {
+    return new GraphOwner(NAMESPACE.ownerEpoch(), ++generation, generation);
+  }
+
+  @Override
+  protected Page encodeValue(ActionLookupData key, ActionExecutionValue value) throws Exception {
+    var published = adapter.publish(nextOwner(), key, value);
+    return new Page(key, published.bytes(), published.descriptor());
+  }
+
+  @Override
+  protected ActionExecutionValue reload(Page page) throws Exception {
+    var descriptor = descriptor(page);
+    return adapter.restore(descriptor.owner(), page.key(), descriptor, page.bytes());
+  }
+
+  private Page encode(Produced produced) throws Exception {
+    return encodeValue(produced.key(), produced.value());
+  }
+
+  private static Descriptor descriptor(Page page) {
+    return (Descriptor) page.attachment();
+  }
+
+  private static long partition(Descriptor descriptor, Kind kind) {
+    return descriptor.partitions().stream()
+        .filter(p -> p.kind() == kind)
+        .findFirst()
+        .orElseThrow()
+        .id();
+  }
+
+  @Test
+  public void equalButDistinctNativeObjectsStayDifferentPartitions() throws Exception {
+    var first = produce("equal", sharedArtifacts());
+    var second = produce("equal", sharedArtifacts());
+    assertThat(rich(first.value())).isEqualTo(rich(second.value()));
+    assertThat(first.producer().getRunfilesTree())
+        .isNotSameInstanceAs(second.producer().getRunfilesTree());
+    var a = encode(first);
+    var b = encode(second);
+    assertThat(partition(descriptor(a), Kind.TREE))
+        .isNotEqualTo(partition(descriptor(b), Kind.TREE));
+    assertThat(partition(descriptor(a), Kind.RICH))
+        .isNotEqualTo(partition(descriptor(b), Kind.RICH));
+    assertThat(rich(reload(a)).getRunfilesTree())
+        .isSameInstanceAs(first.producer().getRunfilesTree());
+    assertThat(rich(reload(b)).getRunfilesTree())
+        .isSameInstanceAs(second.producer().getRunfilesTree());
+  }
+
+  @Test(timeout = 60000)
+  public void sharedPartitionUsesEachPagesDistinctIndicesAndChildPositions() throws Exception {
+    var fixture = shiftedPages();
+    Descriptor first = descriptor(fixture.first().page());
+    Descriptor second = descriptor(fixture.second().page());
+    int firstSharedIndex = artifactArray(first).children().get(0);
+    int secondParentIndex = artifactArray(second).children().get(0);
+    int secondSharedIndex = second.partitions().get(secondParentIndex).children().get(1);
+    Partition firstShared = first.partitions().get(firstSharedIndex);
+    Partition secondShared = second.partitions().get(secondSharedIndex);
+    assertThat(firstShared.kind()).isEqualTo(Kind.ARRAY);
+    assertThat(secondShared.kind()).isEqualTo(Kind.ARRAY);
+    assertThat(firstShared.id()).isEqualTo(secondShared.id());
+    assertThat(firstSharedIndex).isNotEqualTo(secondSharedIndex);
+    assertThat(firstShared.children()).isNotEqualTo(secondShared.children());
+    // The shared array is child zero in the first page, but child one of an extra parent in
+    // the second. Neither the array's index nor its leaf indices are global partition IDs.
+    assertThat(artifactArray(first).children().indexOf(firstSharedIndex)).isEqualTo(0);
+    assertThat(second.partitions().get(secondParentIndex).children().indexOf(secondSharedIndex))
+        .isEqualTo(1);
+
+    awaitCollection(fixture.first());
+    awaitCollection(fixture.second());
+    adapter.collect();
+    // Force reconstruction of both tree/rich wrappers; only their shared native array survives.
+    var restoredFirst = reload(fixture.first().page());
+    var restoredSecond = reload(fixture.second().page());
+    Object[] firstRoot =
+        (Object[])
+            rich(restoredFirst)
+                .getRunfilesTree()
+                .getArtifactsAtCanonicalLocationsForLogging()
+                .getChildren();
+    Object[] secondRoot =
+        (Object[])
+            rich(restoredSecond)
+                .getRunfilesTree()
+                .getArtifactsAtCanonicalLocationsForLogging()
+                .getChildren();
+    assertThat(firstRoot[0]).isSameInstanceAs(fixture.shared());
+    assertThat(((Object[]) secondRoot[0])[1]).isSameInstanceAs(fixture.shared());
+    Reference.reachabilityFence(restoredFirst);
+    Reference.reachabilityFence(restoredSecond);
+  }
+
+  private static Partition artifactArray(Descriptor descriptor) {
+    Partition runfiles =
+        descriptor.partitions().stream()
+            .filter(p -> p.kind() == Kind.RUNFILES)
+            .findFirst()
+            .orElseThrow();
+    Partition artifacts = descriptor.partitions().get(runfiles.children().get(0));
+    assertThat(artifacts.kind()).isEqualTo(Kind.SET);
+    Partition array = descriptor.partitions().get(artifacts.children().get(0));
+    assertThat(array.kind()).isEqualTo(Kind.ARRAY);
+    return array;
+  }
+
+  private record ShiftedPages(Orphan first, Orphan second, Object[] shared) {}
+
+  private ShiftedPages shiftedPages() throws Exception {
+    var shared = sharedArtifacts();
+    Object[] rawShared = (Object[]) shared.getChildren();
+    Artifact prefix =
+        new SourceArtifact(
+            shared.getLeaves().get(0).getRoot(),
+            PathFragment.create("shifted/prefix"),
+            ArtifactOwner.NULL_OWNER);
+    var shifted =
+        NestedSet.<Artifact>forDeserialization(
+            Order.COMPILE_ORDER, 3, new Object[] {prefix, rawShared}, null, 0);
+    var first = produce("index-first", shared);
+    var second = produce("index-second", shifted);
+    return new ShiftedPages(
+        new Orphan(
+            encode(first),
+            new WeakReference<>(first.value()),
+            new WeakReference<>(rich(first.value())),
+            new WeakReference<>(first.producer().getRunfilesTree())),
+        new Orphan(
+            encode(second),
+            new WeakReference<>(second.value()),
+            new WeakReference<>(rich(second.value())),
+            new WeakReference<>(second.producer().getRunfilesTree())),
+        rawShared);
+  }
+
+  private static Descriptor altered(
+      Descriptor d,
+      GraphNamespace namespace,
+      String codec,
+      Digest candidate,
+      ImmutableList<Partition> partitions) {
+    return new Descriptor(
+        namespace,
+        d.owner(),
+        d.pageId(),
+        codec,
+        candidate,
+        d.certificate(),
+        d.encodedBytes(),
+        partitions);
+  }
+
+  @Test
+  public void wrongOwnerNamespaceCodecCandidateKindAndPartitionAreRejected() throws Exception {
+    var produced = produce("bindings", sharedArtifacts());
+    var page = encode(produced);
+    var d = descriptor(page);
+    long used = budget.snapshot().usedBytes();
+    assertThrows(
+        IOException.class, () -> adapter.restore(nextOwner(), page.key(), d, page.bytes()));
+    var other = produce("other-key", sharedArtifacts());
+    assertThrows(IOException.class, () -> adapter.restore(d.owner(), other.key(), d, page.bytes()));
+    var first = d.partitions().get(0);
+    var kinds =
+        ImmutableList.<Partition>builder()
+            .add(new Partition(Kind.RICH, first.id(), first.nativeClass(), first.children()))
+            .addAll(d.partitions().subList(1, d.partitions().size()))
+            .build();
+    var ids =
+        ImmutableList.<Partition>builder()
+            .add(new Partition(first.kind(), Long.MAX_VALUE, first.nativeClass(), first.children()))
+            .addAll(d.partitions().subList(1, d.partitions().size()))
+            .build();
+    for (Descriptor bad :
+        ImmutableList.of(
+            altered(
+                d,
+                new GraphNamespace(UUID.randomUUID(), UUID.randomUUID()),
+                d.codec(),
+                d.candidate(),
+                d.partitions()),
+            altered(d, d.namespace(), "wrong-codec", d.candidate(), d.partitions()),
+            altered(d, d.namespace(), d.codec(), new Digest("00".repeat(32)), d.partitions()),
+            altered(d, d.namespace(), d.codec(), d.candidate(), kinds),
+            altered(d, d.namespace(), d.codec(), d.candidate(), ids))) {
+      assertThrows(
+          IOException.class, () -> adapter.restore(d.owner(), page.key(), bad, page.bytes()));
+    }
+    byte[] corrupt = page.bytes().clone();
+    corrupt[corrupt.length - 1] ^= 1;
+    assertThrows(IOException.class, () -> adapter.restore(d.owner(), page.key(), d, corrupt));
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void independentAuthoritiesCannotExchangeEqualPayloadDescriptors() throws Exception {
+    var first = produce("authority", sharedArtifacts());
+    var second = produce("authority", sharedArtifacts());
+    GraphOwner owner = nextOwner();
+    var a = adapter.publish(owner, first.key(), first.value());
+    try (var another = newAdapter(256, 16, 4 << 20)) {
+      var b = another.publish(owner, second.key(), second.value());
+      assertThat(a.bytes()).isEqualTo(b.bytes());
+      assertThat(a.descriptor().certificate()).isNotEqualTo(b.descriptor().certificate());
+      assertThrows(
+          IOException.class, () -> another.restore(owner, second.key(), a.descriptor(), a.bytes()));
+      assertThrows(
+          IOException.class, () -> adapter.restore(owner, first.key(), b.descriptor(), b.bytes()));
+    }
+  }
+
+  @Test
+  public void livePartitionSaturationRejectsAdmissionEvenAfterPageRetirement() throws Exception {
+    var first = produce("full", sharedArtifacts());
+    var initial = encode(first);
+    int capacity = descriptor(initial).partitions().size();
+    adapter.close();
+    adapter = newAdapter(capacity, 16, 4 << 20);
+    var page = encode(first);
+    var second = produce("does-not-fit", sharedArtifacts());
+    long used = budget.snapshot().usedBytes();
+    assertThrows(IOException.class, () -> encode(second));
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(capacity);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    assertThat(rich(reload(page)).getRunfilesTree())
+        .isSameInstanceAs(first.producer().getRunfilesTree());
+    adapter.retire(descriptor(page));
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(capacity);
+    assertThrows(IOException.class, () -> encode(second));
+    assertThrows(IOException.class, () -> reload(page));
+    Reference.reachabilityFence(first);
+  }
+
+  @Test
+  public void pageAndAttemptCapsAreIndependentAndRefundFailedAdmissions() throws Exception {
+    adapter.close();
+    adapter = newAdapter(256, 1, 4 << 20);
+    var produced = produce("one-page", sharedArtifacts());
+    encode(produced);
+    long used = budget.snapshot().usedBytes();
+    assertThrows(IOException.class, () -> encode(produce("another-page", sharedArtifacts())));
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    try (var a = adapter.newAttempt();
+        var b = adapter.newAttempt();
+        var c = adapter.newAttempt();
+        var d = adapter.newAttempt()) {
+      assertThrows(IOException.class, adapter::newAttempt);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(4);
+    }
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void adapterRecordLimitRejectsBeforeOuterBufferGrowsPastIt() throws Exception {
+    adapter.close();
+    adapter = newAdapter(256, 16, 256); // The strict codec itself permits four MiB.
+    var produced = produce("record-bound", sharedArtifacts());
+    long used = budget.snapshot().usedBytes();
+    var failure = assertThrows(IOException.class, () -> encode(produced));
+    Throwable cause = failure;
+    while (cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    assertThat(cause).isInstanceOf(IOException.class);
+    assertThat(cause).hasMessageThat().contains("record exceeds limit");
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+  }
+
+  @Test
+  public void insufficientWorkingBudgetAdmitsNoDescriptor() throws Exception {
+    var tiny = new ByteBudget(1L << 20);
+    var produced = produce("budget", sharedArtifacts());
+    try (var bounded =
+        new NativeRunfilesIdentityAdapter(codec(), NAMESPACE, tiny, 256, 16, 4 << 20)) {
+      assertThrows(
+          IOException.class, () -> bounded.publish(nextOwner(), produced.key(), produced.value()));
+      assertThat(bounded.snapshot().pages()).isEqualTo(0);
+      assertThat(bounded.snapshot().livePartitions()).isEqualTo(0);
+    }
+    assertThat(tiny.snapshot().usedBytes()).isEqualTo(0);
+  }
+
+  @Test
+  public void legalNativePolicyMutationRejectsOldGenerationEvenThroughLiveTree() throws Exception {
+    var produced = produce("mutable-policy", sharedArtifacts());
+    var page = encode(produced);
+    var runfiles =
+        ((RunfilesTreeImpl) produced.producer().getRunfilesTree()).serializationData().runfiles();
+    var changed =
+        runfiles.serializationData().conflictPolicy() == Runfiles.ConflictPolicy.WARN
+            ? Runfiles.ConflictPolicy.ERROR
+            : Runfiles.ConflictPolicy.WARN;
+    runfiles.setConflictPolicy(changed);
+    var newer = encode(produced);
+    var failure = assertThrows(IOException.class, () -> reload(page));
+    assertThat(failure).hasMessageThat().contains("conflict policy changed");
+    assertThat(rich(reload(newer)).getRunfilesTree())
+        .isSameInstanceAs(produced.producer().getRunfilesTree());
+  }
+
+  @Test
+  public void mutationAtPrecommitHookIsDetectedWithoutInstallingResult() throws Exception {
+    var produced = produce("mutable-commit", sharedArtifacts());
+    var page = encode(produced);
+    var runfiles =
+        ((RunfilesTreeImpl) produced.producer().getRunfilesTree()).serializationData().runfiles();
+    var changed =
+        runfiles.serializationData().conflictPolicy() == Runfiles.ConflictPolicy.WARN
+            ? Runfiles.ConflictPolicy.ERROR
+            : Runfiles.ConflictPolicy.WARN;
+    long used = budget.snapshot().usedBytes();
+    adapter.setBeforeRestoreCommitForTesting(() -> runfiles.setConflictPolicy(changed));
+    assertThrows(IOException.class, () -> reload(page));
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+  }
+
+  private record Orphan(
+      Page page,
+      WeakReference<ActionExecutionValue> envelope,
+      WeakReference<RunfilesArtifactValue> rich,
+      WeakReference<RunfilesTree> tree) {}
+
+  private Orphan orphan(String name) throws Exception {
+    var produced = produce(name, sharedArtifacts());
+    return new Orphan(
+        encode(produced),
+        new WeakReference<>(produced.value()),
+        new WeakReference<>(rich(produced.value())),
+        new WeakReference<>(produced.producer().getRunfilesTree()));
+  }
+
+  private static void awaitCollection(Orphan orphan) {
+    GcFinalization.awaitClear(orphan.envelope());
+    GcFinalization.awaitClear(orphan.rich());
+    GcFinalization.awaitClear(orphan.tree());
+  }
+
+  @Test(timeout = 60000)
+  public void noStrongOriginalRetentionAndDeadRefundOccursOnce() throws Exception {
+    var orphan = orphan("collect");
+    int admitted = descriptor(orphan.page()).partitions().size();
+    awaitCollection(orphan);
+    var after = adapter.snapshot();
+    assertThat(after.livePartitions()).isLessThan(admitted);
+    long used = budget.snapshot().usedBytes();
+    adapter.collect();
+    adapter.collect();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    var restored = reload(orphan.page());
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(admitted);
+    assertThat(rich(reload(orphan.page()))).isSameInstanceAs(rich(restored));
+    Reference.reachabilityFence(restored);
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(interrupted);
+    }
+  }
+
+  private static void shutdown(ExecutorService executor) throws InterruptedException {
+    executor.shutdownNow();
+    assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+  }
+
+  private static void assertRestoreFailed(Future<?> future) {
+    var failure = assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+    assertThat(failure).hasCauseThat().isInstanceOf(IOException.class);
+  }
+
+  @Test(timeout = 60000)
+  public void concurrentRestoreCommitsOneCanonicalNativeClosure() throws Exception {
+    var orphan = orphan("race");
+    awaitCollection(orphan);
+    var barrier = new CyclicBarrier(2);
+    adapter.setBeforeRestoreCommitForTesting(
+        () -> {
+          try {
+            barrier.await(10, TimeUnit.SECONDS);
+          } catch (Exception failure) {
+            throw new AssertionError(failure);
+          }
+        });
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var a = executor.submit(() -> reload(orphan.page()));
+      var b = executor.submit(() -> reload(orphan.page()));
+      var first = a.get(20, TimeUnit.SECONDS);
+      var second = b.get(20, TimeUnit.SECONDS);
+      assertThat(rich(first)).isSameInstanceAs(rich(second));
+      assertThat(rich(first).getRunfilesTree()).isSameInstanceAs(rich(second).getRunfilesTree());
+      assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+      assertThat(adapter.snapshot().livePartitions())
+          .isEqualTo(descriptor(orphan.page()).partitions().size());
+    } finally {
+      adapter.setBeforeRestoreCommitForTesting(() -> {});
+      shutdown(executor);
+    }
+  }
+
+  @Test
+  public void cancellingBeforeStartRefundsAndCannotRestore() throws Exception {
+    var produced = produce("pre-cancel", sharedArtifacts());
+    var page = encode(produced);
+    var d = descriptor(page);
+    long used = budget.snapshot().usedBytes();
+    var attempt = adapter.newAttempt();
+    attempt.cancel();
+    attempt.cancel();
+    assertThrows(
+        IOException.class, () -> adapter.restore(d.owner(), page.key(), d, page.bytes(), attempt));
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void cancellationBeforeCommitCannotExposeResultOrLeakAttempt() throws Exception {
+    var produced = produce("cancel", sharedArtifacts());
+    var page = encode(produced);
+    var d = descriptor(page);
+    long used = budget.snapshot().usedBytes();
+    var reached = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    adapter.setBeforeRestoreCommitForTesting(
+        () -> {
+          reached.countDown();
+          await(release);
+        });
+    var executor = Executors.newSingleThreadExecutor();
+    try (var attempt = adapter.newAttempt()) {
+      var future =
+          executor.submit(() -> adapter.restore(d.owner(), page.key(), d, page.bytes(), attempt));
+      await(reached);
+      attempt.cancel();
+      release.countDown();
+      assertRestoreFailed(future);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    } finally {
+      release.countDown();
+      shutdown(executor);
+    }
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void pageRetirementBeforeCommitRejectsPendingRestore() throws Exception {
+    var produced = produce("retire", sharedArtifacts());
+    var page = encode(produced);
+    var reached = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    adapter.setBeforeRestoreCommitForTesting(
+        () -> {
+          reached.countDown();
+          await(release);
+        });
+    var executor = Executors.newSingleThreadExecutor();
+    try {
+      var future = executor.submit(() -> reload(page));
+      await(reached);
+      adapter.retire(descriptor(page));
+      release.countDown();
+      assertRestoreFailed(future);
+      assertThat(adapter.snapshot().pages()).isEqualTo(0);
+      assertThat(adapter.snapshot().livePartitions())
+          .isEqualTo(descriptor(page).partitions().size());
+    } finally {
+      release.countDown();
+      shutdown(executor);
+    }
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void closeKeepsOwnershipUntilCancelledRunningRestoreRetires() throws Exception {
+    var produced = produce("close", sharedArtifacts());
+    var page = encode(produced);
+    var reached = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    adapter.setBeforeRestoreCommitForTesting(
+        () -> {
+          reached.countDown();
+          await(release);
+        });
+    var executor = Executors.newSingleThreadExecutor();
+    try {
+      var future = executor.submit(() -> reload(page));
+      await(reached);
+      assertThrows(IOException.class, adapter::close);
+      assertThat(adapter.snapshot().closed()).isTrue();
+      assertThat(adapter.snapshot().attempts()).isEqualTo(1);
+      assertThat(budget.snapshot().usedBytes()).isGreaterThan(0);
+      assertThrows(IOException.class, adapter::newAttempt);
+      release.countDown();
+      assertRestoreFailed(future);
+      adapter.close();
+      adapter.close();
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    } finally {
+      release.countDown();
+      shutdown(executor);
+    }
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void closeKeepsOwnershipUntilCancelledPublicationRetires() throws Exception {
+    var produced = produce("publish-close", sharedArtifacts());
+    var reached = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    adapter.setBeforePublishCommitForTesting(
+        () -> {
+          reached.countDown();
+          await(release);
+        });
+    var executor = Executors.newSingleThreadExecutor();
+    try {
+      var future = executor.submit(() -> encode(produced));
+      await(reached);
+      assertThrows(IOException.class, adapter::close);
+      assertThat(adapter.snapshot().pages()).isEqualTo(0);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(1);
+      assertThat(budget.snapshot().usedBytes()).isGreaterThan(0);
+      release.countDown();
+      assertRestoreFailed(future);
+      adapter.close();
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    } finally {
+      release.countDown();
+      shutdown(executor);
+    }
+  }
+}

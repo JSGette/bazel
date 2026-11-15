@@ -134,6 +134,11 @@ public final class NativeRunfilesValueCodec {
     return FORMAT + ":" + HexFormat.of().formatHex(identity);
   }
 
+  // Declared codec allocation admission only; this is not the retained native closure size.
+  long declaredAllocationBytes() {
+    return limits.maxAllocationBytes();
+  }
+
   public void write(ActionLookupData key, ActionExecutionValue value, OutputStream destination)
       throws SerializationException, IOException {
     if (!value.getDiscoveredModules().isEmpty()

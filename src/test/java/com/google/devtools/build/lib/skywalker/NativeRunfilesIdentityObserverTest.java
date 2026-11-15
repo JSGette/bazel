@@ -70,7 +70,7 @@ import org.junit.runners.JUnit4;
  * Compact logs allow repeated noncanonical entries; lost sharing alone is not a log-schema defect.
  */
 @RunWith(JUnit4.class)
-public final class NativeRunfilesIdentityObserverTest {
+public class NativeRunfilesIdentityObserverTest {
   private static final String WORKSPACE = "workspace";
   private static final SerializationLimits LIMITS =
       new SerializationLimits(200000, 100000, 128, 65536, 2000000, 64L << 20);
@@ -80,7 +80,7 @@ public final class NativeRunfilesIdentityObserverTest {
   private final ArtifactRoot outputRoot =
       ArtifactRoot.asDerivedRoot(fs.getPath("/execroot"), RootType.OUTPUT, "out");
 
-  private NativeRunfilesValueCodec codec() {
+  protected NativeRunfilesValueCodec codec() {
     return new NativeRunfilesValueCodec(
         fs, ImmutableList.of(CoreOptions.class), "ab".repeat(32), LIMITS, 4 << 20);
   }
@@ -89,17 +89,17 @@ public final class NativeRunfilesIdentityObserverTest {
     return new SourceArtifact(sourceRoot, PathFragment.create(path), ArtifactOwner.NULL_OWNER);
   }
 
-  private NestedSet<Artifact> sharedArtifacts() {
+  protected NestedSet<Artifact> sharedArtifacts() {
     return NestedSetBuilder.<Artifact>compileOrder()
         .add(source("shared/a"))
         .add(source("shared/b"))
         .build();
   }
 
-  private record Produced(
+  protected record Produced(
       ActionLookupData key, RunfilesTreeAction producer, ActionExecutionValue value) {}
 
-  private Produced produce(String name, NestedSet<Artifact> shared) {
+  protected Produced produce(String name, NestedSet<Artifact> shared) {
     var key =
         ActionLookupData.createUnshareable(
             ConfiguredTargetKey.builder()
@@ -150,19 +150,23 @@ public final class NativeRunfilesIdentityObserverTest {
             NestedSetBuilder.emptySet(Order.STABLE_ORDER)));
   }
 
-  private record Page(ActionLookupData key, byte[] bytes) {}
+  protected record Page(ActionLookupData key, byte[] bytes, Object attachment) {}
 
   private Page encode(Produced produced) throws Exception {
-    var bytes = new ByteArrayOutputStream();
-    codec().write(produced.key(), produced.value(), bytes);
-    return new Page(produced.key(), bytes.toByteArray());
+    return encodeValue(produced.key(), produced.value());
   }
 
-  private ActionExecutionValue reload(Page page) throws Exception {
+  protected Page encodeValue(ActionLookupData key, ActionExecutionValue value) throws Exception {
+    var bytes = new ByteArrayOutputStream();
+    codec().write(key, value, bytes);
+    return new Page(key, bytes.toByteArray(), null);
+  }
+
+  protected ActionExecutionValue reload(Page page) throws Exception {
     return codec().read(page.key(), page.bytes());
   }
 
-  private static RunfilesArtifactValue rich(ActionExecutionValue value) {
+  protected static RunfilesArtifactValue rich(ActionExecutionValue value) {
     return (RunfilesArtifactValue) value.getRichArtifactData();
   }
 

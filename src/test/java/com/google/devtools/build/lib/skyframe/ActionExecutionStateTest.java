@@ -253,6 +253,129 @@ public final class ActionExecutionStateTest {
   }
 
   @Test
+  public void discoveryFailureHasNoRunnerAndSurvivesFreshEnvironments() throws Exception {
+    LostInputsActionExecutionException failure = discoveryFailure();
+    ActionExecutionState state = ActionExecutionState.forInputDiscoveryFailure(OWNER, failure);
+    Action action = mock(Action.class);
+    SharedActionCallback callback = mock(SharedActionCallback.class);
+    for (int restart = 0; restart < 3; restart++) {
+      assertThat(
+              assertThrows(
+                  LostInputsActionExecutionException.class,
+                  () ->
+                      state.getResultOrDependOnFuture(
+                          mock(Environment.class), OWNER, action, callback)))
+          .isSameInstanceAs(failure);
+      assertThat(state.isDone()).isFalse();
+      assertThat(state.ownsLostInputFailure(OWNER, failure)).isTrue();
+      assertThat(state.ownsLostInputFailure(SHARED_OWNER, failure)).isFalse();
+    }
+    verifyNoInteractions(action, callback);
+  }
+
+  @Test
+  public void discoveryRecoveryCannotInventExecutionOrChangeOwner() {
+    LostInputsActionExecutionException failure = discoveryFailure();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ActionExecutionState.forInputDiscoveryFailure(SHARED_OWNER, failure));
+    when(failure.isActionStartedEventAlreadyEmitted()).thenReturn(true);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ActionExecutionState.forInputDiscoveryFailure(OWNER, failure));
+  }
+
+  @Test
+  public void committedDiscoveryRewindClearsRecordAndRestartsOldOwner() throws Exception {
+    LostInputsActionExecutionException failure = discoveryFailure();
+    ActionExecutionState state = ActionExecutionState.forInputDiscoveryFailure(OWNER, failure);
+    var output = new OwnerlessArtifactWrapper(output(OWNER));
+    var states = new ConcurrentHashMap<OwnerlessArtifactWrapper, ActionExecutionState>();
+    states.put(output, state);
+    var step = state.pendingLostInputAttempt(OWNER).step();
+
+    assertThat(state.obsolete(SHARED_OWNER, states, output)).isNull();
+    assertThat(state.obsolete(OWNER, states, output)).isSameInstanceAs(step);
+    assertThat(states).isEmpty();
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    Environment env = mock(Environment.class);
+    assertThat(
+            state.getResultOrDependOnFuture(
+                env, OWNER, mock(Action.class), mock(SharedActionCallback.class)))
+        .isNull();
+    verify(env).dependOnFuture(any());
+  }
+
+  @Test
+  public void discoveryTerminalFailureAndInterruptionClearRecoveryExactlyOnce() throws Exception {
+    for (boolean interrupted : ImmutableList.of(false, true)) {
+      LostInputsActionExecutionException discovery = discoveryFailure();
+      ActionExecutionState state = ActionExecutionState.forInputDiscoveryFailure(OWNER, discovery);
+      Exception failure =
+          interrupted
+              ? new InterruptedException("discovery recovery cancelled")
+              : mock(ActionExecutionException.class);
+      ActionStepOrResult terminal =
+          interrupted
+              ? ActionStepOrResult.of((InterruptedException) failure)
+              : ActionStepOrResult.of((ActionExecutionException) failure);
+      var recovery = state.failLostInputRecovery(OWNER, terminal);
+      assertThat(recovery.exception()).isSameInstanceAs(discovery);
+      recovery.signalCompletion();
+      assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+      assertThat(state.failLostInputRecovery(OWNER, terminal)).isNull();
+      assertThat(state.abandonLostInputRecovery()).isNull();
+      SharedActionCallback callback = mock(SharedActionCallback.class);
+      assertThat(
+              assertThrows(
+                  Exception.class,
+                  () ->
+                      state.getResultOrDependOnFuture(
+                          mock(Environment.class), OWNER, mock(Action.class), callback)))
+          .isSameInstanceAs(failure);
+      verifyNoInteractions(callback);
+    }
+  }
+
+  @Test
+  public void cancelledDiscoveryWaiterDoesNotEraseFailureAndAbandonmentClearsOnce()
+      throws Exception {
+    LostInputsActionExecutionException failure = discoveryFailure();
+    ActionExecutionState state = ActionExecutionState.forInputDiscoveryFailure(OWNER, failure);
+    var future = new AtomicReference<ListenableFuture<?>>();
+    state.getResultOrDependOnFuture(
+        waitingEnvironment(future),
+        SHARED_OWNER,
+        mock(Action.class),
+        mock(SharedActionCallback.class));
+    future.get().cancel(true);
+    assertThat(state.ownsLostInputFailure(OWNER, failure)).isTrue();
+    assertThat(
+            assertThrows(
+                LostInputsActionExecutionException.class,
+                () ->
+                    state.getResultOrDependOnFuture(
+                        mock(Environment.class),
+                        OWNER,
+                        mock(Action.class),
+                        mock(SharedActionCallback.class))))
+        .isSameInstanceAs(failure);
+    var abandoned = state.abandonLostInputRecovery();
+    assertThat(abandoned.exception()).isSameInstanceAs(failure);
+    abandoned.signalCompletion();
+    assertThat(state.hasPendingLostInputs(OWNER)).isFalse();
+    assertThat(state.abandonLostInputRecovery()).isNull();
+  }
+
+  private static LostInputsActionExecutionException discoveryFailure() {
+    LostInputsActionExecutionException failure = mock(LostInputsActionExecutionException.class);
+    when(failure.isFromInputDiscovery()).thenReturn(true);
+    when(failure.isPrimaryAction(OWNER)).thenReturn(true);
+    return failure;
+  }
+
+  @Test
   public void sharedWaiterCannotTakePendingAttemptCleanup() throws Exception {
     var attempt = new LostInputAttempt();
     ActionExecutionState state = pendingState(attempt);

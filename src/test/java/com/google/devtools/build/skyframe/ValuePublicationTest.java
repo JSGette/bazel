@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ForwardingListenableFuture;
 import com.google.common.util.concurrent.Futures;
@@ -50,6 +51,7 @@ public final class ValuePublicationTest {
     var preparing = new CountDownLatch(1);
     var calls = new AtomicInteger();
     var callbacks = new AtomicInteger();
+    var acceptedResults = new AtomicInteger();
     var reference = new Reference();
     var publication = new Publication(reference);
     var post = new ReplayablePost("computed");
@@ -76,21 +78,30 @@ public final class ValuePublicationTest {
                   return reference;
                 }),
             new SequencedRecordingDifferencer(),
-            new EvaluationProgressReceiver() {
-              @Override
-              public void evaluated(
-                  SkyKey key,
-                  EvaluationState state,
-                  SkyValue value,
-                  ErrorInfo error,
-                  GroupedDeps dependencies) {
-                if (key.equals(KEY) && value != null) {
-                  assertThat(value).isSameInstanceAs(reference.value);
-                  assertThat(reference.readers.get()).isEqualTo(2);
-                  callbacks.incrementAndGet();
-                }
-              }
-            },
+            new CompoundEvaluationProgressReceiver(
+                ImmutableList.of(
+                    new InflightOnlyTrackingProgressReceiver(
+                        new EvaluationProgressReceiver() {
+                          @Override
+                          public void computedResult(SkyKey key) {
+                            assertThat(key).isEqualTo(KEY);
+                            acceptedResults.incrementAndGet();
+                          }
+
+                          @Override
+                          public void evaluated(
+                              SkyKey key,
+                              EvaluationState state,
+                              SkyValue value,
+                              ErrorInfo error,
+                              GroupedDeps dependencies) {
+                            if (key.equals(KEY) && value != null) {
+                              assertThat(value).isSameInstanceAs(reference.value);
+                              assertThat(reference.readers.get()).isEqualTo(2);
+                              callbacks.incrementAndGet();
+                            }
+                          }
+                        }))),
             GraphInconsistencyReceiver.THROWING,
             EventFilter.FULL_STORAGE,
             emitted,
@@ -113,12 +124,15 @@ public final class ValuePublicationTest {
     try (var worker = Executors.newSingleThreadExecutor()) {
       var running = worker.submit(() -> evaluator.evaluate(List.of(KEY), context));
       assertThat(preparing.await(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(acceptedResults.get()).isEqualTo(1);
+      assertThat(callbacks.get()).isEqualTo(0);
       assertThat(reference.readers.get()).isEqualTo(1);
       assertThat(events.getPosts()).isEmpty();
       ready.set(publication);
       assertThat(running.get(30, TimeUnit.SECONDS).get(KEY)).isSameInstanceAs(reference.value);
     }
     assertThat(calls.get()).isEqualTo(1);
+    assertThat(acceptedResults.get()).isEqualTo(1);
     assertThat(callbacks.get()).isEqualTo(1);
     assertThat(reference.readers.get()).isEqualTo(0);
     assertThat(publication.installed.get()).isTrue();
@@ -130,6 +144,51 @@ public final class ValuePublicationTest {
         .isSameInstanceAs(reference.value);
     assertThat(events.getPosts()).containsExactly(post);
     assertThat(calls.get()).isEqualTo(1);
+    assertThat(acceptedResults.get()).isEqualTo(1);
+    assertThat(callbacks.get()).isEqualTo(1);
+  }
+
+  @Test(timeout = 60000)
+  public void failedAsyncPublicationReportsAcceptedResultButNoSuccessfulCommit() throws Exception {
+    var ready = SettableFuture.<ValuePublication>create();
+    var preparing = new CountDownLatch(1);
+    var reference = new Reference();
+    var observer = new CompletionObserver();
+    var calls = new AtomicInteger();
+    var backend =
+        new InMemoryGraphImpl() {
+          @Override
+          public ListenableFuture<? extends ValuePublication> prepareValueForPublication(
+              SkyKey key, SkyValueReference value) {
+            preparing.countDown();
+            return ready;
+          }
+        };
+    var evaluator =
+        memoizingEvaluator(
+            (key, env) -> {
+              calls.incrementAndGet();
+              return reference;
+            },
+            observer);
+    replaceGraph(evaluator, backend);
+    var context =
+        EvaluationContext.newBuilder()
+            .setParallelism(2)
+            .setEventHandler(new StoredEventHandler())
+            .build();
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      var running = worker.submit(() -> evaluator.evaluate(List.of(KEY), context));
+      assertThat(preparing.await(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(observer.accepted.get()).isEqualTo(1);
+      assertThat(observer.committed.get()).isEqualTo(0);
+      ready.setException(new java.io.IOException("publication failed after result acceptance"));
+      assertThat(running.get(30, TimeUnit.SECONDS).hasError()).isTrue();
+    }
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(observer.accepted.get()).isEqualTo(1);
+    assertThat(observer.committed.get()).isEqualTo(0);
+    assertThat(reference.readers.get()).isEqualTo(0);
   }
 
   @Test(timeout = 60000)
@@ -500,6 +559,7 @@ public final class ValuePublicationTest {
     var preparing = new CountDownLatch(1);
     var quiesced = new CountDownLatch(1);
     var poolCleanups = new AtomicInteger();
+    var observer = new CompletionObserver();
     var backend =
         new InMemoryGraphImpl() {
           @Override
@@ -515,8 +575,7 @@ public final class ValuePublicationTest {
             super.cleanupInterningPools();
           }
         };
-    var evaluator =
-        memoizingEvaluator((key, env) -> reference, new EvaluationProgressReceiver() {});
+    var evaluator = memoizingEvaluator((key, env) -> reference, observer);
     replaceGraph(evaluator, backend);
     var context =
         EvaluationContext.newBuilder()
@@ -534,6 +593,8 @@ public final class ValuePublicationTest {
                 }
               });
       assertThat(preparing.await(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(observer.accepted.get()).isEqualTo(1);
+      assertThat(observer.committed.get()).isEqualTo(0);
       running.cancel(true);
       assertThat(quiesced.await(30, TimeUnit.SECONDS)).isTrue();
     }
@@ -552,6 +613,32 @@ public final class ValuePublicationTest {
     assertThat(poolCleanups.get()).isEqualTo(1);
     assertThat(reference.readers.get()).isEqualTo(0);
     assertThat(publication.installed.get()).isFalse();
+    assertThat(observer.accepted.get()).isEqualTo(1);
+    assertThat(observer.committed.get()).isEqualTo(0);
+  }
+
+  private static final class CompletionObserver implements EvaluationProgressReceiver {
+    final AtomicInteger accepted = new AtomicInteger();
+    final AtomicInteger committed = new AtomicInteger();
+
+    @Override
+    public void computedResult(SkyKey key) {
+      if (key.equals(KEY)) {
+        accepted.incrementAndGet();
+      }
+    }
+
+    @Override
+    public void evaluated(
+        SkyKey key,
+        EvaluationState state,
+        SkyValue value,
+        ErrorInfo error,
+        GroupedDeps dependencies) {
+      if (key.equals(KEY) && state.succeeded() && dependencies != null) {
+        committed.incrementAndGet();
+      }
+    }
   }
 
   @Test

@@ -405,8 +405,11 @@ public class ActionExecutionFunction implements SkyFunction {
               previousExecution,
               actionStartTime);
     } catch (LostInputsActionExecutionException e) {
+      if (e.isFromInputDiscovery()) {
+        skyframeActionExecutor.retainInputDiscoveryFailure(actionLookupData, action, e);
+      }
       var recoveryObserver = skyframeActionExecutor.lostInputRecoveryObserverForTesting;
-      if (recoveryObserver != null && !e.isFromInputDiscovery()) {
+      if (recoveryObserver != null) {
         recoveryObserver.accept(e, env);
         if (env.valuesMissing()) {
           return null;

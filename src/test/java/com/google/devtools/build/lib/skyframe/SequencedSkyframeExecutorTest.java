@@ -973,6 +973,11 @@ public final class SequencedSkyframeExecutorTest extends BuildViewTestCase {
       verify(trace).binding(aliasKey, aliasAction);
       verify(trace).executionOwner(winnerKey, winnerKey);
       verify(trace).executionOwner(aliasKey, winnerKey);
+      for (var requested : ImmutableList.of(winnerKey, aliasKey)) {
+        verify(trace)
+            .action(NativeExecutionTrace.Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION, requested);
+        verify(trace).action(NativeExecutionTrace.Event.ACTION_GRAPH_VALUE_COMMITTED, requested);
+      }
       verify(trace).action(NativeExecutionTrace.Event.ACTION_CACHE_MISS, winnerKey);
       verify(trace, never()).action(NativeExecutionTrace.Event.ACTION_CACHE_MISS, aliasKey);
     } finally {
@@ -1032,6 +1037,9 @@ public final class SequencedSkyframeExecutorTest extends BuildViewTestCase {
         ActionLookupData requested = ActionLookupData.create(alias, 0);
         assertThat(evaluate(ImmutableList.of(requested)).hasError()).isFalse();
         verify(trace).binding(requested, action);
+        verify(trace)
+            .action(NativeExecutionTrace.Event.ACTION_RESULT_ACCEPTED_FOR_PUBLICATION, requested);
+        verify(trace).action(NativeExecutionTrace.Event.ACTION_GRAPH_VALUE_COMMITTED, requested);
         verify(trace)
             .action(
                 alias.equals(aliasOne)

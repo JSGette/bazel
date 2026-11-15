@@ -152,18 +152,12 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
   @Test
   public void traceDescribesRejectedPayloadClassesAndCommandTotals() throws Exception {
     addOptions("--experimental_skywalker_trace");
-    writeDiagnosticSymlinkFixture();
-    buildTarget("//diagnostics:sym");
-    assertThat(
-            Iterables.getOnlyElement(getArtifacts("//diagnostics:sym"))
-                .getPath()
-                .readSymbolicLink()
-                .getPathString())
-        .isEqualTo("/skywalker-diagnostic-target");
+    writeDiagnosticRunfilesFixture();
+    buildTarget("//diagnostics:tool");
     String prefix = "SkyWalker action-payload rejection ";
     int records = 0;
     int summaries = 0;
-    boolean symlinkFound = false;
+    boolean runfilesFound = false;
     for (var event : events.collector()) {
       String message = event.getMessage();
       if (!message.startsWith(prefix)) {
@@ -175,18 +169,18 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
         assertThat(message).contains("\"omitted\":0");
       } else {
         records++;
-        if (message.contains("\"action_label\":\"//diagnostics:sym\"")) {
-          assertThat(message).contains("\"mnemonic\":\"UnresolvedSymlink\"");
-          assertThat(message).contains("Artifact$UnresolvedSymlinkArtifact");
-          assertThat(message).contains("FileArtifactValue$UnresolvedSymlinkArtifactValue");
-          symlinkFound = true;
+        if (message.contains("\"action_label\":\"//diagnostics:tool\"")
+            && message.contains("\"mnemonic\":\"RunfilesTree\"")) {
+          assertThat(message).contains("Artifact$RunfilesArtifact");
+          assertThat(message).contains("RunfilesArtifactValue");
+          runfilesFound = true;
         }
       }
     }
     assertThat(records).isAtLeast(1);
     assertThat(records).isAtMost(64);
     assertThat(summaries).isEqualTo(1);
-    assertThat(symlinkFound).isTrue();
+    assertThat(runfilesFound).isTrue();
     assertThat(
             getSkyframeExecutor()
                 .getSkyWalkerActionValuePagerForTesting()
@@ -197,8 +191,8 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
 
   @Test
   public void rejectedPayloadDiagnosticsRemainOffWithoutTrace() throws Exception {
-    writeDiagnosticSymlinkFixture();
-    buildTarget("//diagnostics:sym");
+    writeDiagnosticRunfilesFixture();
+    buildTarget("//diagnostics:tool");
     assertDoesNotContainEvent("SkyWalker action-payload rejection ");
     assertThat(
             getSkyframeExecutor()
@@ -206,6 +200,27 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
                 .snapshot()
                 .unsupportedValues())
         .isAtLeast(1);
+  }
+
+  private void writeDiagnosticRunfilesFixture() throws Exception {
+    write("diagnostics/data.txt", "runfiles-data");
+    write(
+        "diagnostics/defs.bzl",
+        """
+        def _impl(ctx):
+            exe = ctx.actions.declare_file(ctx.label.name)
+            ctx.actions.write(exe, "#!/bin/sh\\nexit 0\\n", is_executable = True)
+            return DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [ctx.file.data]))
+
+        executable = rule(implementation = _impl, executable = True,
+                          attrs = {"data": attr.label(allow_single_file = True)})
+        """);
+    write(
+        "diagnostics/BUILD",
+        """
+        load(":defs.bzl", "executable")
+        executable(name = "tool", data = "data.txt")
+        """);
   }
 
   private void writeDiagnosticSymlinkFixture() throws Exception {
@@ -224,8 +239,100 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
         """
         load(":defs.bzl", "symlink")
 
-        symlink(name = "sym")
+        symlink(name = "sym", visibility = ["//visibility:public"])
         """);
+  }
+
+  @Test(timeout = 120000)
+  public void lateConsumerReadsColdNativeUnresolvedSymlinkMetadataWithoutRepeatingProducer()
+      throws Exception {
+    writeDiagnosticSymlinkFixture();
+    for (String branch : new String[] {"a", "z"}) {
+      write(
+          "unresolved/roots/" + branch + "/BUILD",
+          "genrule(name='consumer', srcs=['//diagnostics:sym'], outs=['result.txt'], "
+              + "cmd='readlink $(location //diagnostics:sym) > $@')");
+    }
+    String early = "//unresolved/roots/a:consumer";
+    String late = "//unresolved/roots/z:consumer";
+    AtomicReference<ActionLookupData> key = new AtomicReference<>();
+    AtomicReference<Eviction> eviction = new AtomicReference<>();
+    AtomicReference<Fingerprint> lateMetadata = new AtomicReference<>();
+    AtomicReference<String> lateText = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicBoolean earlyCompleted = new AtomicBoolean();
+    AtomicInteger producerCompletions = new AtomicInteger();
+    AtomicInteger gates = new AtomicInteger();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void completed(ActionCompletionEvent event) {
+            if (event.getActionLookupData().getLabel() != null
+                && event.getActionLookupData().getLabel().toString().equals("//diagnostics:sym")) {
+              key.set(event.getActionLookupData());
+              producerCompletions.incrementAndGet();
+            }
+          }
+
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            try {
+              var owner = event.getActionMetadata().getOwner();
+              if (owner != null
+                  && owner.getLabel() != null
+                  && owner.getLabel().toString().equals(late)) {
+                for (ActionInput input : event.getSpawn().getInputFiles().flatten()) {
+                  if (input instanceof Artifact artifact
+                      && artifact.getExecPathString().endsWith("/diagnostics/sym")) {
+                    var metadata =
+                        checkNotNull(event.getInputMetadataProvider().getInputMetadata(input));
+                    lateMetadata.set(Fingerprint.of(artifact, metadata));
+                    lateText.set(metadata.getUnresolvedSymlinkTarget());
+                  }
+                }
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+
+          @Subscribe
+          public void discovery(ProgressEvent event) {
+            try {
+              if (event.event().equals("target_completed") && event.subject().equals(early)) {
+                earlyCompleted.set(true);
+              }
+              if (event.event().equals("before_directory")
+                  && event.subject().equals("unresolved/roots/z")) {
+                assertThat(earlyCompleted.get()).isTrue();
+                gates.incrementAndGet();
+                eviction.set(evictPrimary(checkNotNull(key.get())));
+              }
+            } catch (Exception | AssertionError e) {
+              failure.compareAndSet(null, e);
+            }
+          }
+        });
+    buildTarget("//unresolved/roots/...");
+    if (failure.get() != null) {
+      throw new AssertionError("Native unresolved-symlink paging callback failed", failure.get());
+    }
+    var observed = checkNotNull(eviction.get());
+    assertThat(gates.get()).isEqualTo(1);
+    assertThat(producerCompletions.get()).isEqualTo(1);
+    assertThat(observed.observation().original().get()).isNull();
+    assertThat(observed.entry().isDone()).isTrue();
+    assertThat(observed.entry().getVersion()).isEqualTo(observed.version());
+    checkNotNull(lateMetadata.get()).assertSameFileAs(observed.observation().fingerprint());
+    assertThat(lateText.get()).isEqualTo("/skywalker-diagnostic-target");
+    assertThat(observed.pager().snapshot().deserializations())
+        .isGreaterThan(observed.deserializationsBefore());
+    for (String target : new String[] {early, late}) {
+      assertThat(
+              FileSystemUtils.readContentAsLatin1(
+                  Iterables.getOnlyElement(getArtifacts(target)).getPath()))
+          .isEqualTo("/skywalker-diagnostic-target\n");
+    }
   }
 
   @Test

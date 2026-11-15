@@ -15,13 +15,17 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.devtools.build.lib.packages.Attribute.attr;
+import static com.google.devtools.build.lib.packages.BuildType.LABEL;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMultiset;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.testing.GcFinalization;
@@ -29,16 +33,43 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.devtools.build.lib.actions.AbstractAction;
+import com.google.devtools.build.lib.actions.ActionConflictException;
+import com.google.devtools.build.lib.actions.ActionExecutionContext;
+import com.google.devtools.build.lib.actions.ActionExecutionException;
+import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.ActionOwner;
+import com.google.devtools.build.lib.actions.ActionResult;
+import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.BuildFailedException;
+import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsActionExecutionException;
+import com.google.devtools.build.lib.actions.LostInputsExecException;
+import com.google.devtools.build.lib.actions.ScanningActionEvent;
+import com.google.devtools.build.lib.actions.StoppedScanningActionEvent;
+import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
+import com.google.devtools.build.lib.analysis.ConfiguredTarget;
+import com.google.devtools.build.lib.analysis.RuleConfiguredTargetBuilder;
+import com.google.devtools.build.lib.analysis.RuleConfiguredTargetFactory;
+import com.google.devtools.build.lib.analysis.RuleContext;
+import com.google.devtools.build.lib.analysis.Runfiles;
+import com.google.devtools.build.lib.analysis.RunfilesProvider;
+import com.google.devtools.build.lib.analysis.util.MockRule;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
+import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.packages.ImplicitOutputsFunction;
+import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.skyframe.rewinding.RewindingTestsHelper;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager.Handle;
 import com.google.devtools.build.lib.testutil.ActionEventRecorder;
+import com.google.devtools.build.lib.util.FileTypeSet;
+import com.google.devtools.build.lib.util.Fingerprint;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.InMemoryNodeEntry;
 import com.google.devtools.build.skyframe.MemoizingEvaluator.GraphTransformerForTesting;
@@ -51,16 +82,22 @@ import com.google.devtools.build.skyframe.SkyValueReference;
 import com.google.devtools.build.skyframe.Version;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.HexFormat;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import javax.annotation.Nullable;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Native indirect-input reads and execution-loss recovery, with explicit readiness gates. */
+/** Native indirect-input reads and lost-input recovery, with explicit readiness gates. */
 @RunWith(JUnit4.class)
 public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrationTestCase {
   private static final String PRODUCER = "//recovery:producer";
@@ -71,15 +108,41 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
 
   private final ActionEventRecorder recorder = new ActionEventRecorder();
   private final RewindingTestsHelper helper = new RewindingTestsHelper(this, recorder);
+  private static final AtomicReference<DiscoveryProbe> ACTIVE_DISCOVERY = new AtomicReference<>();
+  private final DiscoveryProbe discovery = new DiscoveryProbe();
 
   @Override
   protected BlazeRuntime.Builder getRuntimeBuilder() throws Exception {
     return super.getRuntimeBuilder()
-        .addBlazeModule(helper.makeControllableActionStrategyModule("standalone"));
+        .addBlazeModule(helper.makeControllableActionStrategyModule("standalone"))
+        .addBlazeModule(
+            new BlazeModule() {
+              @Override
+              public void initializeRuleClasses(ConfiguredRuleClassProvider.Builder builder) {
+                builder.addRuleDefinition(
+                    (MockRule)
+                        () ->
+                            MockRule.factory(DiscoveryRuleFactory.class)
+                                .define(
+                                    "discovery_consumer",
+                                    (rule, unused) ->
+                                        rule.add(attr("src", LABEL).allowedFileTypes())
+                                            .add(
+                                                attr("left", LABEL)
+                                                    .allowedFileTypes(FileTypeSet.ANY_FILE))
+                                            .add(
+                                                attr("right", LABEL)
+                                                    .allowedFileTypes(FileTypeSet.ANY_FILE))
+                                            .setImplicitOutputsFunction(
+                                                ImplicitOutputsFunction.fromTemplates(
+                                                    "%{name}.out"))));
+              }
+            });
   }
 
   @Before
   public void configureExecution() {
+    assertThat(ACTIVE_DISCOVERY.compareAndSet(null, discovery)).isTrue();
     addOptions(
         "--experimental_skywalker",
         "--experimental_skywalker_page_action_values",
@@ -90,6 +153,27 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
         "--genrule_strategy=standalone",
         "--jobs=4");
     runtimeWrapper.registerSubscriber(recorder);
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void scanning(ScanningActionEvent event) {
+            if (event.getActionMetadata() instanceof DiscoveryAction) {
+              discovery.scanningEvents.incrementAndGet();
+            }
+          }
+
+          @Subscribe
+          public void stopped(StoppedScanningActionEvent event) {
+            if (event.getAction() instanceof DiscoveryAction) {
+              discovery.stoppedEvents.incrementAndGet();
+            }
+          }
+        });
+  }
+
+  @After
+  public void clearDiscoveryFixture() {
+    ACTIVE_DISCOVERY.compareAndSet(discovery, null);
   }
 
   @Test(timeout = 120_000)
@@ -293,6 +377,168 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
     return originalOutput;
   }
 
+  @Test(timeout = 120_000)
+  public void discoveryLossSurvivesStateEvictionAndPhysicalInputRestoration() throws Exception {
+    exerciseDiscoveryRecovery(/* failReadiness= */ false);
+  }
+
+  @Test(timeout = 120_000)
+  public void failedPhysicalDiscoveryRecoveryAbandonsWithoutExecutionEvents() throws Exception {
+    exerciseDiscoveryRecovery(/* failReadiness= */ true);
+  }
+
+  private void exerciseDiscoveryRecovery(boolean failReadiness) throws Exception {
+    write("recovery/left", "");
+    write("recovery/right", "");
+    write(
+        "recovery/BUILD",
+        """
+        genrule(name = "producer", outs = ["producer.out"], cmd = "printf indirect-payload > $@")
+        discovery_consumer(name = "consumer", src = ":producer", left = "left", right = "right")
+        """);
+    AtomicBoolean armed = new AtomicBoolean();
+    AtomicBoolean dropped = new AtomicBoolean();
+    AtomicBoolean restored = new AtomicBoolean();
+    AtomicInteger visits = new AtomicInteger();
+    AtomicReference<ColdRead> cold = new AtomicReference<>();
+    AtomicReference<ActionExecutionState> owned = new AtomicReference<>();
+    SettableFuture<Void> allowRecovery = SettableFuture.create();
+    getSkyframeExecutor().skyframeActionExecutor.lostInputRecoveryObserverForTesting =
+        (failure, env) -> {
+          assertThat(failure).isSameInstanceAs(discovery.failure.get());
+          assertThat(failure.isFromInputDiscovery()).isTrue();
+          assertThat(failure.isActionStartedEventAlreadyEmitted()).isFalse();
+          assertContextClosed(checkNotNull(discovery.output.get()));
+          ActionExecutionState state =
+              getSkyframeExecutor()
+                  .skyframeActionExecutor
+                  .probeActionExecution(checkNotNull(discovery.action.get()));
+          assertThat(state.ownsLostInputFailure(state.executionOwner(), failure)).isTrue();
+          int visit = visits.incrementAndGet();
+          if (visit == 1) {
+            owned.set(state);
+            // First evict compute state; the next activation must hydrate an actual cold input.
+            env.dependOnFuture(Futures.nonCancellationPropagating(allowRecovery));
+          } else {
+            assertThat(state).isSameInstanceAs(owned.get());
+            assertThat(dropped.get()).isTrue();
+            // The second catch reaches the cold lookup; the third observes its completed gate.
+            assertThat(visit).isAtMost(3);
+            assertThat(restored.get()).isEqualTo(visit == 3);
+            if (visit == 2) {
+              // Fixture setup: ordinary restarts retain generation-owned dependency leases even
+              // after compute-state eviction. The discovery context is closed and its old input
+              // state has now been dropped, so release this consumer's last producer-value pin
+              // before forcing a physical cold read. This does not assert automatic production
+              // retirement of recovery leases, or release another computation's ownership.
+              Handle producer =
+                  checkNotNull(
+                      getSkyframeExecutor()
+                          .getSkyWalkerActionValuePagerForTesting()
+                          .find((ActionLookupData) Artifact.key(discovery.action.get().producer)));
+              assertThat(producer.isResident()).isTrue();
+              env.releaseValue(checkNotNull(env.getValueFromReference(producer)));
+            }
+          }
+        };
+    installColdReadTransformer(
+        (key, type, order, context) -> {
+          if (!isAction(key, CONSUMER)
+              || type != EventType.ADD_EXTERNAL_DEP
+              || order != Order.AFTER
+              || visits.get() == 0
+              || restored.get()) {
+            return;
+          }
+          assertThat(discovery.scans.get()).isEqualTo(1);
+          assertThat(discovery.executions.get()).isEqualTo(0);
+          assertThat(discovery.scanningEvents.get()).isEqualTo(1);
+          assertThat(discovery.stoppedEvents.get()).isEqualTo(1);
+          assertThat(recorder.getActionRewoundEvents()).isEmpty();
+          assertThat(
+                  recorder.getActionStartedEvents().stream()
+                      .filter(event -> event.getAction().getMnemonic().equals(CONSUMER_MNEMONIC))
+                      .count())
+              .isEqualTo(0);
+          if (dropped.compareAndSet(false, true)) {
+            getSkyframeExecutor().dropUnnecessaryTemporarySkyframeState();
+            armed.set(true);
+            allowRecovery.set(null);
+            return;
+          }
+          ColdRead observed = cold.get();
+          if (observed != null
+              && observed.reference().requested.get()
+              && restored.compareAndSet(false, true)) {
+            assertThat(observed.entry().isDone()).isTrue();
+            assertThat(observed.entry().getVersion()).isEqualTo(observed.version());
+            assertThat(owned.get().hasPendingLostInputs(owned.get().executionOwner())).isTrue();
+            getSkyframeExecutor().dropUnnecessaryTemporarySkyframeState();
+            if (failReadiness) {
+              observed
+                  .reference()
+                  .release
+                  .setException(new IOException("discovery restore failed"));
+            } else {
+              // Do not substitute the old generation after the subsequent native rewind.
+              armed.set(false);
+              observed.reference().release.set(null);
+            }
+          }
+        },
+        cold,
+        armed::get);
+    try {
+      if (failReadiness) {
+        assertThrows(BuildFailedException.class, () -> buildTarget(CONSUMER));
+      } else {
+        buildTarget(CONSUMER);
+      }
+    } finally {
+      armed.set(false);
+      allowRecovery.set(null);
+      if (cold.get() != null) {
+        cold.get().reference().release.set(null);
+      }
+    }
+    ColdRead observed = checkNotNull(cold.get());
+    ActionExecutionState state = checkNotNull(owned.get());
+    assertThat(dropped.get()).isTrue();
+    assertThat(restored.get()).isTrue();
+    if (!failReadiness) {
+      assertThat(observed.pager().snapshot().deserializations())
+          .isGreaterThan(observed.deserializationsBefore());
+    }
+    assertThat(observed.pager().snapshot().synchronousColdReads())
+        .isEqualTo(observed.synchronousColdReadsBefore());
+    assertThat(state.hasPendingLostInputs(state.executionOwner())).isFalse();
+    assertThat(state.abandonLostInputRecovery()).isNull();
+    assertContextClosed(checkNotNull(discovery.output.get()));
+    assertThat(recorder.getActionRewoundEvents()).isEmpty();
+    int executed = failReadiness ? 0 : 1;
+    assertThat(discovery.executions.get()).isEqualTo(executed);
+    assertThat(discovery.scans.get()).isEqualTo(failReadiness ? 1 : 2);
+    assertThat(visits.get()).isEqualTo(3);
+    assertThat(discovery.scanningEvents.get()).isEqualTo(discovery.scans.get());
+    assertThat(discovery.stoppedEvents.get()).isEqualTo(discovery.scans.get());
+    assertThat(spawnCount(PRODUCER_DESCRIPTION)).isEqualTo(failReadiness ? 1 : 2);
+    assertThat(
+            recorder.getActionStartedEvents().stream()
+                .filter(event -> event.getAction().getMnemonic().equals(CONSUMER_MNEMONIC))
+                .count())
+        .isEqualTo(executed);
+    assertThat(
+            recorder.getActionCompletionEvents().stream()
+                .filter(event -> event.getAction().getMnemonic().equals(CONSUMER_MNEMONIC))
+                .count())
+        .isEqualTo(executed);
+    assertThat(getSkyframeExecutor().skyframeActionExecutor.lostInputRecoveryObserverForTesting)
+        .isNull();
+    if (!failReadiness) {
+      assertOutput();
+    }
+  }
+
   private static void assertContextStillOpen(OutputStream stream) {
     try {
       stream.write(new byte[] {'w'});
@@ -363,6 +609,146 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
         """);
   }
 
+  private static final class DiscoveryProbe {
+    final AtomicInteger scans = new AtomicInteger();
+    final AtomicInteger executions = new AtomicInteger();
+    final AtomicInteger scanningEvents = new AtomicInteger();
+    final AtomicInteger stoppedEvents = new AtomicInteger();
+    final AtomicReference<DiscoveryAction> action = new AtomicReference<>();
+    final AtomicReference<LostInputsActionExecutionException> failure = new AtomicReference<>();
+    final AtomicReference<OutputStream> output = new AtomicReference<>();
+  }
+
+  /** A native test rule exercises Action.discoverInputs without a production discovery hook. */
+  public static final class DiscoveryRuleFactory implements RuleConfiguredTargetFactory {
+    @Override
+    public ConfiguredTarget create(RuleContext context)
+        throws InterruptedException, RuleErrorException, ActionConflictException {
+      Artifact producer = checkNotNull(context.getPrerequisiteArtifact("src"));
+      Artifact left = checkNotNull(context.getPrerequisiteArtifact("left"));
+      Artifact right = checkNotNull(context.getPrerequisiteArtifact("right"));
+      Artifact output = Iterables.getOnlyElement(context.getOutputArtifacts());
+      NestedSet<Artifact> inputs =
+          NestedSetBuilder.<Artifact>stableOrder()
+              .add(left)
+              .addTransitive(
+                  NestedSetBuilder.<Artifact>stableOrder().add(right).add(producer).build())
+              .build();
+      DiscoveryProbe probe = checkNotNull(ACTIVE_DISCOVERY.get());
+      DiscoveryAction action =
+          new DiscoveryAction(context.getActionOwner(), inputs, producer, output, probe);
+      probe.action.set(action);
+      context.registerAction(action);
+      return new RuleConfiguredTargetBuilder(context)
+          .setFilesToBuild(NestedSetBuilder.<Artifact>stableOrder().add(output).build())
+          .setRunfilesSupport(null, null)
+          .add(RunfilesProvider.class, RunfilesProvider.simple(Runfiles.EMPTY))
+          .build();
+    }
+  }
+
+  private static final class DiscoveryAction extends AbstractAction {
+    private final NestedSet<Artifact> originalInputs;
+    private final Artifact producer;
+    private final DiscoveryProbe probe;
+    private boolean discovered;
+
+    DiscoveryAction(
+        ActionOwner owner,
+        NestedSet<Artifact> inputs,
+        Artifact producer,
+        Artifact output,
+        DiscoveryProbe probe) {
+      super(owner, inputs, ImmutableList.of(output));
+      originalInputs = inputs;
+      this.producer = producer;
+      this.probe = probe;
+    }
+
+    @Override
+    public boolean discoversInputs() {
+      return true;
+    }
+
+    @Override
+    protected boolean inputsDiscovered() {
+      return discovered;
+    }
+
+    @Override
+    protected void setInputsDiscovered(boolean value) {
+      discovered = value;
+    }
+
+    @Override
+    public NestedSet<Artifact> getOriginalInputs() {
+      return originalInputs;
+    }
+
+    @Override
+    public NestedSet<Artifact> getMandatoryInputs() {
+      return originalInputs;
+    }
+
+    @Override
+    public NestedSet<Artifact> getAllowedDerivedInputs() {
+      return originalInputs;
+    }
+
+    @Override
+    public NestedSet<Artifact> discoverInputs(ActionExecutionContext context)
+        throws ActionExecutionException {
+      if (probe.scans.incrementAndGet() == 1) {
+        try {
+          OutputStream output = context.getFileOutErr().getOutputStream();
+          output.write(new byte[] {'d'});
+          output.flush();
+          probe.output.set(output);
+          String digest =
+              HexFormat.of()
+                  .formatHex(
+                      checkNotNull(context.getInputMetadataProvider().getInputMetadata(producer))
+                          .getDigest());
+          LostInputsActionExecutionException failure =
+              (LostInputsActionExecutionException)
+                  ActionExecutionException.fromExecException(
+                      new LostInputsExecException(ImmutableSetMultimap.of(digest, producer)), this);
+          probe.failure.set(failure);
+          throw failure;
+        } catch (IOException unexpected) {
+          throw new AssertionError(unexpected);
+        }
+      }
+      updateInputs(originalInputs);
+      return originalInputs;
+    }
+
+    @Override
+    public ActionResult execute(ActionExecutionContext context) {
+      probe.executions.incrementAndGet();
+      try {
+        FileSystemUtils.copyFile(
+            context.getInputPath(producer), context.getInputPath(getPrimaryOutput()));
+      } catch (IOException unexpected) {
+        throw new AssertionError(unexpected);
+      }
+      return ActionResult.EMPTY;
+    }
+
+    @Override
+    public String getMnemonic() {
+      return CONSUMER_MNEMONIC;
+    }
+
+    @Override
+    protected void computeKey(
+        ActionKeyContext actionKeyContext,
+        @Nullable InputMetadataProvider inputMetadataProvider,
+        Fingerprint fingerprint) {
+      fingerprint.addString("skywalker-native-discovery-recovery-v1");
+    }
+  }
+
   private record ColdRead(
       SkyWalkerActionValuePager pager,
       Handle handle,
@@ -375,6 +761,13 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
 
   private void installColdReadTransformer(
       NotifyingHelper.Listener listener, AtomicReference<ColdRead> observation) {
+    installColdReadTransformer(listener, observation, () -> true);
+  }
+
+  private void installColdReadTransformer(
+      NotifyingHelper.Listener listener,
+      AtomicReference<ColdRead> observation,
+      BooleanSupplier armed) {
     runtimeWrapper.registerSubscriber(
         new Object() {
           @Subscribe
@@ -392,7 +785,8 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
                                 invocation -> {
                                   SkyKey key = invocation.getArgument(0);
                                   InMemoryNodeEntry entry = notifying.getIfPresent(key);
-                                  if (!isAction(key, PRODUCER)
+                                  if (!armed.getAsBoolean()
+                                      || !isAction(key, PRODUCER)
                                       || entry == null
                                       || !entry.isDone()) {
                                     return entry;
@@ -458,7 +852,15 @@ public final class ActionExecutionRecoveryIntegrationTest extends BuildIntegrati
 
     @Override
     public Lease acquireResident() {
-      return release.isDone() ? handle.acquireResident() : null;
+      if (!release.isDone()) {
+        return null;
+      }
+      try {
+        Futures.getDone(release);
+        return handle.acquireResident();
+      } catch (ExecutionException | CancellationException failure) {
+        return null;
+      }
     }
 
     @Override

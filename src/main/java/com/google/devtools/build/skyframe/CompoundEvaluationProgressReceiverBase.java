@@ -65,6 +65,13 @@ public class CompoundEvaluationProgressReceiverBase implements EvaluationProgres
   }
 
   @Override
+  public void computedResult(SkyKey skyKey) {
+    for (EvaluationProgressReceiver receiver : receivers) {
+      receiver.computedResult(skyKey);
+    }
+  }
+
+  @Override
   public void evaluated(
       SkyKey skyKey,
       EvaluationState state,

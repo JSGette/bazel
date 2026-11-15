@@ -30,7 +30,7 @@ import javax.annotation.Nullable;
  */
 public final class SkyWalkerNativeTimingRecorder implements NativeExecutionTrace, AutoCloseable {
   static final int MAGIC = 0x53574e54;
-  static final int VERSION = 1;
+  static final int VERSION = 2;
   static final int FOOTER = -1;
   static final int DEFAULT_SLOTS = 64;
   static final int DEFAULT_SLOT_BYTES = 16384;

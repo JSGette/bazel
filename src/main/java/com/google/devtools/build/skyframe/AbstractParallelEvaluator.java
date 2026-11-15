@@ -749,6 +749,7 @@ abstract class AbstractParallelEvaluator {
               // This node will be signalled again, and so we should return.
               return;
             }
+            evaluatorContext.getProgressReceiver().computedResult(skyKey);
             if (!(value instanceof SkyValueReference)) {
               env.setValue(value);
               commitValue(env, nodeEntry);

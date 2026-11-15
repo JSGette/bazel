@@ -135,6 +135,13 @@ public interface EvaluationProgressReceiver {
   default void stateEnding(SkyKey skyKey, NodeState nodeState) {}
 
   /**
+   * A non-null, non-reset computation result passed dependency readiness checks and is about to
+   * enter publication. This precedes asynchronous value preparation and does not certify durability
+   * or successful graph installation. Resuming that preparation does not emit another callback.
+   */
+  default void computedResult(SkyKey skyKey) {}
+
+  /**
    * Notifies that the node for {@code skyKey} has been evaluated.
    *
    * @param state the current state of the node for {@code skyKey}
