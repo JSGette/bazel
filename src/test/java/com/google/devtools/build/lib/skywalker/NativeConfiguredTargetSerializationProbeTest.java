@@ -8,6 +8,7 @@ import static com.google.devtools.build.lib.skyframe.serialization.Serialization
 import static com.google.devtools.build.lib.skyframe.serialization.SerializationRegistrySetupHelpers.makeReferenceConstants;
 import static com.google.devtools.build.lib.skyframe.serialization.testutils.RoundTripping.fromBytesWithSkyframe;
 import static com.google.devtools.build.lib.skyframe.serialization.testutils.RoundTripping.toBytesMemoizedAndBlocking;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.collect.ImmutableList;
@@ -27,13 +28,18 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTarget;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.collect.nestedset.Depset;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.compress.CompressionServiceImpl;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
 import com.google.devtools.build.lib.packages.Package;
 import com.google.devtools.build.lib.packages.RuleClassProvider;
+import com.google.devtools.build.lib.packages.StarlarkInfo;
+import com.google.devtools.build.lib.packages.StarlarkProvider;
 import com.google.devtools.build.lib.pkgcache.PackagePathCodecDependencies;
+import com.google.devtools.build.lib.skyframe.BzlLoadValue;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
 import com.google.devtools.build.lib.skyframe.serialization.AsyncDeserializationContext;
@@ -47,6 +53,7 @@ import com.google.devtools.build.lib.skyframe.serialization.PlatformConfiguratio
 import com.google.devtools.build.lib.skyframe.serialization.SerializationContext;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.DefaultPlatformConfigurationProvider;
+import com.google.devtools.build.lib.skyframe.serialization.testutils.RoundTripping.MissingResultException;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.skyframe.SkyKey;
@@ -79,9 +86,11 @@ import org.junit.runners.JUnit4;
  * <p>The test-only outer codec preserves the local value's transitive package metadata instead of
  * the remote-analysis codec's reduced TargetData wrapper. Every constituent provider/action codec
  * remains upstream. Readers have copied configuration baselines and static runtime context, fresh
- * artifact construction, fresh memoization/fingerprint caches, and an always-denying Skyframe
- * lookup. No original target, package, action, provider, ArtifactFactory or live graph is a reader
- * dependency.
+ * artifact construction and fresh memoization/fingerprint caches. Native-only readers deny every
+ * Skyframe lookup; the exported-provider probe admits exactly one freshly loaded native definition
+ * with the same transitive digest. No original target, package, action, provider, ArtifactFactory
+ * or live graph is a reader dependency. The explicit definition probe does not establish a
+ * production definition-validity or lifetime protocol.
  */
 @RunWith(JUnit4.class)
 public final class NativeConfiguredTargetSerializationProbeTest extends BuildIntegrationTestCase {
@@ -236,10 +245,114 @@ public final class NativeConfiguredTargetSerializationProbeTest extends BuildInt
         "registry=" + HexFormat.of().formatHex(registry.getChecksum()),
         "artifact_factory=false",
         "source_artifacts=fresh",
-        "skyframe_lookup=always_denied",
+        "skyframe_lookup=explicit_reader_policy",
         "nestedset_codec=NATIVE_AUTOCODEC_LOCAL_TOPOLOGY_NOT_IDENTITY_CANONICALIZATION",
         "outer_codec=TEST_ONLY_FULL_NATIVE_VALUE");
     return new ObjectCodecs(registry, dependencies);
+  }
+
+  @Test
+  public void exportedProvidersRestoreWithOnlyAnExplicitFreshDefinitionDependency()
+      throws Exception {
+    createFixture();
+    write(
+        "exported_closure/defs.bzl",
+        """
+        SchemaInfo = provider(fields = ["items", "alias"])
+        LooseInfo = provider()
+        def _exported(ctx):
+            items = ctx.attr.dep[DefaultInfo].files
+            return [DefaultInfo(files = items), SchemaInfo(items = items, alias = items),
+                    LooseInfo(items = items, alias = items, marker = "persisted")]
+        exported = rule(implementation = _exported, attrs = {
+            "dep": attr.label(default = "//native_closure:producer"),
+            "_tool": attr.label(default = "//native_closure:exec_tool", cfg = "exec"),
+        })
+        """);
+    write(
+        "exported_closure/BUILD", "load(\":defs.bzl\", \"exported\")", "exported(name = \"leaf\")");
+    assertThat(buildTarget("//exported_closure:leaf").getSuccess()).isTrue();
+    var key = (ConfiguredTargetKey) getConfiguredTarget("//exported_closure:leaf").getLookupKey();
+    var original =
+        (RuleConfiguredTargetValue) getSkyframeExecutor().getEvaluator().getExistingValue(key);
+    var bzlKey =
+        BzlLoadValue.keyForBuild(Label.parseCanonicalUnchecked("//exported_closure:defs.bzl"));
+    var originalDefinition =
+        (BzlLoadValue) getSkyframeExecutor().getEvaluator().getExistingValue(bzlKey);
+    assertThat(originalDefinition).isNotNull();
+    var store = new InMemoryFingerprintValueStore();
+    var bytes = toBytesMemoizedAndBlocking(staticCodecs(), compression, service(store), original);
+    capture("exported-providers", bytes, store);
+
+    // The reader gets newly loaded native definitions. It never gets an original configured
+    // target, provider, package, artifact factory, graph supplier or precomputed decoded value.
+    getSkyframeExecutor().resetEvaluator();
+    assertThat(buildTarget("//exported_closure:leaf").getSuccess()).isTrue();
+    var freshDefinition =
+        (BzlLoadValue) getSkyframeExecutor().getEvaluator().getExistingValue(bzlKey);
+    assertThat(freshDefinition).isNotSameInstanceAs(originalDefinition);
+    assertThat(freshDefinition.getTransitiveDigest())
+        .isEqualTo(originalDefinition.getTransitiveDigest());
+    var reader = staticCodecs();
+    var denied = new ArrayList<SkyKey>();
+    assertThrows(
+        MissingResultException.class,
+        () ->
+            fromBytesWithSkyframe(
+                reader,
+                compression,
+                service(store),
+                required -> {
+                  denied.add(required);
+                  return null;
+                },
+                bytes));
+    assertThat(ImmutableSet.copyOf(denied)).containsExactly(bzlKey);
+
+    var lookups = new ArrayList<SkyKey>();
+    var restored =
+        (RuleConfiguredTargetValue)
+            fromBytesWithSkyframe(
+                reader,
+                compression,
+                service(store),
+                required -> {
+                  lookups.add(required);
+                  assertThat(required).isEqualTo(bzlKey);
+                  return freshDefinition;
+                },
+                bytes);
+    assertThat(ImmutableSet.copyOf(lookups)).containsExactly(bzlKey);
+    checkClosure("exported-providers", original, restored);
+    var files = restored.getConfiguredTarget().getProvider(FileProvider.class).getFilesToBuild();
+    for (String symbol : List.of("SchemaInfo", "LooseInfo")) {
+      var providerKey = new StarlarkProvider.Key(bzlKey, symbol);
+      var before = (StarlarkInfo) original.getConfiguredTarget().get(providerKey);
+      var after = (StarlarkInfo) restored.getConfiguredTarget().get(providerKey);
+      assertThat(after).isNotSameInstanceAs(before);
+      assertThat(after.getProvider())
+          .isSameInstanceAs(freshDefinition.getModule().getGlobal(symbol));
+      assertThat(after.getProvider()).isNotSameInstanceAs(before.getProvider());
+      var items = ((Depset) after.getValue("items")).getSet();
+      assertThat(items).isSameInstanceAs(((Depset) after.getValue("alias")).getSet());
+      assertThat(items).isSameInstanceAs(files);
+      assertThat(items.toList())
+          .containsExactlyElementsIn(((Depset) before.getValue("items")).getSet().toList());
+    }
+    var loose =
+        (StarlarkInfo)
+            restored.getConfiguredTarget().get(new StarlarkProvider.Key(bzlKey, "LooseInfo"));
+    assertThat(loose.getValue("marker")).isEqualTo("persisted");
+    emit(
+        "EXPORTED_PROVIDER_DEPENDENCY",
+        "PASS",
+        "schema_and_schemaless=true",
+        "fresh_native_definition=true",
+        "explicit_bzl_dependencies=1",
+        "denied_without_dependency=true",
+        "definition_digest_equal=true",
+        "live_eviction=false",
+        "cross_process_validity=false");
   }
 
   /**
