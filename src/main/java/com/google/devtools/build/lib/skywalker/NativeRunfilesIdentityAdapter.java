@@ -31,6 +31,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
@@ -218,6 +219,14 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   public record Snapshot(
       int pages, int livePartitions, int attempts, long budgetBytes, boolean closed) {}
+
+  /** Existing bounded publication metadata only; this record cannot retain a native value. */
+  public record PageCoverage(
+      long pageId,
+      PublicationOwner owner,
+      Digest candidate,
+      int encodedBytes,
+      boolean firstRestored) {}
 
   /** Scalars only; inspection never retains the native graph or installs an identity. */
   public record TraversalStats(
@@ -1123,6 +1132,28 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       return new Snapshot(
           pages.size(), slots.size(), attempts.size(), budget.snapshot().usedBytes(), closed);
     }
+  }
+
+  /**
+   * One observation per admitted page (at most the profile's fixed page cap). Does not inspect or
+   * hydrate native values, collect weak representatives, enumerate the action graph, or perform
+   * I/O. Owner generation and candidate digest identify the exact retained payload for a later
+   * probe.
+   */
+  public synchronized List<PageCoverage> pageCoverage() {
+    var result = new ArrayList<PageCoverage>(pages.size());
+    for (var page : pages.values()) {
+      var descriptor = page.descriptor();
+      result.add(
+          new PageCoverage(
+              descriptor.pageId(),
+              descriptor.owner(),
+              descriptor.candidate(),
+              descriptor.encodedBytes(),
+              page.restored));
+    }
+    result.sort(Comparator.comparingLong(PageCoverage::pageId));
+    return List.copyOf(result);
   }
 
   /** Scalar diagnostic only; the original Snapshot protocol is unchanged. */

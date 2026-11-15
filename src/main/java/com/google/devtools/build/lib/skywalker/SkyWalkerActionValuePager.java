@@ -228,6 +228,14 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     return runfiles == null ? null : runfiles.measurement();
   }
 
+  /**
+   * Fixed-page-cap metadata inspection; never requests a native value or scans ordinary handles.
+   */
+  public List<NativeRunfilesIdentityAdapter.PageCoverage> runfilesPageCoverage() {
+    var runfiles = services.runfiles;
+    return runfiles == null ? List.of() : runfiles.pageCoverage();
+  }
+
   public record RunfilesTicketSnapshot(int current, int peak) {}
 
   @Nullable

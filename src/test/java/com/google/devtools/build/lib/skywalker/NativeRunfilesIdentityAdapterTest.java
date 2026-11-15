@@ -309,10 +309,49 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
   }
 
   @Test
+  public void pageCoverageIsMetadataOnlyAndTracksDistinctRestoreAndRetirement() throws Exception {
+    var firstOriginal = produce("coverage_first", sharedArtifacts());
+    var secondOriginal = produce("coverage_second", sharedArtifacts());
+    var first = encode(firstOriginal);
+    var second = encode(secondOriginal);
+    var firstDescriptor = descriptor(first);
+    var secondDescriptor = descriptor(second);
+    var before = adapter.measurement();
+    var coverage = adapter.pageCoverage();
+    assertThat(coverage).hasSize(2);
+    assertThat(coverage.get(0).pageId()).isEqualTo(firstDescriptor.pageId());
+    assertThat(coverage.get(0).owner()).isEqualTo(firstDescriptor.owner());
+    assertThat(coverage.get(0).candidate()).isEqualTo(firstDescriptor.candidate());
+    assertThat(coverage.get(0).encodedBytes()).isEqualTo(first.bytes().length);
+    assertThat(coverage.get(0).firstRestored()).isFalse();
+    assertThat(coverage.get(1).pageId()).isEqualTo(secondDescriptor.pageId());
+    assertThat(coverage.get(1).firstRestored()).isFalse();
+    assertThat(adapter.measurement()).isEqualTo(before);
+    assertThrows(UnsupportedOperationException.class, coverage::clear);
+
+    var restored = reload(second);
+    assertThat(adapter.pageCoverage().get(0).firstRestored()).isFalse();
+    assertThat(adapter.pageCoverage().get(1).firstRestored()).isTrue();
+    assertThat(coverage.get(1).firstRestored()).isFalse(); // An earlier observation is immutable.
+    reload(second);
+    assertThat(adapter.measurement().firstRestoredPages()).isEqualTo(1);
+    adapter.retire(firstDescriptor);
+    assertThat(adapter.pageCoverage()).hasSize(1);
+    assertThat(adapter.pageCoverage().getFirst().pageId()).isEqualTo(secondDescriptor.pageId());
+    adapter.retire(secondDescriptor);
+    assertThat(adapter.pageCoverage()).isEmpty();
+    Reference.reachabilityFence(restored);
+    Reference.reachabilityFence(firstOriginal);
+    Reference.reachabilityFence(secondOriginal);
+  }
+
+  @Test
   public void widePhysicalRecordRestores1928InputsAndDeepAliasesAfterOriginalGc() throws Exception {
     var file = Files.createTempFile("skywalker-wide-runfiles-", ".record");
     try (var wide = wideAdapter()) {
       var page = publishLarge(wide, file);
+      var coverage = wide.pageCoverage();
+      assertThat(coverage.getFirst().firstRestored()).isFalse();
       var publication = wide.measurement().lastSuccessfulPublication();
       assertThat(publication.encodedBytes()).isEqualTo(page.bytes());
       assertThat(publication.traversal().nodes()).isGreaterThan(3800);
@@ -368,6 +407,9 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
           .isSameInstanceAs(restored.getRichArtifactData());
       assertThat(wide.measurement().committedRestores()).isEqualTo(2);
       assertThat(wide.measurement().firstRestoredPages()).isEqualTo(1);
+      assertThat(wide.pageCoverage().getFirst().firstRestored()).isTrue();
+      Reference.reachabilityFence(
+          coverage); // Metadata snapshots did not retain the collected inputs.
       Reference.reachabilityFence(restored);
     } finally {
       Files.deleteIfExists(file);

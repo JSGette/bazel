@@ -1350,6 +1350,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                       + profile.operationBytes(profile.maximumRecordBytes())
                       + " minimumRootBytes="
                       + profile.minimumRootBytes()));
+          reporter.handle(
+              Event.info(
+                  "SkyWalker finite runfiles page coverage: " + pager.runfilesPageCoverage()));
         }
       }
     } finally {

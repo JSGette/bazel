@@ -163,6 +163,7 @@ public final class SkyWalkerRunfilesProfileIntegrationTest extends BuildIntegrat
           }
         });
     assertThat(buildTarget(COPY).getSuccess()).isTrue();
+    assertContainsEvent("SkyWalker finite runfiles page coverage: [PageCoverage[");
     if (failure.get() != null) {
       throw new AssertionError("Native runfiles profile observer failed", failure.get());
     }

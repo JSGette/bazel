@@ -121,6 +121,10 @@ final class ActionRunfilesPaging implements AutoCloseable {
     return authority.measurement();
   }
 
+  List<NativeRunfilesIdentityAdapter.PageCoverage> pageCoverage() {
+    return authority.pageCoverage();
+  }
+
   synchronized SkyWalkerActionValuePager.RunfilesTicketSnapshot ticketSnapshot() {
     return new SkyWalkerActionValuePager.RunfilesTicketSnapshot(tickets.size(), peakTickets);
   }
