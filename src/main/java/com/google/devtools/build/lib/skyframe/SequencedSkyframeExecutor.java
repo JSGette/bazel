@@ -222,6 +222,26 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
       ImmutableMap<SkyFunctionName, SkyFunction> skyFunctions,
       SkyframeProgressReceiver progressReceiver,
       EmittedEventState emittedEventState) {
+    var commandGraph = createSelectedCommandDiskGraph();
+    if (commandGraph != null) {
+      Preconditions.checkState(
+          trackIncrementalState, "Command disk graph requires incremental edges");
+      var ownership = commandGraph.claimEvaluator();
+      try {
+        return new InMemoryMemoizingEvaluator(
+            skyFunctions,
+            recordingDiffer,
+            progressReceiver,
+            inconsistencyReceiver,
+            DEFAULT_EVENT_FILTER_WITH_ACTIONS,
+            emittedEventState,
+            commandGraph.graph(),
+            ownership);
+      } catch (RuntimeException | Error failure) {
+        ownership.close();
+        throw failure;
+      }
+    }
     return new InMemoryMemoizingEvaluator(
         skyFunctions,
         recordingDiffer,
@@ -273,6 +293,9 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
       String commandName,
       boolean commandExecutes)
       throws InterruptedException, AbruptExitException {
+    if (selectSkyWalkerCommandDiskGraph(options, commandName)) {
+      evaluatorNeedsReset = true;
+    }
     var finitePublication = options.getOptions(BuildRequestOptions.class);
     if (finitePublication != null && finitePublication.getSkyWalkerPublishNativeFilegroups()) {
       // The finite mutable publisher deliberately has no cross-command graph validity protocol.
@@ -303,7 +326,13 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     if (evaluatorNeedsReset) {
       // Recreate MemoizingEvaluator so that graph is recreated with correct edge-clearing status,
       // or if the graph doesn't have edges, so that a fresh graph can be used.
-      resetEvaluator();
+      try {
+        resetEvaluator();
+      } catch (CommandDiskGraphOpenException failure) {
+        // Retain the failed candidate for final cleanup. Installation I/O is a command error,
+        // never an implicit heap fallback or a process-wide crash.
+        throw failure.asCommandFailure();
+      }
       evaluatorNeedsReset = false;
       if (needGcAfterResettingEvaluator) {
         // Collect weakly reachable objects to avoid resurrection. See b/291641466.

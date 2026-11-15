@@ -55,12 +55,20 @@ java_library(
 )
 
 java_library(
+    name = "disk_graph_session_test_access",
+    srcs = ["DiskGraphSessionTestAccess.java"],
+    visibility = ["//src/test/java/com/google/devtools/build/lib/skywalker:__pkg__"],
+    deps = ["//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph"],
+)
+
+java_library(
     name = "skyframe_tests",
     srcs = glob(
         ["*.java"],
         exclude = TESTUTIL_FILES + [
             "DiskBackedProcessableGraphTest.java",
             "DiskGraphAdjacencyTest.java",
+            "DiskGraphSessionTestAccess.java",
             "ExternalValueRestorationRegistryTest.java",
             "InvocationDependencyCampaignTest.java",
             "MutableValueReadBridgeTest.java",

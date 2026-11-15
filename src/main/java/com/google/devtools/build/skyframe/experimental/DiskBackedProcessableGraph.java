@@ -64,9 +64,10 @@ import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
- * Experimental disk-authoritative completed-node metadata backend for native evaluator tests.
+ * Experimental disk-authoritative completed-node metadata backend.
  *
- * <p>No production graph factory selects this backend. An explicitly constructed {@link
+ * <p>An explicitly enabled command session can select this backend with bounded opaque native pins;
+ * the transitive native heap remains unqualified. An explicitly constructed {@link
  * InMemoryMemoizingEvaluator} can own its {@link InMemoryGraph} facade. It delegates the active
  * node state machine to {@link IncrementalInMemoryNodeEntry}; DONE entries have no strong resident
  * delegate or key index. A bounded weak registry preserves identity of escaped wrappers. SQLite
@@ -98,6 +99,45 @@ import javax.annotation.Nullable;
  * APIs requiring compressed dependency arrays still materialize their admitted adjacency eagerly.
  */
 public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoCloseable {
+  /**
+   * Failed initialization whose JDBC connection also failed to close.
+   *
+   * <p>The caller must retain this exact owner, together with any codec/resource reservations,
+   * until {@link #close} succeeds. The original initialization failure is the cause; the first
+   * failed cleanup is suppressed. Retrying cleanup only closes the same connection: it never
+   * replays initialization, issues graph SQL, or certifies a clean graph. Successful cleanup is
+   * idempotent and drops the connection. Failed retries retain it without accumulating exceptions.
+   */
+  public static final class OpenFailure extends IOException implements AutoCloseable {
+    @Nullable private Connection connection;
+
+    private OpenFailure(Throwable initializationFailure, Connection connection, Throwable cleanup) {
+      super(
+          "Cannot open experimental disk graph; failed connection cleanup remains owned",
+          initializationFailure);
+      this.connection = connection;
+      addSuppressed(cleanup);
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+      if (connection == null) {
+        return;
+      }
+      try {
+        connection.close();
+      } catch (SQLException | RuntimeException failure) {
+        throw new IOException("Cannot close failed experimental disk graph connection", failure);
+      }
+      connection = null;
+    }
+  }
+
+  @FunctionalInterface
+  interface ConnectionFactory {
+    Connection open(Path path) throws SQLException;
+  }
+
   /**
    * Exact, deterministic encodings; decoders must preserve the supported slice's identity rules.
    */
@@ -485,6 +525,26 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       GrowthLimits growthLimits,
       @Nullable ExternalValues externalValues)
       throws IOException {
+    this(
+        path,
+        codec,
+        limits,
+        growthLimits,
+        externalValues,
+        databasePath ->
+            DriverManager.getConnection("jdbc:sqlite:" + databasePath.toAbsolutePath()));
+  }
+
+  // A per-construction fault seam; no global hook or caller-supplied JDBC connection can outlive
+  // validation without an owner. Production uses only the public constructors above.
+  DiskBackedProcessableGraph(
+      Path path,
+      Codec codec,
+      Limits limits,
+      GrowthLimits growthLimits,
+      @Nullable ExternalValues externalValues,
+      ConnectionFactory connectionFactory)
+      throws IOException {
     this.codec = codec;
     this.externalValues = externalValues;
     this.restorations =
@@ -516,7 +576,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
     Connection opened = null;
     try {
-      opened = DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
+      opened = connectionFactory.open(path);
       database = opened;
       try (Statement statement = database.createStatement()) {
         statement.execute("PRAGMA journal_mode=WAL");
@@ -610,8 +670,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       if (opened != null) {
         try {
           opened.close();
-        } catch (SQLException suppressed) {
-          e.addSuppressed(suppressed);
+        } catch (SQLException | RuntimeException cleanup) {
+          throw new OpenFailure(e, opened, cleanup);
         }
       }
       throw new IOException("Cannot open experimental disk graph", e);

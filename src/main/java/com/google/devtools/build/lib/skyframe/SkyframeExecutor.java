@@ -229,8 +229,10 @@ import com.google.devtools.build.lib.skyframe.serialization.FrontierNodeVersion;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheDeps;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheManager;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheMode;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheReaderDepsProvider;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingDependenciesProvider;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingOptions;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServerState;
 import com.google.devtools.build.lib.skyframe.toolchains.RegisteredExecutionPlatformsCycleReporter;
 import com.google.devtools.build.lib.skyframe.toolchains.RegisteredExecutionPlatformsFunction;
@@ -241,6 +243,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.ToolchainContextKey;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
 import com.google.devtools.build.lib.skywalker.ByteBudget;
+import com.google.devtools.build.lib.skywalker.CommandDiskGraphSession;
 import com.google.devtools.build.lib.skywalker.NativeConfiguredTargetPublisher;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerPackageValuePager;
@@ -850,6 +853,134 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private SkyWalkerActionValuePager skyWalkerActionValuePager;
+  @Nullable private CommandDiskGraphSession skyWalkerCommandDiskGraph;
+  @Nullable private CommandDiskGraphSession.Snapshot lastCommandDiskGraphSnapshot;
+  private long nextCommandDiskGraphBudget;
+
+  /** Selects a single fresh backend before sync injects any command precomputed values. */
+  protected final boolean selectSkyWalkerCommandDiskGraph(
+      OptionsProvider options, String commandName) throws AbruptExitException {
+    nextCommandDiskGraphBudget = 0;
+    if (skyWalkerCommandDiskGraph != null) {
+      finishSkyWalkerResultTargets();
+    }
+    var request = options.getOptions(BuildRequestOptions.class);
+    if (request == null) {
+      return false;
+    }
+    if (!request.getSkyWalkerCommandDiskGraph()) {
+      if (request.getSkyWalkerCommandDiskGraphBudgetBytes()
+          != CommandDiskGraphSession.DEFAULT_BUDGET_BYTES) {
+        throw commandDiskGraphOptionsFailure(
+            "Command disk graph budget requires its activation flag");
+      }
+      return false;
+    }
+    var remote = options.getOptions(RemoteAnalysisCachingOptions.class);
+    if (!request.getSkyWalker()
+        || !commandName.equals("build")
+        || !tracksStateForIncrementality()
+        || request.getSkyWalkerPageActionValues()
+        || request.getSkyWalkerPageRunfilesValues()
+        || request.getSkyWalkerPagePackageValues()
+        || request.getSkyWalkerPublishNativeFilegroups()
+        || (remote != null && remote.getMode() != RemoteAnalysisCacheMode.OFF)) {
+      throw commandDiskGraphOptionsFailure(
+          "Command disk graph requires a SkyWalker build with incremental edges, remote analysis"
+              + " caching OFF, and all optional payload pagers OFF");
+    }
+    long bytes = request.getSkyWalkerCommandDiskGraphBudgetBytes();
+    if (bytes < CommandDiskGraphSession.MINIMUM_BUDGET_BYTES || bytes > (4L << 30)) {
+      throw commandDiskGraphOptionsFailure(
+          "Command disk graph declared budget must be between 67108864 and 4294967296 bytes");
+    }
+    nextCommandDiskGraphBudget = bytes;
+    return true;
+  }
+
+  private static AbruptExitException commandDiskGraphOptionsFailure(String message) {
+    return new AbruptExitException(
+        DetailedExitCode.of(
+            FailureDetail.newBuilder()
+                .setMessage(message)
+                .setBuildConfiguration(
+                    FailureDetails.BuildConfiguration.newBuilder()
+                        .setCode(Code.INVALID_BUILD_OPTIONS))
+                .build()));
+  }
+
+  /** Consumes the selector before construction; the exact candidate stays owned on any failure. */
+  @Nullable
+  protected final CommandDiskGraphSession createSelectedCommandDiskGraph() {
+    long bytes = nextCommandDiskGraphBudget;
+    nextCommandDiskGraphBudget = 0;
+    if (bytes == 0) {
+      return null;
+    }
+    checkState(skyWalkerCommandDiskGraph == null, "Previous command disk graph still owned");
+    var candidate =
+        new CommandDiskGraphSession(
+            java.nio.file.Path.of(
+                directories.getOutputBase().getRelative("skywalker").getPathString()),
+            bytes);
+    skyWalkerCommandDiskGraph = candidate;
+    try {
+      candidate.open();
+      return candidate;
+    } catch (IOException failure) {
+      // The final command cleanup (or the next command) retries this exact candidate. Never fall
+      // back to a heap graph after a partial installation or lose a failed cleanup owner.
+      throw new CommandDiskGraphOpenException(failure);
+    }
+  }
+
+  /** Crosses the evaluator factory's unchecked signature, then becomes a command error in sync. */
+  protected static final class CommandDiskGraphOpenException extends java.io.UncheckedIOException {
+    private CommandDiskGraphOpenException(IOException cause) {
+      super("Cannot open command-owned disk graph", cause);
+    }
+
+    final AbruptExitException asCommandFailure() {
+      return new AbruptExitException(
+          DetailedExitCode.of(
+              FailureDetail.newBuilder()
+                  .setMessage(getMessage())
+                  .setFilesystem(
+                      FailureDetails.Filesystem.newBuilder()
+                          .setCode(FailureDetails.Filesystem.Code.SERVER_FILE_WRITE_FAILURE))
+                  .build()),
+          getCause());
+    }
+  }
+
+  public final void reportSkyWalkerCommandDiskGraph(ExtendedEventHandler reporter) {
+    if (skyWalkerCommandDiskGraph != null) {
+      reporter.handle(
+          Event.info(
+              "SkyWalker command disk graph (opaque native ownership; transitive-native-heap HOLD;"
+                  + " no reopen): "
+                  + skyWalkerCommandDiskGraph.snapshot()));
+    }
+  }
+
+  public final boolean hasActiveSkyWalkerCommandDiskGraph() {
+    return skyWalkerCommandDiskGraph != null
+        && skyWalkerCommandDiskGraph.evaluatorClaimed()
+        && !skyWalkerCommandDiskGraph.evaluatorReleased();
+  }
+
+  @VisibleForTesting
+  @Nullable
+  public final CommandDiskGraphSession getSkyWalkerCommandDiskGraphForTesting() {
+    return skyWalkerCommandDiskGraph;
+  }
+
+  @VisibleForTesting
+  @Nullable
+  public final CommandDiskGraphSession.Snapshot getLastCommandDiskGraphSnapshotForTesting() {
+    return lastCommandDiskGraphSnapshot;
+  }
+
   @Nullable private volatile NativeConfiguredTargetPublisher skyWalkerNativePublisher;
   private volatile boolean skyWalkerNativePublicationActive;
   @Nullable private SqliteCompletionStore skyWalkerNativePublisherStore;
@@ -1417,6 +1548,22 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         throw new IllegalStateException(
             "Could not retire finite native filegroup publisher", failure);
       }
+    }
+    CommandDiskGraphSession graphSession = skyWalkerCommandDiskGraph;
+    if (graphSession != null) {
+      nextCommandDiskGraphBudget = 0;
+      if (graphSession.evaluatorClaimed() && !graphSession.evaluatorReleased()) {
+        // The one-shot selector is detached before reset/init. An early reset may already have
+        // released this evaluator, while final native aliases remained pinned by the command.
+        resetEvaluator();
+      }
+      try {
+        graphSession.finishCommand();
+      } catch (IOException failure) {
+        throw new IllegalStateException("Could not retire command-owned disk graph", failure);
+      }
+      lastCommandDiskGraphSnapshot = graphSession.snapshot();
+      skyWalkerCommandDiskGraph = null;
     }
   }
 

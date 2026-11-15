@@ -11,6 +11,22 @@ filegroup(
 )
 
 java_library(
+    name = "command_disk_graph",
+    srcs = [
+        "BoundedOpaqueGraphCodec.java",
+        "CommandDiskGraphSession.java",
+    ],
+    deps = [
+        ":byte_budget",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//third_party/java/jsr305_annotations",
+    ],
+)
+
+java_library(
     name = "native_runfiles_identity_adapter",
     srcs = ["NativeRunfilesIdentityAdapter.java"],
     deps = [

@@ -5,6 +5,38 @@ package(
     default_visibility = ["//src:__subpackages__"],
 )
 
+java_test(
+    name = "BoundedOpaqueGraphCodecTest",
+    srcs = ["BoundedOpaqueGraphCodecTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:command_disk_graph",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/guava:testing",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "CommandDiskGraphSessionTest",
+    srcs = ["CommandDiskGraphSessionTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skywalker:command_disk_graph",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
+        "//src/test/java/com/google/devtools/build/skyframe:disk_graph_session_test_access",
+        "//third_party/java/guava:collect",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
+
 # Expected-gap diagnostic: the codec alone does not preserve native live aliases.
 # Run explicitly and retain its counterexamples; do not count it as milestone validation.
 java_test(

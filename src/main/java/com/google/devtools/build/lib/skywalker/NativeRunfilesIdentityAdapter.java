@@ -145,7 +145,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   private static final long CONTROL_BYTES = 4096;
   // At most 256 structural edges, 256 path characters, 64 prefix characters and 16
   // segments: the codec's conservative path-work formula is below 32 MiB. The remainder
-  // admits finite maps, partition walks, native wrappers and digest work for 16 files.
+  // admits finite maps, partition walks, native wrappers and digest work for 16 files. Publication
+  // matching uses at most 32 KiB of that remainder: an identity table for <=256 weak slots (at most
+  // 1024 reference cells), <=64 primitive IDs and scalar work counters. It has no retained owner.
   private static final long REBUILD_BYTES = 40L << 20;
   private static final long CODEC_WORK_BYTES = 64L << 20;
   private static final Class<?> PROXY_CLASS =
@@ -219,6 +221,20 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   static TraversalStats inspectGraphForTesting(ActionExecutionValue value) throws IOException {
     return Graph.capture(value, new TraversalWork()).work.snapshot();
   }
+
+  /** Scalars only; the exact publication matcher never exposes its temporary native identities. */
+  record PublicationMatchStats(
+      int slotsExamined, int indexedIdentities, int nodeLookups, int matches) {}
+
+  PublicationMatchStats inspectPublicationMatchesForTesting(ActionExecutionValue value)
+      throws IOException {
+    Graph graph = Graph.capture(value, new TraversalWork());
+    synchronized (this) {
+      return matchPublicationPartitions(graph).stats();
+    }
+  }
+
+  private record PublicationMatch(long[] ids, PublicationMatchStats stats) {}
 
   /** Operation-private structural work, covered by the existing fixed working-set admission. */
   private static final class TraversalWork {
@@ -516,20 +532,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                 !page.descriptor().owner().equals(owner),
                 "Runfiles identity owner already published");
           }
-          var ids = new long[graph.nodes.size()];
+          // The helper releases its index before admission/reservations and their failure cleanup.
+          // Only primitive IDs cross this frame; unrelated weak aliases are never retained by it.
+          long[] ids = matchPublicationPartitions(graph).ids();
           int missing = 0;
           for (int i = 0; i < ids.length; i++) {
-            Node node = graph.nodes.get(i);
-            for (Slot slot : slots.values()) {
-              if (slot.get() == node.value) {
-                require(
-                    slot.partition.kind() == node.kind
-                        && slot.partition.nativeClass().equals(node.value.getClass().getName()),
-                    "Native identity changed partition kind");
-                ids[i] = slot.partition.id();
-                break;
-              }
-            }
             if (ids[i] == 0) {
               ids[i] = Math.incrementExact(nextPartition);
               nextPartition = ids[i];
@@ -591,6 +598,42 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
     } finally {
       finish(attempt);
+    }
+  }
+
+  /** Caller holds the authority monitor; neither IDs nor registry ownership change here. */
+  private PublicationMatch matchPublicationPartitions(Graph graph) throws IOException {
+    var index = new IdentityHashMap<Object, Slot>(maximumPartitions);
+    try {
+      int examined = 0;
+      for (Slot slot : slots.values()) {
+        examined++;
+        Object live = slot.get();
+        if (live != null) {
+          // Preserve the old scan's first representative, including its subsequent kind check.
+          index.putIfAbsent(live, slot);
+        }
+      }
+      var ids = new long[graph.nodes.size()];
+      int matches = 0;
+      for (int i = 0; i < ids.length; i++) {
+        Node node = graph.nodes.get(i);
+        Slot slot = index.get(node.value);
+        if (slot != null) {
+          require(
+              slot.partition.kind() == node.kind
+                  && slot.partition.nativeClass().equals(node.value.getClass().getName()),
+              "Native identity changed partition kind");
+          ids[i] = slot.partition.id();
+          matches++;
+        }
+      }
+      return new PublicationMatch(
+          ids, new PublicationMatchStats(examined, index.size(), ids.length, matches));
+    } finally {
+      // Even exceptional matching cannot keep unrelated aliases alive through outer cleanup,
+      // whose budget notifications may execute callbacks. There is no persistent strong index.
+      index.clear();
     }
   }
 
@@ -1469,10 +1512,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       require(
           expected.size() <= MAX_MAPPING_ENTRIES && live.size() == expected.size(),
           "Runfiles live mapping differs from authenticated semantic contents");
+      // Native Runfiles.getRunfilesInputs returns a natural TreeMap. Its ordered entries and the
+      // already validated live TreeMap can be compared once each, including native null values.
+      var expectedEntries = expected.entrySet().iterator();
       for (Map.Entry<?, ?> entry : live.entrySet()) {
         var path = (PathFragment) entry.getKey();
+        var expectedEntry = expectedEntries.next();
         require(
-            expected.containsKey(path) && expected.get(path) == entry.getValue(),
+            expectedEntry.getKey().compareTo(path) == 0
+                && expectedEntry.getValue() == entry.getValue(),
             "Runfiles live mapping differs from canonical artifact identities");
       }
     }

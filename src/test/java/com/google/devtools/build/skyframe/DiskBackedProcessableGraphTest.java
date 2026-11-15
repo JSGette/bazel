@@ -46,6 +46,8 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -55,6 +57,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2521,6 +2524,180 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     assertThat(values.owners).isEmpty();
     assertThat(values.discards.get()).isEqualTo(64);
     disk.close();
+  }
+
+  @Test
+  public void failedOpenRetainsExactConnectionThroughRepeatedCloseFailureWithoutCertifyingClean()
+      throws Exception {
+    Path failedPath = temporaryFolder.getRoot().toPath().resolve("failed-open.sqlite");
+    try (var connection = new FailedOpenConnection(2, true, false)) {
+      var owner =
+          assertThrows(
+              DiskBackedProcessableGraph.OpenFailure.class,
+              () -> openWithConnection(failedPath, new TestCodec(), connection));
+      assertThat(owner.getCause()).isSameInstanceAs(connection.initializationFailure);
+      assertThat(owner.getSuppressed()).asList().containsExactly(connection.firstCloseFailure);
+      assertThat(connection.closeAttempts).isEqualTo(1);
+      assertThat(connection.opened.isClosed()).isFalse();
+
+      IOException retry = assertThrows(IOException.class, owner::close);
+      assertThat(retry).hasCauseThat().isSameInstanceAs(connection.laterCloseFailure);
+      assertThat(owner.getCause()).isSameInstanceAs(connection.initializationFailure);
+      assertThat(owner.getSuppressed()).asList().containsExactly(connection.firstCloseFailure);
+      assertThat(connection.closeAttempts).isEqualTo(2);
+      assertThat(connection.opened.isClosed()).isFalse();
+
+      owner.close();
+      assertThat(connection.closeAttempts).isEqualTo(3);
+      assertThat(connection.opened.isClosed()).isTrue();
+      owner.close();
+      assertThat(connection.closeAttempts).isEqualTo(3);
+      assertThat(connection.operationsAfterCleanup).isEqualTo(0);
+      // Initialization committed its dirty ownership marker before the injected failure. A retry
+      // must not certify this database or rerun initialization merely to make it reopenable.
+      IOException reopen =
+          assertThrows(
+              IOException.class,
+              () -> new DiskBackedProcessableGraph(failedPath, new TestCodec(), LIMITS));
+      assertThat(reopen).hasCauseThat().hasMessageThat().contains("Unclean");
+    }
+  }
+
+  @Test
+  public void schemaOpenFailurePreservesOriginalIOExceptionUntilFailedConnectionRetires()
+      throws Exception {
+    disk.close();
+    var wrongCodec =
+        new TestCodec() {
+          @Override
+          public String formatId() {
+            return "wrong-initialization-codec";
+          }
+        };
+    try (var connection = new FailedOpenConnection(1, false, false)) {
+      var owner =
+          assertThrows(
+              DiskBackedProcessableGraph.OpenFailure.class,
+              () -> openWithConnection(path, wrongCodec, connection));
+      assertThat(owner).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(owner).hasCauseThat().hasMessageThat().contains("schema or codec identity");
+      assertThat(owner.getSuppressed()).asList().containsExactly(connection.firstCloseFailure);
+      assertThat(connection.opened.isClosed()).isFalse();
+      owner.close();
+      owner.close();
+      assertThat(connection.closeAttempts).isEqualTo(2);
+      assertThat(connection.operationsAfterCleanup).isEqualTo(0);
+      assertThat(connection.opened.isClosed()).isTrue();
+    }
+    // Rejection occurred before changing the original clean snapshot. Cleanup may release that
+    // transaction, but must not change its schema/identity or invalidate its existing clean state.
+    reopen();
+    assertThat(disk.snapshot().recordsRead()).isEqualTo(0);
+  }
+
+  @Test
+  public void successfullyClosedOpenFailureKeepsOrdinaryIOExceptionWithoutRetryOwner()
+      throws Exception {
+    Path failedPath = temporaryFolder.getRoot().toPath().resolve("closed-open-failure.sqlite");
+    try (var connection = new FailedOpenConnection(0, true, false)) {
+      IOException failure =
+          assertThrows(
+              IOException.class, () -> openWithConnection(failedPath, new TestCodec(), connection));
+      assertThat(failure).isNotInstanceOf(DiskBackedProcessableGraph.OpenFailure.class);
+      assertThat(failure.getCause()).isSameInstanceAs(connection.initializationFailure);
+      assertThat(failure.getSuppressed()).isEmpty();
+      assertThat(connection.closeAttempts).isEqualTo(1);
+      assertThat(connection.opened.isClosed()).isTrue();
+    }
+  }
+
+  @Test
+  public void ambiguousCloseFailureRetainsOwnerUntilExactConnectionCloseReturnsSuccessfully()
+      throws Exception {
+    Path failedPath = temporaryFolder.getRoot().toPath().resolve("ambiguous-open-close.sqlite");
+    try (var connection = new FailedOpenConnection(1, true, true)) {
+      var owner =
+          assertThrows(
+              DiskBackedProcessableGraph.OpenFailure.class,
+              () -> openWithConnection(failedPath, new TestCodec(), connection));
+      // A driver can throw after releasing its physical resource. Do not infer successful cleanup
+      // from that ambiguity or issue an isClosed probe: the same owner must retry close explicitly.
+      assertThat(connection.opened.isClosed()).isTrue();
+      assertThat(connection.closeAttempts).isEqualTo(1);
+      owner.close();
+      owner.close();
+      assertThat(connection.closeAttempts).isEqualTo(2);
+      assertThat(connection.operationsAfterCleanup).isEqualTo(0);
+      assertThat(owner.getCause()).isSameInstanceAs(connection.initializationFailure);
+    }
+  }
+
+  private static DiskBackedProcessableGraph openWithConnection(
+      Path path, TestCodec codec, FailedOpenConnection connection) throws IOException {
+    return new DiskBackedProcessableGraph(
+        path, codec, LIMITS, new GrowthLimits(64, 16, 16, 16, 16, 4096), null, connection::open);
+  }
+
+  /** Real SQLite initialization, with faults confined to one connection's ownership boundary. */
+  private static final class FailedOpenConnection implements AutoCloseable {
+    final SQLException initializationFailure = new SQLException("injected after dirty open commit");
+    final SQLException firstCloseFailure = new SQLException("injected initial close failure");
+    final SQLException laterCloseFailure = new SQLException("injected retry close failure");
+    final int failedCloses;
+    final boolean failAfterCommit;
+    final boolean closeBeforeThrowing;
+    Connection opened;
+    int closeAttempts;
+    int operationsAfterCleanup;
+
+    FailedOpenConnection(int failedCloses, boolean failAfterCommit, boolean closeBeforeThrowing) {
+      this.failedCloses = failedCloses;
+      this.failAfterCommit = failAfterCommit;
+      this.closeBeforeThrowing = closeBeforeThrowing;
+    }
+
+    Connection open(Path path) throws SQLException {
+      opened = DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
+      return (Connection)
+          Proxy.newProxyInstance(
+              Connection.class.getClassLoader(),
+              new Class<?>[] {Connection.class},
+              (proxy, method, arguments) -> {
+                if (method.getName().equals("close")) {
+                  closeAttempts++;
+                  if (closeAttempts <= failedCloses) {
+                    if (closeBeforeThrowing) {
+                      opened.close();
+                    }
+                    throw closeAttempts == 1 ? firstCloseFailure : laterCloseFailure;
+                  }
+                  opened.close();
+                  return null;
+                }
+                if (closeAttempts != 0) {
+                  operationsAfterCleanup++;
+                  throw new AssertionError(
+                      "Failed-open cleanup must only close: " + method.getName());
+                }
+                if (failAfterCommit
+                    && method.getName().equals("setAutoCommit")
+                    && Boolean.TRUE.equals(arguments[0])) {
+                  throw initializationFailure;
+                }
+                try {
+                  return method.invoke(opened, arguments);
+                } catch (InvocationTargetException failure) {
+                  throw failure.getCause();
+                }
+              });
+    }
+
+    @Override
+    public void close() throws SQLException {
+      if (opened != null) {
+        opened.close();
+      }
+    }
   }
 
   @Test

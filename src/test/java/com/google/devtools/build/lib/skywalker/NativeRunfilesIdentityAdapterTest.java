@@ -38,7 +38,9 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.SortedMap;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -49,6 +51,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.After;
 import org.junit.Before;
@@ -452,6 +455,204 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         .isSameInstanceAs(second.producer().getRunfilesTree());
     assertThat(rich(reload(a)).getMetadata()).isSameInstanceAs(rich(first.value()).getMetadata());
     assertThat(rich(reload(b)).getMetadata()).isSameInstanceAs(rich(second.value()).getMetadata());
+  }
+
+  @Test
+  public void publicationIndexVisitsSlotsAndNodesOnceWithoutCoalescingEqualNativeObjects()
+      throws Exception {
+    var shared = sharedArtifacts();
+    var retained = new ArrayList<Produced>();
+    var encoded = new ArrayList<Page>();
+    var knownIds = new HashSet<Long>();
+    for (int i = 0; i < 10; i++) {
+      var produced = produce("indexed-" + i, shared);
+      retained.add(produced);
+      var page = encode(produced);
+      encoded.add(page);
+      descriptor(page).partitions().forEach(partition -> knownIds.add(partition.id()));
+    }
+    int slots = adapter.snapshot().livePartitions();
+    assertThat(slots).isGreaterThan(64);
+    assertThat(slots).isEqualTo(knownIds.size());
+    var first = retained.getFirst();
+    var originalDescriptor = descriptor(encoded.getFirst());
+    var same = adapter.inspectPublicationMatchesForTesting(first.value());
+    assertThat(same.slotsExamined()).isEqualTo(slots);
+    assertThat(same.indexedIdentities()).isEqualTo(slots);
+    assertThat(same.nodeLookups()).isEqualTo(originalDescriptor.partitions().size());
+    assertThat(same.matches()).isEqualTo(same.nodeLookups());
+    var repeated = descriptor(encode(first));
+    assertThat(repeated.partitions()).isEqualTo(originalDescriptor.partitions());
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(slots);
+
+    var equalButDistinct = produce("indexed-0", shared);
+    assertThat(rich(equalButDistinct.value())).isEqualTo(rich(first.value()));
+    assertThat(rich(equalButDistinct.value())).isNotSameInstanceAs(rich(first.value()));
+    var mixed = adapter.inspectPublicationMatchesForTesting(equalButDistinct.value());
+    assertThat(mixed.slotsExamined()).isEqualTo(slots);
+    assertThat(mixed.indexedIdentities()).isEqualTo(slots);
+    assertThat(mixed.matches()).isGreaterThan(0);
+    assertThat(mixed.matches()).isLessThan(mixed.nodeLookups());
+    var distinct = descriptor(encode(equalButDistinct));
+    assertThat(mixed.nodeLookups()).isEqualTo(distinct.partitions().size());
+    assertThat(distinct.partitions().stream().filter(p -> knownIds.contains(p.id())).count())
+        .isEqualTo(mixed.matches());
+    assertThat(partition(distinct, Kind.TREE)).isNotEqualTo(partition(repeated, Kind.TREE));
+    assertThat(partition(distinct, Kind.RICH)).isNotEqualTo(partition(repeated, Kind.RICH));
+    assertThat(partition(distinct, Kind.PROXY)).isNotEqualTo(partition(repeated, Kind.PROXY));
+    // Inspection neither consumes IDs nor installs hidden identities.
+    long lastKnownId = knownIds.stream().mapToLong(Long::longValue).max().orElseThrow();
+    assertThat(
+            distinct.partitions().stream()
+                .filter(p -> !knownIds.contains(p.id()))
+                .mapToLong(Partition::id)
+                .min()
+                .orElseThrow())
+        .isEqualTo(lastKnownId + 1);
+    Reference.reachabilityFence(retained);
+    Reference.reachabilityFence(equalButDistinct);
+  }
+
+  private record RetainedOrphan(Orphan weak, AtomicReference<Produced> owner) {}
+
+  private RetainedOrphan retainedOrphan(String name) throws Exception {
+    var produced = produce(name, sharedArtifacts());
+    return new RetainedOrphan(
+        new Orphan(
+            encode(produced),
+            new WeakReference<>(produced.value()),
+            new WeakReference<>(rich(produced.value())),
+            new WeakReference<>(produced.producer().getRunfilesTree()),
+            new WeakReference<>(rich(produced.value()).getMetadata())),
+        new AtomicReference<>(produced));
+  }
+
+  @Test(timeout = 60000)
+  public void publicationIndexReleasesUnrelatedAliasesBeforeWorkspaceRefundCallbacks()
+      throws Exception {
+    var unrelated = retainedOrphan("indexed-unrelated");
+    var produced = produce("indexed-callback", sharedArtifacts());
+    var callbacks = new AtomicInteger();
+    var callbackFailure = new AtomicReference<Throwable>();
+    adapter.setBeforePublishCommitForTesting(
+        () -> {
+          assertThat(unrelated.owner().get()).isNotNull();
+          // Notification fires when publication closes its workspace, before publish returns. The
+          // unrelated original stays live while matching runs, then only this callback releases it.
+          budget
+              .whenAvailable(budget.snapshot().limitBytes())
+              .addListener(
+                  () -> {
+                    try {
+                      unrelated.owner().set(null);
+                      awaitCollection(unrelated.weak());
+                      adapter.collect();
+                      callbacks.incrementAndGet();
+                    } catch (Throwable failure) {
+                      callbackFailure.set(failure);
+                    }
+                  },
+                  Runnable::run);
+        });
+    var page = encode(produced);
+    adapter.setBeforePublishCommitForTesting(() -> {});
+    assertThat(callbackFailure.get()).isNull();
+    assertThat(callbacks.get()).isEqualTo(1);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(adapter.snapshot().pages()).isEqualTo(2);
+    assertThat(rich(reload(page))).isSameInstanceAs(rich(produced.value()));
+    // The page remains authenticated after all of its original envelope/tree/proxy aliases die.
+    assertThat(reload(unrelated.weak().page())).isNotNull();
+    Reference.reachabilityFence(produced);
+  }
+
+  private static ActionExecutionValue cachedMappingValue(
+      ActionExecutionValue original, Runfiles runfiles, boolean emptyInputs) {
+    var data = ((RunfilesTreeImpl) rich(original).getRunfilesTree()).serializationData();
+    var tree =
+        RunfilesTreeImpl.fromSerializationData(
+            new RunfilesTreeImpl.SerializationData(
+                data.execPath(), runfiles, null, null, false, true, data.runfileSymlinksMode()));
+    var rich =
+        emptyInputs
+            ? new RunfilesArtifactValue(
+                tree,
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of())
+            : rich(original).withOverriddenRunfilesTree(tree);
+    return ActionExecutionValue.create(
+        original.getAllFileValues(),
+        ImmutableMap.of(),
+        rich,
+        NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+  }
+
+  @Test
+  public void orderedMappingValidationPreservesNativeNullAndRejectsSameSizePathChange()
+      throws Exception {
+    var produced = produce("ordered-null", sharedArtifacts());
+    var empty =
+        Runfiles.fromSerializationData(
+            new Runfiles.SerializationData(
+                "workspace",
+                NestedSetBuilder.emptySet(Order.COMPILE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                Runfiles.ConflictPolicy.WARN,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER)));
+    var value = cachedMappingValue(produced.value(), empty, true);
+    var tree = (RunfilesTreeImpl) rich(value).getRunfilesTree();
+    var mapping = tree.getMapping();
+    var placeholder = PathFragment.create("workspace/.runfile");
+    assertThat(mapping).containsExactly(placeholder, null);
+    var page = encodeValue(produced.key(), value);
+    assertThat(rich(reload(page)).getRunfilesTree().getMapping()).isSameInstanceAs(mapping);
+    long used = budget.snapshot().usedBytes();
+    mapping.put(placeholder, rich(produced.value()).serializationData().files().getFirst());
+    assertThrows(IOException.class, () -> reload(page));
+    mapping.put(placeholder, null);
+    assertThat(rich(reload(page)).getRunfilesTree().getMapping()).isSameInstanceAs(mapping);
+    mapping.remove(placeholder);
+    mapping.put(PathFragment.create("workspace/.different"), null);
+    assertThat(mapping).hasSize(1);
+    assertThrows(IOException.class, () -> reload(page));
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(value);
+    Reference.reachabilityFence(mapping);
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test
+  public void orderedMappingValidationRejectsEqualButNoncanonicalArtifact() throws Exception {
+    var produced = produce("ordered-artifact", sharedArtifacts());
+    var runfiles =
+        ((RunfilesTreeImpl) rich(produced.value()).getRunfilesTree())
+            .serializationData()
+            .runfiles();
+    var value = cachedMappingValue(produced.value(), runfiles, false);
+    var mapping = rich(value).getRunfilesTree().getMapping();
+    var page = encodeValue(produced.key(), value);
+    var first = mapping.entrySet().iterator().next();
+    Artifact canonical = first.getValue();
+    var equal =
+        new SourceArtifact(canonical.getRoot(), canonical.getExecPath(), ArtifactOwner.NULL_OWNER);
+    assertThat(equal).isEqualTo(canonical);
+    assertThat(equal).isNotSameInstanceAs(canonical);
+    long used = budget.snapshot().usedBytes();
+    first.setValue(equal);
+    assertThrows(IOException.class, () -> reload(page));
+    first.setValue(canonical);
+    assertThat(rich(reload(page)).getRunfilesTree().getMapping()).isSameInstanceAs(mapping);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(value);
+    Reference.reachabilityFence(mapping);
+    Reference.reachabilityFence(produced);
   }
 
   @Test
@@ -1121,6 +1322,11 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
 
   @Test
   public void closeKeepsOwnershipUntilCancelledPublicationRetires() throws Exception {
+    var prior = produce("publish-close-prior", sharedArtifacts());
+    encode(prior);
+    assertThat(adapter.snapshot().pages()).isEqualTo(1);
+    int priorPartitions = adapter.snapshot().livePartitions();
+    long priorBytes = budget.snapshot().usedBytes();
     var produced = produce("publish-close", sharedArtifacts());
     var reached = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -1133,17 +1339,32 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
     try {
       var future = executor.submit(() -> encode(produced));
       await(reached);
-      assertThrows(IOException.class, adapter::close);
-      assertThat(adapter.snapshot().pages()).isEqualTo(0);
+      long pendingBytes = budget.snapshot().usedBytes();
+      assertThat(assertThrows(IOException.class, adapter::close))
+          .hasMessageThat()
+          .contains("operations still retiring");
+      // Failed close cancels the publication but retains every existing owner until that attempt
+      // settles. No new page has committed, and none of the prior page's charges can be refunded.
+      assertThat(adapter.snapshot().closed()).isTrue();
+      assertThat(adapter.snapshot().pages()).isEqualTo(1);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(priorPartitions);
       assertThat(adapter.snapshot().attempts()).isEqualTo(1);
-      assertThat(budget.snapshot().usedBytes()).isGreaterThan(0);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(pendingBytes);
       release.countDown();
       assertRestoreFailed(future);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+      assertThat(adapter.snapshot().pages()).isEqualTo(1);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(priorPartitions);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(priorBytes);
       adapter.close();
+      assertThat(adapter.snapshot().pages()).isEqualTo(0);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
       assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
     } finally {
       release.countDown();
       shutdown(executor);
     }
+    Reference.reachabilityFence(prior);
+    Reference.reachabilityFence(produced);
   }
 }

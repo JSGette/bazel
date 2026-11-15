@@ -265,6 +265,11 @@ public class BuildTool {
       env.throwPendingException();
 
       initializeOutputFilter(request);
+      if (request.getBuildOptions().getSkyWalkerCommandDiskGraph()) {
+        Preconditions.checkState(
+            env.getSkyframeExecutor().hasActiveSkyWalkerCommandDiskGraph(),
+            "Command disk graph must be installed before sync and precomputed injection");
+      }
       env.getSkyframeExecutor().suspendSkyWalkerActionValuePaging();
       env.getSkyframeExecutor().suspendSkyWalkerPackageValuePaging();
 
@@ -577,6 +582,9 @@ public class BuildTool {
       catastrophe = true;
       throw e;
     } finally {
+      if (!catastrophe && request.getBuildOptions().getSkyWalkerCommandDiskGraph()) {
+        env.getSkyframeExecutor().reportSkyWalkerCommandDiskGraph(env.getReporter());
+      }
       if (!catastrophe && request.getBuildOptions().getSkyWalkerGraphInventory()) {
         try {
           if (interrupted || Thread.currentThread().isInterrupted()) {
