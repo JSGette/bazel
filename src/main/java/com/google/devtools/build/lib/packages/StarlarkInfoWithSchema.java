@@ -78,6 +78,11 @@ public abstract sealed class StarlarkInfoWithSchema extends StarlarkInfo {
   }
 
   @Override
+  public final int getFieldCountForSerialization() {
+    return provider.getFields().size();
+  }
+
+  @Override
   public StarlarkType getStarlarkType(StarlarkSemantics semantics) {
     return provider;
   }

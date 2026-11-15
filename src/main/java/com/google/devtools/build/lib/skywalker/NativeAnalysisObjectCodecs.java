@@ -117,13 +117,29 @@ final class NativeAnalysisObjectCodecs {
       SerializationLimits limits,
       boolean snapshotValues)
       throws SerializationException {
+    return operation(
+        registry, fileSystem, limits, snapshotValues, ImmutableClassToInstanceMap.of());
+  }
+
+  /** Dependencies are borrowed for this one operation, never installed in the codec registry. */
+  static Operation operation(
+      ObjectCodecRegistry registry,
+      FileSystem fileSystem,
+      SerializationLimits limits,
+      boolean snapshotValues,
+      ImmutableClassToInstanceMap<Object> extraDependencies)
+      throws SerializationException {
     Admission admission = limits.newAdmission();
     admission.reserveObjects(2);
     admission.reserveBytes(96);
+    if (!extraDependencies.isEmpty()) {
+      admission.reserveCollection(extraDependencies.size(), 32, 64);
+    }
     DagState state = new DagState(admission, Math.min(MAX_DAG_DEPTH, limits.maxDepth()));
     RawOptionValueState rawValues = null;
     var dependencies =
         ImmutableClassToInstanceMap.builder()
+            .putAll(extraDependencies)
             .put(FileSystem.class, fileSystem)
             .put(DagState.class, state);
     if (snapshotValues) {

@@ -14,7 +14,6 @@
 
 package com.google.devtools.build.lib.packages;
 
-
 import java.util.Map;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Compactable;
@@ -39,6 +38,34 @@ public abstract class StarlarkInfo extends StructImpl implements HasBinary, Comp
   public static StarlarkInfo create(Provider provider, Map<String, Object> values) {
     return StarlarkInfoNoSchema.createSchemaless(provider, values);
   }
+
+  /**
+   * Reconstructs serialized fields with an already resolved native definition, without executing
+   * its initializer. Callers admit the field tables before calling this method. Schema values stay
+   * wrapped (notably depsets), so this does not borrow another definition's optimization metadata.
+   */
+  public static StarlarkInfo createFromSerialization(
+      StarlarkProvider provider, Map<String, Object> values) {
+    if (!provider.isExported()) {
+      throw new IllegalArgumentException("Serialization requires an exported provider");
+    }
+    var fields = provider.getFields();
+    if (fields == null) {
+      return create(provider, values);
+    }
+    Object[] table = new Object[fields.size()];
+    for (var entry : values.entrySet()) {
+      Integer position = fields.get(entry.getKey());
+      if (position == null) {
+        throw new IllegalArgumentException("Serialized field is outside provider schema");
+      }
+      table[position] = net.starlark.java.eval.Starlark.checkValid(entry.getValue());
+    }
+    return StarlarkInfoWithSchema.create(provider, table);
+  }
+
+  /** Field-table upper bound, obtained without allocating a field-name collection. */
+  public abstract int getFieldCountForSerialization();
 
   StarlarkInfo() {}
 

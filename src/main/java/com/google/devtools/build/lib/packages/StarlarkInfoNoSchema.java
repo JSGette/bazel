@@ -59,6 +59,11 @@ public class StarlarkInfoNoSchema extends StarlarkInfo {
     return provider;
   }
 
+  @Override
+  public final int getFieldCountForSerialization() {
+    return table.length / 2;
+  }
+
   private StarlarkType getStructType(StarlarkSemantics semantics) {
     int n = table.length / 2;
     ImmutableMap.Builder<String, StarlarkType> fieldTypes = ImmutableMap.builderWithExpectedSize(n);

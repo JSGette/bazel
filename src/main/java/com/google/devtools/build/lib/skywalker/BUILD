@@ -331,6 +331,26 @@ java_library(
 )
 
 java_library(
+    name = "native_starlark_info_codec",
+    srcs = ["NativeStarlarkInfoCodec.java"],
+    deps = [
+        ":native_analysis_object_codecs",
+        ":native_build_options_codec",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/analysis/config:fragment_options",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/lib/packages:provider",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:bzl_load_value",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/net/starlark/java/eval",
+        "//third_party/java/guava:collect",
+        "//third_party/java/protobuf",
+    ],
+)
+
+java_library(
     name = "native_analysis_object_codecs",
     srcs = ["NativeAnalysisObjectCodecs.java"],
     deps = [
