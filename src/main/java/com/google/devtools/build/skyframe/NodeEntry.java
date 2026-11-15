@@ -34,6 +34,18 @@ import javax.annotation.Nullable;
 public interface NodeEntry {
 
   /**
+   * Non-null identity of this actual node incarnation, compared only by reference identity.
+   *
+   * <p>Decorators must forward their delegate's stable token. A removed/recreated node must have a
+   * different token even for the same key or version. This pure query must not load metadata or a
+   * value, allocate a replacement token, or expose an ephemeral decoded delegate. The token does
+   * not identify an evaluation generation; continuation owners separately fence reset and rewind.
+   */
+  default Object getNodeIdentity() {
+    return this;
+  }
+
+  /**
    * Return code for {@link #addReverseDepAndCheckIfDone} and {@link
    * #checkIfDoneForDirtyReverseDep}.
    */

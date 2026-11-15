@@ -15,8 +15,10 @@ package com.google.devtools.build.skyframe;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
@@ -529,7 +531,13 @@ public final class SkyValueReferenceTest {
   }
 
   @Test
-  public void coldScopedCompletedResultPreservesEventsAndRunsProducerOnce() throws Exception {
+  public void coldScopedCompletedResultPreservesEventsAndRunsProducerOnce(
+      @TestParameter boolean notifying) throws Exception {
+    if (notifying) {
+      graph =
+          NotifyingHelper.makeNotifyingTransformer((key, type, order, context) -> {})
+              .transform(graph);
+    }
     SkyKey producer = key("producer");
     var reference = new ScopedReference(new StringValue("scoped result"));
     var calls = new AtomicInteger();
@@ -573,6 +581,13 @@ public final class SkyValueReferenceTest {
       assertThat(calls.get()).isEqualTo(1);
       assertThat(events.getPosts()).isEmpty();
       assertThat(reference.delegate.publications()).isEqualTo(0);
+      NodeEntry first = graph.get(null, QueryableGraph.Reason.OTHER, producer);
+      NodeEntry second = graph.get(null, QueryableGraph.Reason.OTHER, producer);
+      if (notifying) {
+        assertThat(second).isNotSameInstanceAs(first);
+      }
+      assertThat(first.getNodeIdentity()).isNotNull();
+      assertThat(second.getNodeIdentity()).isSameInstanceAs(first.getNodeIdentity());
       // The completed environment is mandatory state, independent of optional compute caches.
       evaluator.stateCache.invalidateAll();
     } finally {
@@ -586,6 +601,108 @@ public final class SkyValueReferenceTest {
     assertThat(reference.delegate.readers()).isEqualTo(0);
     assertThat(reference.opened.get()).isGreaterThan(0);
     assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
+  }
+
+  @Test
+  public void coldCompletedResultRejectsReplacementNodeWithSameKey() throws Exception {
+    SkyKey producer = key("replaced producer");
+    var reference = new ScopedReference(new StringValue("stale result"));
+    var calls = new AtomicInteger();
+    var events = new StoredEventHandler();
+    var completedReadInstalled = new CountDownLatch(1);
+    tester
+        .getOrCreate(producer)
+        .setBuilder(
+            (unused, env) -> {
+              calls.incrementAndGet();
+              env.getListener().post(new ResultPost("stale event"));
+              return reference;
+            });
+    var evaluator =
+        evaluator(
+            false,
+            GraphInconsistencyReceiver.THROWING,
+            new EvaluationProgressReceiver() {
+              @Override
+              public void stateEnding(SkyKey key, NodeState state) {
+                if (key.equals(producer) && state == NodeState.COMMIT) {
+                  completedReadInstalled.countDown();
+                }
+              }
+            },
+            events);
+    var failure = new AtomicReference<RuntimeException>();
+    TestThread reader =
+        new TestThread(
+            () -> {
+              failure.set(
+                  assertThrows(
+                      RuntimeException.class, () -> evaluator.eval(ImmutableList.of(producer))));
+            });
+    reader.start();
+    NodeEntry replacement;
+    try {
+      reference.delegate.awaitRequest();
+      assertThat(completedReadInstalled.await(30, TimeUnit.SECONDS)).isTrue();
+      NodeEntry original = graph.get(null, QueryableGraph.Reason.OTHER, producer);
+      var owner = evaluator.evaluatorContext.existingValueLeases(producer);
+      assertThat(owner).isNotNull();
+      assertThat(owner.completedValueRead()).isNotNull();
+      // Recreate the actual graph node while deliberately retaining the old pending owner. A key
+      // comparison would accept this stale result, whereas node-incarnation identity must reject
+      // it.
+      graph.remove(producer);
+      replacement =
+          graph
+              .createIfAbsentBatch(null, QueryableGraph.Reason.OTHER, ImmutableList.of(producer))
+              .get(producer);
+      assertThat(((InMemoryNodeEntry) replacement).getKey())
+          .isEqualTo(((InMemoryNodeEntry) original).getKey());
+      assertThat(replacement.getNodeIdentity()).isNotSameInstanceAs(original.getNodeIdentity());
+      assertThat(replacement.addReverseDepAndCheckIfDone(null))
+          .isEqualTo(NodeEntry.DependencyState.NEEDS_SCHEDULING);
+      replacement.markRebuilding();
+      assertThat(replacement.isReadyToEvaluate()).isTrue();
+      assertThat(evaluator.evaluatorContext.existingValueLeases(producer)).isSameInstanceAs(owner);
+    } finally {
+      reference.delegate.restore();
+      reader.joinAndAssertState(30_000);
+    }
+    assertThat(Throwables.getRootCause(failure.get()))
+        .hasMessageThat()
+        .contains("Completed result entry changed");
+    assertThat(replacement.isDone()).isFalse();
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(reference.delegate.publications()).isEqualTo(0);
+    assertThat(events.getPosts()).isEmpty();
+    assertThat(reference.delegate.readers()).isEqualTo(0);
+    assertThat(reference.closed.get()).isEqualTo(reference.opened.get());
+  }
+
+  @Test
+  public void completedReadRejectsNullNodeIdentityBeforeInstallingReadinessListener() {
+    var listeners = new AtomicInteger();
+    var ready =
+        new ForwardingListenableFuture.SimpleForwardingListenableFuture<Void>(
+            SettableFuture.<Void>create()) {
+          @Override
+          public void addListener(Runnable listener, java.util.concurrent.Executor executor) {
+            listeners.incrementAndGet();
+            super.addListener(listener, executor);
+          }
+        };
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () ->
+                    new ParallelEvaluatorContext.PendingCompletedValueRead(
+                        mock(SkyFunctionEnvironment.class),
+                        mock(NodeEntry.class),
+                        new ScopedReference(new StringValue("invalid identity")),
+                        ready)))
+        .hasMessageThat()
+        .contains("Null node incarnation identity");
+    assertThat(listeners.get()).isEqualTo(0);
   }
 
   @Test
@@ -843,12 +960,14 @@ public final class SkyValueReferenceTest {
           }
         };
     var entry = mock(NodeEntry.class);
+    when(entry.getNodeIdentity()).thenReturn(new Object());
     var pending =
         new ParallelEvaluatorContext.PendingCompletedValueRead(
             mock(SkyFunctionEnvironment.class),
             entry,
             new ScopedReference(new StringValue("abandoned")),
             uncancellable);
+    clearInvocations(entry);
     oldOwner.setCompletedValueRead(pending);
     ready.addListener(
         () -> context.signalValuePublication(producer, entry, oldOwner),
@@ -881,10 +1000,12 @@ public final class SkyValueReferenceTest {
             return super.cancel(interrupt);
           }
         };
+    var entry = mock(NodeEntry.class);
+    when(entry.getNodeIdentity()).thenReturn(new Object());
     var pending =
         new ParallelEvaluatorContext.PendingCompletedValueRead(
             mock(SkyFunctionEnvironment.class),
-            mock(NodeEntry.class),
+            entry,
             new ScopedReference(new StringValue("cancelled")),
             failsOnce);
     owner.setCompletedValueRead(pending);

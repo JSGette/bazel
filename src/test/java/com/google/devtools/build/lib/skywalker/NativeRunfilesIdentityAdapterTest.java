@@ -21,7 +21,12 @@ import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionNamespace;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionPublicationOwner;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Descriptor;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.GraphIdentityNamespace;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.GraphPublicationOwner;
+import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.IdentityNamespace;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Kind;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Partition;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
@@ -352,7 +357,7 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
 
   private static Descriptor altered(
       Descriptor d,
-      GraphNamespace namespace,
+      IdentityNamespace namespace,
       String codec,
       Digest candidate,
       ImmutableList<Partition> partitions) {
@@ -365,6 +370,66 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         d.certificate(),
         d.encodedBytes(),
         partitions);
+  }
+
+  @Test
+  public void graphGenerationZeroRemainsRejected() throws Exception {
+    var produced = produce("zero-generation", sharedArtifacts());
+    long before = budget.snapshot().usedBytes();
+    assertThrows(
+        IOException.class,
+        () ->
+            adapter.publish(
+                new GraphOwner(NAMESPACE.ownerEpoch(), 1, 0), produced.key(), produced.value()));
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+  }
+
+  @Test
+  public void actionOwnerIsDistinctAndWorkspaceMustBelongToAccountedRoot() throws Exception {
+    var produced = produce("typed-action", sharedArtifacts());
+    var root = new ByteBudget(192L << 20);
+    try (var retained = root.tryAcquire(2L << 20)) {
+      var namespace = new ActionNamespace(UUID.randomUUID(), UUID.randomUUID());
+      try (var action =
+          new NativeRunfilesIdentityAdapter(
+              codec(), namespace, retained.subBudget(2L << 20), 256, 16, 4 << 20)) {
+        var owner =
+            new ActionPublicationOwner(namespace.ownerEpoch(), 1, new Digest("ab".repeat(32)));
+        assertThrows(
+            IOException.class,
+            () ->
+                action.publish(
+                    owner,
+                    produced.key(),
+                    produced.value(),
+                    new ByteBudget(action.operationBytes())));
+        try (var work = root.tryAcquire(action.operationBytes())) {
+          var workspace = work.subBudget(action.operationBytes());
+          var published = action.publish(owner, produced.key(), produced.value(), workspace);
+          assertThat(published.descriptor().owner()).isEqualTo(owner);
+          assertThat(published.descriptor().namespace()).isEqualTo(namespace);
+          try (var attempt = action.newAttempt()) {
+            assertThat(
+                    assertThrows(
+                        IOException.class,
+                        () ->
+                            action.restore(
+                                new GraphPublicationOwner(
+                                    new GraphOwner(namespace.ownerEpoch(), 1, 1)),
+                                produced.key(),
+                                published.descriptor(),
+                                published.bytes(),
+                                attempt,
+                                workspace)))
+                .hasMessageThat()
+                .contains("binding mismatch");
+          }
+          action.retire(published.descriptor());
+        }
+      }
+    }
+    assertThat(root.snapshot().usedBytes()).isEqualTo(0);
   }
 
   @Test
@@ -392,7 +457,8 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         ImmutableList.of(
             altered(
                 d,
-                new GraphNamespace(UUID.randomUUID(), UUID.randomUUID()),
+                new GraphIdentityNamespace(
+                    new GraphNamespace(UUID.randomUUID(), UUID.randomUUID())),
                 d.codec(),
                 d.candidate(),
                 d.partitions()),

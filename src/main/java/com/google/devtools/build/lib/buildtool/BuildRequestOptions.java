@@ -607,6 +607,34 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerPageActionValues();
 
   @Option(
+      name = "experimental_skywalker_page_runfiles_values",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Page finite native runfiles results through a bounded identity authority. Requires"
+              + " SkyWalker action paging and an explicit paging budget of at least 192 MiB."
+              + " Selected unsupported or over-capacity publications fail; larger trees stay"
+              + " native. Supports the ordinary native graph only, with no whole-tree or heap-bound"
+              + " claim.")
+  public abstract boolean getSkyWalkerPageRunfilesValues();
+
+  @Option(
+      name = "experimental_skywalker_paging_budget_bytes",
+      defaultValue = "8388608",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Shared declared paging buffer, runfiles workspace and identity-authority budget."
+              + " Default is 8 MiB; finite runfiles paging requires explicitly selecting at least"
+              + " 201326592 bytes. This does not measure native graph or decoded heap. The budget"
+              + " cannot change while existing pager references belong to a live evaluator; the"
+              + " default preserves such an existing larger root until it retires.")
+  public abstract long getSkyWalkerPagingBudgetBytes();
+
+  @Option(
       name = "experimental_skywalker_action_payload_target_bytes",
       defaultValue = "9223372036854775807",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

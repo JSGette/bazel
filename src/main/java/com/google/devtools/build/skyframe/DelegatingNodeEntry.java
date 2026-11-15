@@ -24,6 +24,11 @@ public abstract class DelegatingNodeEntry implements NodeEntry {
   protected abstract NodeEntry getDelegate();
 
   @Override
+  public Object getNodeIdentity() {
+    return getDelegate().getNodeIdentity();
+  }
+
+  @Override
   @Nullable
   public SkyValue getValue() throws InterruptedException {
     return getDelegate().getValue();

@@ -16,6 +16,7 @@ import com.google.devtools.build.lib.actions.Artifact.FilesetArtifact;
 import com.google.devtools.build.lib.actions.Artifact.RunfilesArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
@@ -48,11 +49,13 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.CountDownLatch;
@@ -119,6 +122,14 @@ public final class NativeRunfilesValueCodecTest {
   private DerivedArtifact generated(String path, ActionLookupData owner) {
     var artifact =
         DerivedArtifact.create(
+            outputRoot, outputRoot.getExecPath().getRelative(path), owner.getActionLookupKey());
+    artifact.setGeneratingActionKey(owner);
+    return artifact;
+  }
+
+  private UnresolvedSymlinkArtifact unresolved(String path, ActionLookupData owner) {
+    var artifact =
+        UnresolvedSymlinkArtifact.create(
             outputRoot, outputRoot.getExecPath().getRelative(path), owner.getActionLookupKey());
     artifact.setGeneratingActionKey(owner);
     return artifact;
@@ -681,7 +692,7 @@ public final class NativeRunfilesValueCodecTest {
   @Test
   public void resolvedPathsAndMetadataFramingRemainBoundedAndStrict() throws Exception {
     var codec = codec();
-    assertThat(codec.formatId()).startsWith("strict-native-runfiles-prerequisite-v2:");
+    assertThat(codec.formatId()).startsWith("strict-native-runfiles-prerequisite-v3:");
     for (String path : ImmutableList.of("/" + "x".repeat(1025), "/a".repeat(65))) {
       var original =
           singleFileValue(
@@ -700,7 +711,7 @@ public final class NativeRunfilesValueCodecTest {
     assertThat(bytes[digestAt - 1]).isEqualTo((byte) digest.length);
     assertThat(bytes[digestAt - 2]).isEqualTo((byte) 1);
     byte[] invalidTag = bytes.clone();
-    invalidTag[digestAt - 2] = 2;
+    invalidTag[digestAt - 2] = 3;
     byte[] longDigest = bytes.clone();
     longDigest[digestAt - 1] = 65;
     byte[] relativePath = bytes.clone();
@@ -718,6 +729,196 @@ public final class NativeRunfilesValueCodecTest {
       assertThrows(SerializationException.class, () -> codec.read(key, malformed));
     }
     assertThat(codec.read(key, bytes)).isNotNull();
+  }
+
+  @Test
+  public void unresolvedInputsRestoreAfterDeletionOrReplacementWithoutFilesystemReads()
+      throws Exception {
+    var owner = foreignKey("symlinks", "unresolved", 3);
+    for (boolean replaced : ImmutableList.of(false, true)) {
+      var first = unresolved("link-" + replaced + "-a", owner);
+      var second = unresolved("link-" + replaced + "-b", owner);
+      FileArtifactValue metadata;
+      String target = replaced ? "/absolute/missing/target" : "../missing/caf\u00e9";
+      fileSystem.allowFixtureIo = true;
+      try {
+        first.getPath().getParentDirectory().createDirectoryAndParents();
+        first.getPath().createSymbolicLink(PathFragment.create(target));
+        second.getPath().createSymbolicLink(PathFragment.create(target));
+        metadata = FileArtifactValue.createForUnresolvedSymlink(first);
+      } finally {
+        fileSystem.allowFixtureIo = false;
+      }
+      var tree =
+          tree(
+              new Runfiles.Builder("workspace").addArtifact(first).addArtifact(second).build(),
+              null,
+              false,
+              false,
+              RunfileSymlinksMode.CREATE);
+      var original =
+          value(tree, ImmutableList.of(first, second), ImmutableList.of(metadata, metadata));
+      var codec = codec();
+      byte[] bytes = encode(codec, original);
+      fileSystem.allowFixtureIo = true;
+      try {
+        first.getPath().delete();
+        second.getPath().delete();
+        if (replaced) {
+          first.getPath().createSymbolicLink(PathFragment.create("../different-now"));
+          second.getPath().createSymbolicLink(PathFragment.create("../different-now"));
+        }
+      } finally {
+        fileSystem.allowFixtureIo = false;
+      }
+
+      var restored = rich(codec.read(key, bytes));
+      var data = restored.serializationData();
+      for (Artifact input : data.files()) {
+        assertThat(input.getClass()).isEqualTo(UnresolvedSymlinkArtifact.class);
+        assertThat(input.isSymlink()).isTrue();
+        assertThat(((DerivedArtifact) input).getGeneratingActionKey()).isEqualTo(owner);
+      }
+      var actual = data.fileValues().getFirst();
+      assertThat(actual).isSameInstanceAs(data.fileValues().get(1));
+      assertThat(actual).isNotSameInstanceAs(metadata);
+      assertThat(actual.getClass()).isEqualTo(metadata.getClass());
+      assertThat(actual).isEqualTo(metadata);
+      assertThat(actual.hashCode()).isEqualTo(metadata.hashCode());
+      assertThat(actual.getType()).isEqualTo(FileStateType.SYMLINK);
+      assertThat(actual.getSize()).isEqualTo(0);
+      assertThat(actual.getUnresolvedSymlinkTarget()).isEqualTo(target);
+      assertThat(actual.getDigest()).isEqualTo(metadata.getDigest());
+      // Independent native-format golden: SHA256 of Latin-1 target, with the first byte xor 0xff.
+      assertThat(HexFormat.of().formatHex(actual.getDigest()))
+          .isEqualTo(
+              replaced
+                  ? "a61fc9e317d5844fc1e2eb466c2a2b996b57a4d0cd51f61354d3aa5e330e297c"
+                  : "9984f49daaa4c80b20669813604864c08e514d4c8d5bbb12b35b64c6618d2d2f");
+      assertThat(restored.getMetadata()).isEqualTo(rich(original).getMetadata());
+      assertThat(restored.getRunfilesTree().getMapping().values())
+          .containsAtLeastElementsIn(data.files());
+    }
+  }
+
+  @Test
+  public void unresolvedNativeFactoryAndCodecRejectUnboundedNoncanonicalTargets() throws Exception {
+    var hash = fileSystem.getDigestFunction().getHashFunction();
+    for (String target : ImmutableList.of(".", "a\0b", "a//b", "a/../b")) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> FileArtifactValue.createForUnresolvedSymlinkForSerialization(target, hash));
+    }
+    var input = unresolved("bounded-link", key);
+    // Native readlink returns normalized PathFragment text, including empty text for '.'.
+    var empty = FileArtifactValue.createForUnresolvedSymlinkForSerialization("", hash);
+    var restoredEmpty =
+        rich(codec().read(key, encode(codec(), unresolvedValue(input, empty))))
+            .serializationData()
+            .fileValues()
+            .getFirst();
+    assertThat(restoredEmpty.getUnresolvedSymlinkTarget()).isEmpty();
+    assertThat(HexFormat.of().formatHex(restoredEmpty.getDigest()))
+        .isEqualTo("1cb0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    for (String target : ImmutableList.of("x".repeat(1025), "a/".repeat(64) + "z")) {
+      var metadata = FileArtifactValue.createForUnresolvedSymlinkForSerialization(target, hash);
+      assertThrows(
+          SerializationException.class, () -> encode(codec(), unresolvedValue(input, metadata)));
+    }
+  }
+
+  @Test
+  public void unresolvedInputKindsAndNativeDigestMustAgree() throws Exception {
+    var input = unresolved("checked-link", key);
+    var metadata =
+        FileArtifactValue.createForUnresolvedSymlinkForSerialization(
+            "../target", fileSystem.getDigestFunction().getHashFunction());
+    assertThrows(
+        SerializationException.class, () -> encode(codec(), unresolvedValue(input, metadata(0))));
+    assertThrows(SerializationException.class, () -> encode(codec(), singleFileValue(metadata)));
+    var fake = new UnresolvedLookingMetadata(metadata);
+    assertThrows(SerializationException.class, () -> encode(codec(), unresolvedValue(input, fake)));
+    // Native digest arrays are exposed to callers. Do not authenticate a modified producer value.
+    metadata.getDigest()[0] ^= 1;
+    assertThrows(
+        SerializationException.class, () -> encode(codec(), unresolvedValue(input, metadata)));
+  }
+
+  @Test
+  public void unresolvedWireRejectsNoncanonicalTargetsAndPriorFormat() throws Exception {
+    String target = "unique-unresolved/target";
+    var input = unresolved("wire-link", key);
+    var metadata =
+        FileArtifactValue.createForUnresolvedSymlinkForSerialization(
+            target, fileSystem.getDigestFunction().getHashFunction());
+    var codec = codec();
+    byte[] bytes = encode(codec, unresolvedValue(input, metadata));
+    int at = uniqueOffset(bytes, target.getBytes(StandardCharsets.UTF_8));
+    byte[] nul = bytes.clone();
+    nul[at] = 0;
+    byte[] noncanonical = bytes.clone();
+    noncanonical[at + target.indexOf('/') - 1] = '/';
+    byte[] prior = bytes.clone();
+    prior[4] = 2;
+    byte[] badArtifact = bytes.clone();
+    int artifactAt =
+        uniqueOffset(bytes, input.getExecPathString().getBytes(StandardCharsets.UTF_8));
+    badArtifact[artifactAt] = '/';
+    for (byte[] malformed :
+        ImmutableList.of(nul, noncanonical, prior, badArtifact, Arrays.copyOf(bytes, at + 3))) {
+      assertThrows(SerializationException.class, () -> codec.read(key, malformed));
+    }
+    assertThat(codec.read(key, bytes)).isNotNull();
+  }
+
+  private ActionExecutionValue unresolvedValue(Artifact input, FileArtifactValue metadata) {
+    return value(
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(input).build(),
+            null,
+            false,
+            false,
+            RunfileSymlinksMode.CREATE),
+        ImmutableList.of(input),
+        ImmutableList.of(metadata));
+  }
+
+  private static final class UnresolvedLookingMetadata extends FileArtifactValue {
+    private final FileArtifactValue delegate;
+
+    UnresolvedLookingMetadata(FileArtifactValue delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public FileStateType getType() {
+      return FileStateType.SYMLINK;
+    }
+
+    @Override
+    public byte[] getDigest() {
+      return delegate.getDigest();
+    }
+
+    @Override
+    public String getUnresolvedSymlinkTarget() {
+      return delegate.getUnresolvedSymlinkTarget();
+    }
+
+    @Override
+    public long getSize() {
+      return 0;
+    }
+
+    @Override
+    public long getModifiedTime() {
+      throw new AssertionError("Unexpected mtime read");
+    }
+
+    @Override
+    public boolean wasModifiedSinceDigest(com.google.devtools.build.lib.vfs.Path path) {
+      throw new AssertionError("Unexpected filesystem read");
+    }
   }
 
   private static int uniqueOffset(byte[] bytes, byte[] pattern) {
@@ -985,27 +1186,42 @@ public final class NativeRunfilesValueCodecTest {
 
   /** The test data is path-only; any accidental filesystem hydration fails immediately. */
   private static final class NoIoFileSystem extends InMemoryFileSystem {
+    private volatile boolean allowFixtureIo;
+
     private NoIoFileSystem() {
       super(DigestHashFunction.SHA256);
     }
 
     @Override
-    public FileStatus stat(PathFragment path, boolean followSymlinks) {
+    public FileStatus stat(PathFragment path, boolean followSymlinks) throws IOException {
+      if (allowFixtureIo) {
+        return super.stat(path, followSymlinks);
+      }
       throw new AssertionError("Unexpected stat during native runfiles serialization");
     }
 
     @Override
-    public InputStream getInputStream(PathFragment path) {
+    public InputStream getInputStream(PathFragment path) throws IOException {
+      if (allowFixtureIo) {
+        return super.getInputStream(path);
+      }
       throw new AssertionError("Unexpected file read during native runfiles serialization");
     }
 
     @Override
-    public PathFragment readSymbolicLink(PathFragment path) {
+    public PathFragment readSymbolicLink(PathFragment path) throws IOException {
+      if (allowFixtureIo) {
+        return super.readSymbolicLink(path);
+      }
       throw new AssertionError("Unexpected readlink during native runfiles serialization");
     }
 
     @Override
-    public byte[] getxattr(PathFragment path, String name, boolean followSymlinks) {
+    public byte[] getxattr(PathFragment path, String name, boolean followSymlinks)
+        throws IOException {
+      if (allowFixtureIo) {
+        return super.getxattr(path, name, followSymlinks);
+      }
       throw new AssertionError("Unexpected metadata read during native runfiles serialization");
     }
   }

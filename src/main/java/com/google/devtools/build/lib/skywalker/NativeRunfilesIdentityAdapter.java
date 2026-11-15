@@ -42,7 +42,7 @@ import java.util.UUID;
 import javax.annotation.Nullable;
 
 /**
- * Standalone finite raw-alias prerequisite. No pager, evaluator, persistent store or CLI hookup.
+ * Finite raw-alias authority, shared by standalone fixtures and the opt-in action pager.
  *
  * <p>An authenticated in-process descriptor binds strict codec bytes and their original identity
  * partition. Canonical representatives are weak: live native aliases remain authoritative without
@@ -50,21 +50,22 @@ import javax.annotation.Nullable;
  * bounded weak-wrapper pattern in DiskBackedProcessableGraph. Different but equal native objects
  * receive different partition IDs. Collected representatives refund their own descriptor charge; an
  * authenticated later restore may re-admit that exact ID. IDs are never reused for another
- * partition. Native graph namespace/generation provenance is supplied by the caller, not invented
- * or recovered by this component.
+ * partition. Typed graph or action-publication provenance is supplied by the caller, not invented
+ * or recovered by this component. Action owners cannot impersonate graph node incarnations.
  *
  * <p>The finite identity domain is tree, Runfiles, nonempty nested-set wrapper/backing array,
  * SymlinkEntry, artifact, regular file metadata, rich wrapper and its computed metadata proxy. It
  * excludes arbitrary aliases of immutable lists, roots, options and paths. Original semantic fields
- * must remain immutable throughout their graph generation, and callers must exclude concurrent
- * native mutation during publication and restoration. The one admitted native field with a public
- * mutator, Runfiles conflict policy, is checked against the authenticated decoded state before
- * reuse and before commit; detected changes reject restoration. Derived artifact keys have already
- * passed native one-shot assignment; native regular metadata forbids callers from modifying its
- * digest. An admitted page strongly owns only its fixed-size mapping-cache cell, whose map stays
- * weak and whose fields have no native graph backrefs. Live mappings are checked against native
- * semantics and canonical artifact identities. Trees require an already materialized artifact
- * union. No whole-tree reclamation is claimed: analysis/actions may retain the original closure.
+ * must remain immutable throughout their publication generation, and callers must exclude
+ * concurrent native mutation during publication and restoration. The one admitted native field with
+ * a public mutator, Runfiles conflict policy, is checked against the authenticated decoded state
+ * before reuse and before commit; detected changes reject restoration. Derived artifact keys have
+ * already passed native one-shot assignment; native regular metadata forbids callers from modifying
+ * its digest. An admitted page strongly owns only its fixed-size mapping-cache cell, whose map
+ * stays weak and whose fields have no native graph backrefs. Live mappings are checked against
+ * native semantics and canonical artifact identities. Trees require an already materialized
+ * artifact union. No whole-tree reclamation is claimed: analysis/actions may retain the original
+ * closure.
  *
  * <p>Charges are declared structural bounds, not measured heap. Caller-owned encoded byte arrays,
  * returned native values and pre-existing native aliases are outside this component's retained byte
@@ -73,6 +74,63 @@ import javax.annotation.Nullable;
  * or strong native-graph caches. The bounded page-owned cache cells contain only weak map refs.
  */
 public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
+  /** Provenance domains are distinct: an action publication is not a graph node incarnation. */
+  public sealed interface IdentityNamespace permits GraphIdentityNamespace, ActionNamespace {
+    UUID ownerEpoch();
+
+    UUID identity();
+  }
+
+  public record GraphIdentityNamespace(GraphNamespace graph) implements IdentityNamespace {
+    public GraphIdentityNamespace {
+      Objects.requireNonNull(graph);
+    }
+
+    @Override
+    public UUID ownerEpoch() {
+      return graph.ownerEpoch();
+    }
+
+    @Override
+    public UUID identity() {
+      return graph.graphDatabaseId();
+    }
+  }
+
+  public record ActionNamespace(UUID ownerEpoch, UUID identity) implements IdentityNamespace {
+    public ActionNamespace {
+      Objects.requireNonNull(ownerEpoch);
+      Objects.requireNonNull(identity);
+    }
+  }
+
+  public sealed interface PublicationOwner permits GraphPublicationOwner, ActionPublicationOwner {
+    UUID runtimeEpoch();
+  }
+
+  public record GraphPublicationOwner(GraphOwner graph) implements PublicationOwner {
+    public GraphPublicationOwner {
+      Objects.requireNonNull(graph);
+    }
+
+    @Override
+    public UUID runtimeEpoch() {
+      return graph.runtimeEpoch();
+    }
+  }
+
+  /** An exact pager registration, bound to its native key; no graph generation is fabricated. */
+  public record ActionPublicationOwner(UUID runtimeEpoch, long generation, Digest nativeKey)
+      implements PublicationOwner {
+    public ActionPublicationOwner {
+      Objects.requireNonNull(runtimeEpoch);
+      Objects.requireNonNull(nativeKey);
+      if (generation <= 0) {
+        throw new IllegalArgumentException("Invalid action publication generation");
+      }
+    }
+  }
+
   private static final int MAX_NODES = 64;
   private static final int MAX_EDGES = 256;
   private static final int MAX_FILES = 16;
@@ -115,8 +173,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   public record Descriptor(
-      GraphNamespace namespace,
-      GraphOwner owner,
+      IdentityNamespace namespace,
+      PublicationOwner owner,
       long pageId,
       String codec,
       Digest candidate,
@@ -147,7 +205,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   private final NativeRunfilesValueCodec codec;
   private final UUID authority = UUID.randomUUID();
-  private final GraphNamespace namespace;
+  private final IdentityNamespace namespace;
   private final ByteBudget budget;
   private final int maximumPartitions;
   private final int maximumPages;
@@ -214,6 +272,23 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       int maximumPages,
       int maximumRecordBytes)
       throws IOException {
+    this(
+        codec,
+        new GraphIdentityNamespace(namespace),
+        budget,
+        maximumPartitions,
+        maximumPages,
+        maximumRecordBytes);
+  }
+
+  public NativeRunfilesIdentityAdapter(
+      NativeRunfilesValueCodec codec,
+      IdentityNamespace namespace,
+      ByteBudget budget,
+      int maximumPartitions,
+      int maximumPages,
+      int maximumRecordBytes)
+      throws IOException {
     this.codec = Objects.requireNonNull(codec);
     this.namespace = Objects.requireNonNull(namespace);
     this.budget = Objects.requireNonNull(budget);
@@ -233,9 +308,13 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   private ByteBudget.Lease reserve(long bytes) throws IOException {
+    return reserve(budget, bytes);
+  }
+
+  private static ByteBudget.Lease reserve(ByteBudget admission, long bytes) throws IOException {
     ByteBudget.Lease result;
     try {
-      result = budget.tryAcquire(bytes);
+      result = admission.tryAcquire(bytes);
     } catch (IllegalArgumentException insufficientDomain) {
       throw new IOException("Runfiles identity reservation exceeds budget", insufficientDomain);
     }
@@ -245,7 +324,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     return result;
   }
 
-  private long operationBytes() {
+  long operationBytes() {
     // One decoded codec closure plus one reconstruction workspace. Unpublished temporaries from
     // a losing iteration are reclaimable before its retry; admitted canonical lower partitions
     // have separate slot charges, and native callers own any map aliases they acquire.
@@ -312,13 +391,34 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   public Published publish(GraphOwner owner, ActionLookupData key, ActionExecutionValue original)
       throws IOException {
+    return publish(new GraphPublicationOwner(owner), key, original, budget);
+  }
+
+  public Published publish(
+      PublicationOwner owner, ActionLookupData key, ActionExecutionValue original)
+      throws IOException {
+    return publish(owner, key, original, budget);
+  }
+
+  /** Workspace must borrow an already admitted root lease shared with the retained budget. */
+  Published publish(
+      PublicationOwner owner,
+      ActionLookupData key,
+      ActionExecutionValue original,
+      ByteBudget workspace)
+      throws IOException {
     Objects.requireNonNull(owner);
     require(
-        owner.runtimeEpoch().equals(namespace.ownerEpoch()) && owner.valueGeneration() > 0,
+        owner.runtimeEpoch().equals(namespace.ownerEpoch())
+            && (owner instanceof GraphPublicationOwner)
+                == (namespace instanceof GraphIdentityNamespace)
+            && (!(owner instanceof GraphPublicationOwner graph)
+                || graph.graph().valueGeneration() > 0),
         "Wrong runfiles identity owner namespace/generation");
+    require(budget.sharesRoot(workspace), "Runfiles workspace is outside the accounted root");
     var attempt = newAttempt();
     begin(attempt);
-    try (var work = reserve(operationBytes())) {
+    try (var work = reserve(workspace, operationBytes())) {
       collect();
       var output = new BoundedOutput();
       try {
@@ -484,6 +584,12 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   public ActionExecutionValue restore(
       GraphOwner expectedOwner, ActionLookupData key, Descriptor descriptor, byte[] encoded)
       throws IOException {
+    return restore(new GraphPublicationOwner(expectedOwner), key, descriptor, encoded);
+  }
+
+  public ActionExecutionValue restore(
+      PublicationOwner expectedOwner, ActionLookupData key, Descriptor descriptor, byte[] encoded)
+      throws IOException {
     try (var attempt = newAttempt()) {
       return restore(expectedOwner, key, descriptor, encoded, attempt);
     }
@@ -496,8 +602,31 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       byte[] encoded,
       RestoreAttempt attempt)
       throws IOException {
+    return restore(
+        new GraphPublicationOwner(expectedOwner), key, descriptor, encoded, attempt, budget);
+  }
+
+  public ActionExecutionValue restore(
+      PublicationOwner expectedOwner,
+      ActionLookupData key,
+      Descriptor descriptor,
+      byte[] encoded,
+      RestoreAttempt attempt)
+      throws IOException {
+    return restore(expectedOwner, key, descriptor, encoded, attempt, budget);
+  }
+
+  ActionExecutionValue restore(
+      PublicationOwner expectedOwner,
+      ActionLookupData key,
+      Descriptor descriptor,
+      byte[] encoded,
+      RestoreAttempt attempt,
+      ByteBudget workspace)
+      throws IOException {
+    require(budget.sharesRoot(workspace), "Runfiles workspace is outside the accounted root");
     begin(attempt);
-    try (var work = reserve(operationBytes())) {
+    try (var work = reserve(workspace, operationBytes())) {
       synchronized (this) {
         checkRestore(expectedOwner, descriptor, attempt);
       }
@@ -593,7 +722,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   private boolean admitCanonical(
-      GraphOwner owner,
+      PublicationOwner owner,
       Descriptor descriptor,
       RestoreAttempt attempt,
       Object[] observed,
@@ -655,7 +784,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     return kind != Kind.TREE && kind != Kind.RICH;
   }
 
-  private Page checkRestore(GraphOwner expectedOwner, Descriptor descriptor, RestoreAttempt attempt)
+  private Page checkRestore(
+      PublicationOwner expectedOwner, Descriptor descriptor, RestoreAttempt attempt)
       throws IOException {
     require(
         !closed && !attempt.cancelled && !Thread.currentThread().isInterrupted(),
@@ -744,7 +874,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   private Digest certificate(
-      GraphOwner owner,
+      PublicationOwner owner,
       long pageId,
       Digest candidate,
       int bytes,
@@ -752,13 +882,23 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       throws IOException {
     var buffer = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(buffer)) {
-      out.writeUTF("runfiles-identity-prerequisite-v3");
+      out.writeUTF("runfiles-identity-publication-v4");
       out.writeUTF(authority.toString());
       out.writeUTF(namespace.ownerEpoch().toString());
-      out.writeUTF(namespace.graphDatabaseId().toString());
+      out.writeUTF(namespace.identity().toString());
       out.writeUTF(owner.runtimeEpoch().toString());
-      out.writeLong(owner.nodeIncarnation());
-      out.writeLong(owner.valueGeneration());
+      switch (owner) {
+        case GraphPublicationOwner graph -> {
+          out.writeByte(0);
+          out.writeLong(graph.graph().nodeIncarnation());
+          out.writeLong(graph.graph().valueGeneration());
+        }
+        case ActionPublicationOwner action -> {
+          out.writeByte(1);
+          out.writeLong(action.generation());
+          out.writeUTF(action.nativeKey().hex());
+        }
+      }
       out.writeLong(pageId);
       out.writeUTF(codec.formatId());
       out.writeUTF(candidate.hex());

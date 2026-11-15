@@ -1448,6 +1448,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
                     };
                   }
                   return switch (method.getName()) {
+                    // The weak canonical proxy is this incarnation's token. Never route this
+                    // query through invoke(), which can materialize a temporary NativeEntry.
+                    case "getNodeIdentity" -> proxy;
                     case "getKey" -> key;
                     case "keepsEdges", "retainsReverseDepsAfterDone" -> true;
                     case "getValue", "getValueMaybeWithMetadata", "toValue" ->

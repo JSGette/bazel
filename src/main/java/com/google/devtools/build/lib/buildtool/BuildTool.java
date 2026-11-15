@@ -274,6 +274,21 @@ public class BuildTool {
             "--experimental_skywalker_page_action_values requires --experimental_skywalker");
       }
       long actionPayloadTarget = request.getBuildOptions().getSkyWalkerActionPayloadTargetBytes();
+      long pagingBudget = request.getBuildOptions().getSkyWalkerPagingBudgetBytes();
+      boolean runfilesPaging = request.getBuildOptions().getSkyWalkerPageRunfilesValues();
+      if (pagingBudget < (8L << 20)
+          || (pagingBudget != (8L << 20) && !request.getBuildOptions().getSkyWalker())) {
+        throw new OptionsParsingException(
+            "SkyWalker paging budget must be at least 8388608 bytes"
+                + " and a nondefault budget requires --experimental_skywalker");
+      }
+      if (runfilesPaging
+          && (!request.getBuildOptions().getSkyWalkerPageActionValues()
+              || pagingBudget < (192L << 20))) {
+        throw new OptionsParsingException(
+            "Finite runfiles paging requires action-value paging and"
+                + " at least 201326592 explicitly configured accounted working-set bytes");
+      }
       if (actionPayloadTarget < 0
           || (actionPayloadTarget != Long.MAX_VALUE
               && !request.getBuildOptions().getSkyWalkerPageActionValues())) {
@@ -368,6 +383,7 @@ public class BuildTool {
                   skyWalkerTestCommand);
           env.getSkyframeExecutor().setSkyWalkerRequest(skyWalkerRequest);
           try {
+            env.getSkyframeExecutor().configureSkyWalkerPagingBudget(pagingBudget);
             env.getSkyframeExecutor()
                 .configureSkyWalkerNativeFilegroupPublishing(
                     request.getBuildOptions().getSkyWalkerPublishNativeFilegroups(),
@@ -376,7 +392,8 @@ public class BuildTool {
                 .configureSkyWalkerActionValuePaging(
                     request.getBuildOptions().getSkyWalkerPageActionValues(),
                     env.getCommandId().toString(),
-                    actionPayloadTarget);
+                    actionPayloadTarget,
+                    runfilesPaging);
             env.getSkyframeExecutor()
                 .configureSkyWalkerPackageValuePaging(
                     request.getBuildOptions().getSkyWalkerPagePackageValues(),

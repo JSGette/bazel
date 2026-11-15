@@ -7,6 +7,8 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
+import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
+import com.google.devtools.build.lib.analysis.config.FragmentOptions;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Candidate;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.CandidateKey;
@@ -40,7 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
 /**
- * Payload paging for completed local-file actions in an authoritative live native graph.
+ * Payload paging for completed supported actions in an authoritative live native graph.
  *
  * <p>The graph keeps its keys, versions, edges, and invalidation state. Durable records bind an
  * immutable typed payload to this runtime generation; they are not independently reusable build
@@ -61,7 +63,10 @@ import javax.annotation.Nullable;
  * operation. This covers the fixed encoder, its returned copy and the store's staged copy, or the
  * store read buffer and decoder copy. Publication borrows its staging allowance from that admitted
  * reservation. It does not measure native graph memory, codec memo tables, decoded objects,
- * JDBC/native caches, executor queues, or caller-retained values.
+ * JDBC/native caches, executor queues, or caller-retained values. The separately enabled finite
+ * runfiles strategy additionally reserves its declared codec/reconstruction workspace from this
+ * same root, plus a fixed retained authority allowance. Its original result stays private until
+ * admission and durable publication succeed; live native producer aliases remain caller-owned.
  */
 public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final Cleaner CLEANER = Cleaner.create();
@@ -69,6 +74,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final int MAX_NATIVE_KEY_BYTES = 4096;
   private final Services services;
   private final String commandId;
+  private final FileSystem fileSystem;
   private final UUID runtimeEpoch = UUID.randomUUID();
   @Nullable private UUID graphDatabaseId;
   private final Map<ActionLookupData, Handle> current = new HashMap<>();
@@ -107,6 +113,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       throw new IllegalArgumentException("buffer budget cannot admit one action page operation");
     }
     this.commandId = commandId;
+    this.fileSystem = fileSystem;
     services =
         new Services(
             store,
@@ -122,12 +129,19 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   @Nullable
   public Handle register(ActionLookupData key, ActionExecutionValue value) {
     Handle handle;
+    IOException admissionFailure = null;
     synchronized (this) {
       if (services.closed) {
         throw new IllegalStateException("action pager is closed");
       }
       String reason = services.codec.unsupportedReason(key, value);
-      if (reason != null) {
+      boolean rich =
+          services.registerRunfiles
+              && value.getRichArtifactData() instanceof RunfilesArtifactValue runfiles
+              && runfiles.serializationData().files().size() <= 16
+              && runfiles.serializationData().trees().isEmpty()
+              && runfiles.serializationData().filesets().isEmpty();
+      if (reason != null && !rich) {
         services.unsupported.incrementAndGet();
         synchronized (services.unsupportedReasons) {
           services.unsupportedReasons.merge(reason, 1L, Long::sum);
@@ -138,14 +152,61 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       if (existing != null && existing.hasResidentIdentity(value)) {
         return existing;
       }
-      handle = new Handle(services, key, value, commandId, NEXT_GENERATION.incrementAndGet());
+      long generation = NEXT_GENERATION.updateAndGet(Math::incrementExact);
+      ActionRunfilesPaging.Ticket ticket = null;
+      if (rich) {
+        try {
+          ticket = java.util.Objects.requireNonNull(services.runfiles).admit(generation);
+        } catch (IOException failure) {
+          admissionFailure = failure;
+        }
+      }
+      handle = new Handle(services, key, value, commandId, generation, rich, ticket);
       current.put(key, handle);
       synchronized (services.handles) {
         services.handles.put(handle, Boolean.TRUE);
       }
     }
-    services.submit(handle, false);
+    if (admissionFailure != null) {
+      handle.failed(false, admissionFailure);
+    } else {
+      services.submit(handle, false);
+    }
     return handle;
+  }
+
+  /** Enabling requires explicit root capacity; disabling only stops new rich registrations. */
+  public synchronized void configureRunfilesPaging(
+      boolean enabled, Iterable<Class<? extends FragmentOptions>> optionClasses)
+      throws IOException {
+    if (services.closed) {
+      throw new IOException("Action pager is closed");
+    }
+    if (enabled && services.runfiles == null) {
+      services.runfiles =
+          new ActionRunfilesPaging(
+              fileSystem, optionClasses, commandId, runtimeEpoch, services.buffers);
+    }
+    services.registerRunfiles = enabled;
+  }
+
+  public synchronized boolean hasRunfilesAuthority() {
+    return services.runfiles != null;
+  }
+
+  /** A finite declared domain, not a measurement of native graph or decoded heap. */
+  @Nullable
+  public NativeRunfilesIdentityAdapter.Snapshot runfilesSnapshot() {
+    var runfiles = services.runfiles;
+    return runfiles == null ? null : runfiles.snapshot();
+  }
+
+  /** Must follow graph discard and executor drain; failure keeps the authority owned for retry. */
+  public void finishRetirement() throws IOException {
+    var runfiles = services.runfiles;
+    if (runfiles != null) {
+      runfiles.close();
+    }
   }
 
   /** Finds the current registration without triggering hydration. */
@@ -197,6 +258,10 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
    * deleted.
    */
   public ListenableFuture<GraphRecord> retainForGraph(Handle handle, GraphOwner owner) {
+    if (handle.rich) {
+      return Futures.immediateFailedFuture(
+          new IOException("Finite runfiles paging does not support disk-graph transport"));
+    }
     if (handle.services != services || !runtimeEpoch.equals(owner.runtimeEpoch())) {
       return Futures.immediateFailedFuture(new IOException("foreign action graph runtime"));
     }
@@ -522,6 +587,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     private final ActionLookupData key;
     private final long generation;
     private final CandidateKey candidateKey;
+    private final boolean rich;
+    @Nullable private final ActionRunfilesPaging.Ticket runfilesTicket;
     @Nullable private byte[] binding;
     @Nullable private Digest nativeKey;
     private final Retention retention;
@@ -545,14 +612,32 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         @Nullable ActionExecutionValue value,
         String commandId,
         long generation) {
+      this(services, key, value, commandId, generation, false, null);
+    }
+
+    private Handle(
+        Services services,
+        ActionLookupData key,
+        @Nullable ActionExecutionValue value,
+        String commandId,
+        long generation,
+        boolean rich,
+        @Nullable ActionRunfilesPaging.Ticket runfilesTicket) {
       this.services = services;
       this.key = key;
       this.generation = generation;
       this.resident = value;
+      this.rich = rich;
+      this.runfilesTicket = runfilesTicket;
       candidateKey =
-          new CandidateKey("action-page:" + generation, commandId, services.codec.identity());
+          new CandidateKey(
+              "action-page:" + generation,
+              commandId,
+              rich
+                  ? java.util.Objects.requireNonNull(services.runfiles).codecIdentity()
+                  : services.codec.identity());
       pressureReference = new WeakReference<>(this, services.collectedHandles);
-      retention = new Retention(services, pressureReference);
+      retention = new Retention(services, pressureReference, runfilesTicket);
       cleanable = CLEANER.register(this, retention);
     }
 
@@ -593,7 +678,7 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       if (loadFailure != null) {
         throw new UnavailableException("action page hydration failed", loadFailure);
       }
-      if (resident == null) {
+      if (resident == null || (rich && !durable.isDone())) {
         return null;
       }
       readers++;
@@ -610,6 +695,9 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         }
         if (loadFailure != null) {
           return Futures.immediateFailedFuture(loadFailure);
+        }
+        if (rich && !durable.isDone()) {
+          return durableReady();
         }
         if (resident != null) {
           // Covers a hydration/eviction race between a caller's failed acquisition and request.
@@ -644,6 +732,9 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       }
       java.util.Objects.requireNonNull(version);
       synchronized (this) {
+        if (rich && (candidate == null || !durable.isDone() || loadFailure != null)) {
+          throw new IllegalStateException("Runfiles value published before durable admission");
+        }
         if (!closed) {
           publishedToGraph = true;
         }
@@ -683,14 +774,49 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       return evicted;
     }
 
-    private void publish(ByteBudget stagingBudget) throws IOException {
-      try (ResidentLease lease = acquireResident()) {
+    private synchronized ResidentLease acquireForPublication() throws IOException {
+      if (closed || resident == null) {
+        throw new IOException("Action publication is retired");
+      }
+      readers++;
+      return new ResidentLease(this, resident);
+    }
+
+    private int maximumBytes() {
+      return rich ? ActionRunfilesPaging.MAX_RECORD_BYTES : services.maximumBytes;
+    }
+
+    private byte[] bindingFor(Digest encodedKey) throws IOException {
+      byte[] ordinary = binding(candidateKey, generation, encodedKey);
+      if (!rich) {
+        return ordinary;
+      }
+      var page = java.util.Objects.requireNonNull(runfilesTicket).descriptor();
+      return (new String(ordinary, StandardCharsets.UTF_8)
+              + "\nRunfilesPublicationV1\n"
+              + page.pageId()
+              + "\n"
+              + page.candidate().hex()
+              + "\n"
+              + page.certificate().hex())
+          .getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void publish(ByteBudget stagingBudget, @Nullable ByteBudget workspace)
+        throws IOException {
+      try (ResidentLease lease = acquireForPublication()) {
         if (lease == null) {
           throw new IOException("action payload was removed before durable publication");
         }
         Digest encodedKey = nativeKeyBinding(services, key);
-        byte[] bindingBytes = binding(candidateKey, generation, encodedKey);
-        byte[] bytes = services.codec.encode(key, lease.value(), services.maximumBytes);
+        byte[] bytes =
+            rich
+                ? java.util.Objects.requireNonNull(runfilesTicket)
+                    .publish(
+                        encodedKey, key, lease.value(), java.util.Objects.requireNonNull(workspace))
+                    .bytes()
+                : services.codec.encode(key, lease.value(), services.maximumBytes);
+        byte[] bindingBytes = bindingFor(encodedKey);
         services.serializations.incrementAndGet();
         synchronized (this) {
           if (closed) {
@@ -704,6 +830,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         }
         try (var batch = services.store.newBatch(stagingBudget)) {
           var valueDigest = batch.put(bytes, List.of());
+          // The store's chunk digest includes its typed framing; the adapter's candidate hashes
+          // raw codec bytes. The binding records the latter and links the former as its child.
           var bindingDigest = batch.put(binding, List.of(valueDigest));
           var ready = batch.complete(candidateKey, valueDigest, bindingDigest);
           batch.commit();
@@ -723,7 +851,11 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       services.eligibilityChanged(this);
     }
 
-    private void hydrate() throws IOException {
+    private void hydrate(
+        @Nullable ByteBudget workspace,
+        @Nullable ByteBudget readBudget,
+        @Nullable ByteBudget bindingBudget)
+        throws IOException {
       Candidate retained;
       synchronized (this) {
         if (closed || candidate == null) {
@@ -733,16 +865,22 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       }
       // These per-read guards reject oversized records before JDBC fetches their payload. The
       // operation's shared reservation separately covers the actual arrays and decoder copy.
-      validateBinding(retained);
+      validateBinding(retained, bindingBudget);
       ActionExecutionValue decoded;
       try (var chunk =
-          services.store.read(retained.value(), new ByteBudget(services.maximumBytes + 128L))) {
+          services.store.read(
+              retained.value(),
+              readBudget == null ? new ByteBudget(maximumBytes() + 128L) : readBudget)) {
         if (!chunk.children().isEmpty()) {
           throw new IOException("native action payload unexpectedly references other chunks");
         }
         byte[] bytes = new byte[chunk.bytes().remaining()];
         chunk.bytes().get(bytes);
-        decoded = services.codec.decode(key, bytes);
+        decoded =
+            rich
+                ? java.util.Objects.requireNonNull(runfilesTicket)
+                    .restore(key, bytes, java.util.Objects.requireNonNull(workspace))
+                : services.codec.decode(key, bytes);
       }
       SettableFuture<Void> completed;
       synchronized (this) {
@@ -761,9 +899,24 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     }
 
     private void validateBinding(Candidate retained) throws IOException {
+      validateBinding(retained, null);
+    }
+
+    private synchronized long bindingReadAllowance() throws IOException {
+      long bytes = java.util.Objects.requireNonNull(binding).length + 192L;
+      if (bytes > 8192) {
+        throw new IOException("Action binding exceeds fixed read allowance");
+      }
+      return bytes;
+    }
+
+    private void validateBinding(Candidate retained, @Nullable ByteBudget readBudget)
+        throws IOException {
       byte[] expected = java.util.Objects.requireNonNull(binding);
       try (var certificate =
-          services.store.read(retained.certificate(), new ByteBudget(expected.length + 192L))) {
+          services.store.read(
+              retained.certificate(),
+              readBudget == null ? new ByteBudget(expected.length + 192L) : readBudget)) {
         byte[] actual = new byte[certificate.bytes().remaining()];
         certificate.bytes().get(actual);
         if (!Arrays.equals(expected, actual)
@@ -783,11 +936,22 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
           loading = null;
         } else {
           serializationPending = false;
+          if (rich) {
+            loadFailure = failure;
+            resident = null;
+            retention.setResidentBytes(0);
+          }
           completion = durable;
         }
       }
       if (completion != null) {
         completion.setException(failure);
+      }
+      if (rich && !hydration) {
+        cleanable.clean();
+        // COMMIT may have succeeded before its confirmation failed. This exact session/generation
+        // cannot name a replacement, and no graph can publish the failed gated reference.
+        services.enqueueCleanup(candidateKey);
       }
     }
 
@@ -809,10 +973,12 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       if (pending != null) {
         pending.setException(failure);
       }
+      boolean clean;
       synchronized (this) {
-        if (readers == 0) {
-          cleanable.clean();
-        }
+        clean = readers == 0;
+      }
+      if (clean) {
+        cleanable.clean();
       }
       services.eligibilityChanged(this);
       services.forgetIfClosed(this);
@@ -845,11 +1011,13 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         }
         value = null;
       }
+      boolean clean;
       synchronized (handle) {
         handle.readers--;
-        if (handle.closed && handle.readers == 0) {
-          handle.cleanable.clean();
-        }
+        clean = handle.closed && handle.readers == 0;
+      }
+      if (clean) {
+        handle.cleanable.clean();
       }
       handle.services.eligibilityChanged(handle);
       handle.services.forgetIfClosed(handle);
@@ -867,6 +1035,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     final Executor executor;
     final int maximumBytes;
     final ByteBudget buffers;
+    @Nullable volatile ActionRunfilesPaging runfiles;
+    volatile boolean registerRunfiles;
     final Map<Handle, Boolean> handles = new WeakHashMap<>();
     final ReferenceQueue<Handle> collectedHandles = new ReferenceQueue<>();
     // At most one entry per handle. Neither the queue nor a queued sweep owns a decoded value.
@@ -1199,7 +1369,9 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         handle.failed(hydration, new IOException("action pager is closed"));
         return;
       }
-      long charge = operationCharge(maximumBytes);
+      long workspaceBytes =
+          handle.rich ? java.util.Objects.requireNonNull(runfiles).workspaceBytes() : 0;
+      long charge = operationCharge(handle.maximumBytes()) + workspaceBytes;
       var lease = buffers.tryAcquire(charge);
       if (lease == null) {
         buffers
@@ -1214,10 +1386,14 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
                 if (closed) {
                   throw new IOException("action pager is closed");
                 }
+                ByteBudget workspace = workspaceBytes == 0 ? null : lease.subBudget(workspaceBytes);
                 if (hydration) {
-                  handle.hydrate();
+                  handle.hydrate(
+                      workspace,
+                      handle.rich ? lease.subBudget(handle.maximumBytes() + 128L) : null,
+                      handle.rich ? lease.subBudget(handle.bindingReadAllowance()) : null);
                 } else {
-                  handle.publish(lease.subBudget(maximumBytes + 8192L));
+                  handle.publish(lease.subBudget(handle.maximumBytes() + 8192L), workspace);
                 }
               } catch (IOException | RuntimeException e) {
                 handle.failed(
@@ -1236,14 +1412,19 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   private static final class Retention implements Runnable {
     private final Services services;
     private final WeakReference<Handle> pressureReference;
+    @Nullable private final ActionRunfilesPaging.Ticket runfilesTicket;
     @Nullable private CandidateKey retainedKey;
     @Nullable private Runnable retained;
     private boolean released;
     private long residentBytes;
 
-    Retention(Services services, WeakReference<Handle> pressureReference) {
+    Retention(
+        Services services,
+        WeakReference<Handle> pressureReference,
+        @Nullable ActionRunfilesPaging.Ticket runfilesTicket) {
       this.services = services;
       this.pressureReference = pressureReference;
+      this.runfilesTicket = runfilesTicket;
     }
 
     synchronized void setResidentBytes(long bytes) {
@@ -1276,6 +1457,9 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
         setResidentBytes(0);
       }
       services.removeCandidate(pressureReference);
+      if (runfilesTicket != null) {
+        runfilesTicket.close();
+      }
       if (releasePin != null) {
         releasePin.run();
         services.enqueueCleanup(java.util.Objects.requireNonNull(key));

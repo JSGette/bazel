@@ -978,12 +978,36 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   // Graph-retained cold references can outlive commands. Their I/O shares the same ledger for
   // this executor's lifetime, including staged store copies admitted before publication starts.
   // This is the encoded-buffer domain, not a total graph or Java heap bound.
-  private final ByteBudget skyWalkerPagingBuffers = new ByteBudget(8L << 20);
+  private ByteBudget skyWalkerPagingBuffers = new ByteBudget(8L << 20);
   @Nullable private SqliteCompletionStore skyWalkerActionValueStore;
   @Nullable private ThreadPoolExecutor skyWalkerActionValueIo;
   private boolean skyWalkerActionPagingActive;
   private boolean skyWalkerActionPagingRetiring;
   @Nullable private IOException skyWalkerActionPagingRetirementFailure;
+
+  /**
+   * One explicit shared ledger per pager lifetime; existing references keep their original root.
+   */
+  public void configureSkyWalkerPagingBudget(long bytes) throws IOException {
+    if (bytes < (8L << 20)) {
+      throw new IOException("SkyWalker paging budget must be at least 8388608 bytes");
+    }
+    if (bytes == skyWalkerPagingBuffers.snapshot().limitBytes()) {
+      return;
+    }
+    if (bytes == (8L << 20)
+        && (skyWalkerActionValuePager != null || skyWalkerPackageValuePager != null)) {
+      // The default cannot shrink a root that still owns cold references from an earlier command.
+      // Once those pagers retire, a new default-configured session returns to the 8 MiB root.
+      return;
+    }
+    if (skyWalkerActionValuePager != null
+        || skyWalkerPackageValuePager != null
+        || skyWalkerPagingBuffers.snapshot().usedBytes() != 0) {
+      throw new IOException("Discard the existing evaluator before changing its paging budget");
+    }
+    skyWalkerPagingBuffers = new ByteBudget(bytes);
+  }
 
   /** Stops optional paging work for a new command; existing cold graph references stay readable. */
   public void suspendSkyWalkerActionValuePaging() {
@@ -997,6 +1021,13 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** Enables payload paging while the existing native graph remains the validity authority. */
   public void configureSkyWalkerActionValuePaging(
       boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes)
+      throws IOException {
+    configureSkyWalkerActionValuePaging(
+        enabled, runtimeSessionId, encodedResidentTargetBytes, false);
+  }
+
+  public void configureSkyWalkerActionValuePaging(
+      boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes, boolean runfiles)
       throws IOException {
     retryPendingEvaluatorDiscard();
     suspendSkyWalkerActionValuePaging();
@@ -1027,7 +1058,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       try {
         // The first enabling command names this pager session, not every subsequent command.
         // Value generations distinguish later registrations while old graph references survive.
-        skyWalkerActionValuePager =
+        var pager =
             new SkyWalkerActionValuePager(
                 store,
                 directories.getOutputBase().getFileSystem(),
@@ -1035,9 +1066,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                 runtimeSessionId,
                 1 << 20,
                 skyWalkerPagingBuffers);
+        pager.configureRunfilesPaging(
+            runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses());
+        skyWalkerActionValuePager = pager;
         skyWalkerActionValueStore = store;
         skyWalkerActionValueIo = io;
-      } catch (RuntimeException | Error failure) {
+      } catch (IOException | RuntimeException | Error failure) {
         io.shutdown();
         try {
           store.close();
@@ -1047,6 +1081,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         throw failure;
       }
     }
+    skyWalkerActionValuePager.configureRunfilesPaging(
+        runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses());
     skyWalkerActionValuePager.setEncodedResidentTargetBytes(encodedResidentTargetBytes);
     skyframeActionExecutor.setCompletedActionValueFactory(skyWalkerActionValuePager::register);
     skyWalkerActionPagingActive = true;
@@ -1066,6 +1102,12 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
               Event.info(
                   "SkyWalker cumulative unsupported registration attempts: "
                       + skyWalkerActionValuePager.unsupportedReasons()));
+        }
+        if (skyWalkerActionValuePager.hasRunfilesAuthority()) {
+          reporter.handle(
+              Event.info(
+                  "SkyWalker finite runfiles identity snapshot: "
+                      + skyWalkerActionValuePager.runfilesSnapshot()));
         }
       }
     } finally {
@@ -1124,6 +1166,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           interrupted = true;
         }
       }
+      skyWalkerActionValuePager.finishRetirement();
       skyWalkerActionValueStore.close();
       skyWalkerActionValuePager = null;
       skyWalkerActionValueStore = null;

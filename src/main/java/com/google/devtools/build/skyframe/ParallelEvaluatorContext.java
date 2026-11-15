@@ -624,6 +624,7 @@ class ParallelEvaluatorContext {
   static final class PendingCompletedValueRead implements AutoCloseable {
     final SkyFunctionEnvironment environment;
     final NodeEntry entry;
+    final Object entryIdentity;
     final SkyValueReference reference;
     final ListenableFuture<Void> ready;
     private boolean closed;
@@ -638,6 +639,7 @@ class ParallelEvaluatorContext {
         ListenableFuture<Void> ready) {
       this.environment = environment;
       this.entry = entry;
+      this.entryIdentity = checkNotNull(entry.getNodeIdentity(), "Null node incarnation identity");
       this.reference = reference;
       this.ready = ready;
       ready.addListener(() -> cleanupChanged.run(), MoreExecutors.directExecutor());

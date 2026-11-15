@@ -1030,7 +1030,11 @@ abstract class AbstractParallelEvaluator {
 
     private void resumeCompletedValueRead(PendingCompletedValueRead pending, NodeEntry entry)
         throws InterruptedException, InvocationDependencyLedger.Failure {
-      checkState(entry == pending.entry, "Completed result entry changed for %s", skyKey);
+      checkState(
+          checkNotNull(entry.getNodeIdentity(), "Null node incarnation identity")
+              == pending.entryIdentity,
+          "Completed result entry changed for %s",
+          skyKey);
       if (!pending.ready.isDone()) {
         return;
       }

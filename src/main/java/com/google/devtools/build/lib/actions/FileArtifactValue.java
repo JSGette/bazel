@@ -396,6 +396,22 @@ public abstract class FileArtifactValue implements SkyValue, FileArtifactMetadat
     return new UnresolvedSymlinkArtifactValue(symlink);
   }
 
+  /**
+   * Reconstructs exact native symlink metadata from an authenticated normalized target, without
+   * I/O.
+   */
+  @VisibleForSerialization
+  public static FileArtifactValue createForUnresolvedSymlinkForSerialization(
+      String symlinkTarget, HashFunction digestFunction) {
+    checkNotNull(symlinkTarget);
+    checkNotNull(digestFunction);
+    checkArgument(
+        symlinkTarget.indexOf('\0') < 0
+            && PathFragment.create(symlinkTarget).getPathString().equals(symlinkTarget),
+        "Unresolved symlink target must be normalized and contain no NUL");
+    return new UnresolvedSymlinkArtifactValue(symlinkTarget, digestFunction);
+  }
+
   public static FileArtifactValue createForNormalFile(
       byte[] digest, @Nullable FileContentsProxy proxy, long size) {
     return new RegularFileArtifactValue(digest, proxy, size);
@@ -1173,15 +1189,13 @@ public abstract class FileArtifactValue implements SkyValue, FileArtifactMetadat
     private final byte[] digest;
 
     private UnresolvedSymlinkArtifactValue(Path symlink) throws IOException {
-      String symlinkTarget = symlink.readSymbolicLink().getPathString();
+      this(
+          symlink.readSymbolicLink().getPathString(),
+          symlink.getFileSystem().getDigestFunction().getHashFunction());
+    }
 
-      byte[] digest =
-          symlink
-              .getFileSystem()
-              .getDigestFunction()
-              .getHashFunction()
-              .hashString(symlinkTarget, ISO_8859_1)
-              .asBytes();
+    private UnresolvedSymlinkArtifactValue(String symlinkTarget, HashFunction digestFunction) {
+      byte[] digest = digestFunction.hashString(symlinkTarget, ISO_8859_1).asBytes();
 
       // We need to be able to tell the difference between a symlink and a file containing the same
       // text. So we transform the digest a bit. This works because if one wants to craft a file

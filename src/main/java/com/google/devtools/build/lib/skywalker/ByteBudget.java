@@ -76,6 +76,11 @@ public final class ByteBudget {
     }
   }
 
+  /** Package-local proof that a borrowed workspace is charged to the same authority. */
+  boolean sharesRoot(ByteBudget other) {
+    return root == other.root;
+  }
+
   private void checkRequest(long bytes) {
     if (backing != null && backing.admissionClosed()) {
       throw new IllegalStateException("owning reservation is closed");

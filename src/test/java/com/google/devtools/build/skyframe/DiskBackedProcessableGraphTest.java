@@ -151,6 +151,48 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void nodeIdentityIsPureAndDecoratorRetainsCanonicalProxy() throws Exception {
+    SkyKey key = key("decorated-node-identity");
+    NodeEntry initial =
+        graph.createIfAbsentBatch(null, Reason.OTHER, ImmutableList.of(key)).get(key);
+    complete(initial, new StringValue("durable"), 1);
+    reopen();
+    RetainedNodeDecorator retained = retainDecoratedNode(key);
+
+    // The registry is weak, but a pending entry decorator strongly owns its delegate. Its token
+    // must remain the canonical proxy, not an ephemeral NativeEntry reconstructed from disk.
+    GcFinalization.awaitFullGc();
+    NodeEntry proxy = retained.proxy().get();
+    assertThat(proxy).isNotNull();
+    var before = disk.snapshot();
+    assertThat(retained.decorator().getNodeIdentity()).isSameInstanceAs(proxy);
+    assertThat(retained.decorator().getNodeIdentity()).isSameInstanceAs(proxy);
+    assertThat(proxy.getNodeIdentity()).isSameInstanceAs(proxy);
+    assertThat(disk.snapshot()).isEqualTo(before);
+    assertThat(graph.get(null, Reason.OTHER, key)).isSameInstanceAs(proxy);
+
+    NodeEntry second =
+        NotifyingHelper.makeNotifyingTransformer((unused, type, order, context) -> {})
+            .transform(graph)
+            .get(null, Reason.OTHER, key);
+    assertThat(second).isNotSameInstanceAs(retained.decorator());
+    before = disk.snapshot();
+    assertThat(second.getNodeIdentity()).isSameInstanceAs(retained.decorator().getNodeIdentity());
+    assertThat(disk.snapshot()).isEqualTo(before);
+  }
+
+  private record RetainedNodeDecorator(NodeEntry decorator, WeakReference<NodeEntry> proxy) {}
+
+  private RetainedNodeDecorator retainDecoratedNode(SkyKey key) throws Exception {
+    NodeEntry proxy = graph.get(null, Reason.OTHER, key);
+    return new RetainedNodeDecorator(
+        NotifyingHelper.makeNotifyingTransformer((unused, type, order, context) -> {})
+            .transform(graph)
+            .get(null, Reason.OTHER, key),
+        new WeakReference<>(proxy));
+  }
+
+  @Test
   public void completedNodeAndKeyAreCollectibleAndLateLookupDoesNotReevaluate() throws Exception {
     List<WeakReference<?>> originals = publishCollectible();
     for (WeakReference<?> original : originals) {
@@ -188,6 +230,11 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     NodeEntry replacement =
         graph.createIfAbsentBatch(null, Reason.OTHER, ImmutableList.of(key)).get(key);
     assertThat(replacement).isNotSameInstanceAs(old);
+    var beforeIdentityQuery = disk.snapshot();
+    assertThat(old.getNodeIdentity()).isSameInstanceAs(old);
+    assertThat(replacement.getNodeIdentity()).isSameInstanceAs(replacement);
+    assertThat(replacement.getNodeIdentity()).isNotSameInstanceAs(old.getNodeIdentity());
+    assertThat(disk.snapshot()).isEqualTo(beforeIdentityQuery);
     complete(replacement, new StringValue("replacement"), 2);
     assertThrows(
         DiskBackedProcessableGraph.StaleEntryException.class,

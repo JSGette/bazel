@@ -19,6 +19,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.RunfilesArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
+import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
@@ -38,6 +39,7 @@ import com.google.devtools.build.lib.skyframe.serialization.SerializationContext
 import com.google.devtools.build.lib.skyframe.serialization.SerializationDependencyProvider;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
+import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.protobuf.CodedInputStream;
@@ -47,6 +49,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
@@ -64,16 +67,16 @@ import javax.annotation.Nullable;
  * Native key/path interners retain their normal behavior.
  *
  * <p>Only exact native trees, default empty-file suppliers, ordinary source/derived inputs and
- * local regular metadata (including resolved symlinks to exact local regular files) are supported.
- * Trees, filesets, custom suppliers, nonordinary input artifacts, unknown owners and other metadata
- * fail closed. Inputs must be quiescent. Bytes must be authenticated by the caller: this format
- * header binds schema/runtime, not payload integrity. Mapping expansion is admitted before invoking
- * the native digest-computing constructor. These are conservative declared structural allocations,
- * not measured heap ownership.
+ * local regular metadata (including resolved symlinks to exact local regular files), and exact
+ * unresolved symlink inputs are supported. Trees, filesets, custom suppliers, other nonordinary
+ * input artifacts, unknown owners and other metadata fail closed. Inputs must be quiescent. Bytes
+ * must be authenticated by the caller: this format header binds schema/runtime, not payload
+ * integrity. Mapping expansion is admitted before invoking the native digest-computing constructor.
+ * These are conservative declared structural allocations, not measured heap ownership.
  */
 public final class NativeRunfilesValueCodec {
-  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 2};
-  private static final String FORMAT = "strict-native-runfiles-prerequisite-v2";
+  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 3};
+  private static final String FORMAT = "strict-native-runfiles-prerequisite-v3";
   private static final int HEADER_BYTES = MAGIC.length + 32;
   private static final int MAX_ENTRIES = 4096;
   private static final int MAX_PATH_CHARS = 1024;
@@ -84,6 +87,10 @@ public final class NativeRunfilesValueCodec {
       FileArtifactValue.createFromExistingWithResolvedPath(
               FileArtifactValue.createForNormalFile(new byte[0], null, 0),
               PathFragment.create("/resolved"))
+          .getClass();
+  private static final Class<?> UNRESOLVED_METADATA_CLASS =
+      FileArtifactValue.createForUnresolvedSymlinkForSerialization(
+              "target", DigestHashFunction.SHA256.getHashFunction())
           .getClass();
   private final FileSystem fileSystem;
   private final SerializationLimits limits;
@@ -112,6 +119,11 @@ public final class NativeRunfilesValueCodec {
     }
     builder.addReferenceConstant(FileArtifactValue.RUNFILES_TREE_MARKER);
     builder.add(typed(RunfilesArtifact.class, this::writeArtifact, this::readArtifact));
+    builder.add(
+        typed(
+            UnresolvedSymlinkArtifact.class,
+            this::writeUnresolvedArtifact,
+            this::readUnresolvedArtifact));
     builder.add(typed(SymlinkEntry.class, this::writeSymlink, this::readSymlink));
     builder.add(typed(Runfiles.class, this::writeRunfiles, this::readRunfiles));
     builder.add(typed(RunfilesTreeImpl.class, this::writeTree, this::readTree));
@@ -256,6 +268,27 @@ public final class NativeRunfilesValueCodec {
         || path.equals(root.getExecPath())) {
       throw invalid("Invalid runfiles artifact output path");
     }
+  }
+
+  private void writeUnresolvedArtifact(
+      SerializationContext c, UnresolvedSymlinkArtifact value, CodedOutputStream out)
+      throws SerializationException, IOException {
+    requireOutputPath(value.getRoot(), value.getExecPath());
+    c.serialize(value.getRoot(), out);
+    c.serialize(value.getExecPath(), out);
+    c.serialize(value.getGeneratingActionKey(), out);
+  }
+
+  private UnresolvedSymlinkArtifact readUnresolvedArtifact(
+      DeserializationContext c, CodedInputStream in) throws SerializationException, IOException {
+    var root = NativeAnalysisObjectCodecs.read(c, in, ArtifactRoot.class);
+    var path = NativeAnalysisObjectCodecs.read(c, in, PathFragment.class);
+    var key = NativeAnalysisObjectCodecs.read(c, in, ActionLookupData.class);
+    requireOutputPath(root, path);
+    admission(c).reserveBytes(72);
+    var result = UnresolvedSymlinkArtifact.create(root, path, key.getActionLookupKey());
+    result.setGeneratingActionKey(key);
+    return result;
   }
 
   private void writeSymlink(SerializationContext c, SymlinkEntry value, CodedOutputStream out)
@@ -440,11 +473,18 @@ public final class NativeRunfilesValueCodec {
     return new FileContentsProxy(in.readInt64(), in.readInt64(), in.readInt64());
   }
 
-  private static void requireMetadata(SerializationDependencyProvider c, FileArtifactValue value)
+  private void requireMetadata(SerializationDependencyProvider c, FileArtifactValue value)
       throws SerializationException {
+    if (value.getClass() == UNRESOLVED_METADATA_CLASS) {
+      var expected = unresolvedMetadata(c, value.getUnresolvedSymlinkTarget());
+      if (!Arrays.equals(value.getDigest(), expected.getDigest())) {
+        throw invalid("Unresolved symlink digest differs from its native target");
+      }
+      return;
+    }
     boolean resolved = value.getClass() == RESOLVED_METADATA_CLASS;
     if (value.getClass() != REGULAR_METADATA_CLASS && !resolved) {
-      throw invalid("Only bounded local regular input metadata is supported");
+      throw invalid("Only bounded local regular or unresolved-symlink input metadata is supported");
     }
     try {
       byte[] digest = value.getDigest();
@@ -473,6 +513,33 @@ public final class NativeRunfilesValueCodec {
     }
   }
 
+  private FileArtifactValue unresolvedMetadata(SerializationDependencyProvider c, String target)
+      throws SerializationException {
+    if (target.length() > MAX_PATH_CHARS || target.indexOf('\0') >= 0) {
+      throw invalid("Unresolved symlink target exceeds its finite path bound");
+    }
+    collection(admission(c), target.length(), 4, 512);
+    // Normalized path validation, native hashing temporaries, digest and exact metadata wrapper.
+    admission(c).reserveObjects(16);
+    var path = PathFragment.create(target);
+    requirePath(path);
+    if (!path.getPathString().equals(target)) {
+      throw invalid("Unresolved symlink target is not normalized");
+    }
+    return FileArtifactValue.createForUnresolvedSymlinkForSerialization(
+        target, fileSystem.getDigestFunction().getHashFunction());
+  }
+
+  private void requireInputMetadata(
+      SerializationDependencyProvider c, Artifact input, FileArtifactValue value)
+      throws SerializationException {
+    requireMetadata(c, value);
+    if ((input.getClass() == UnresolvedSymlinkArtifact.class)
+        != (value.getClass() == UNRESOLVED_METADATA_CLASS)) {
+      throw invalid("Unresolved symlink artifact and metadata kinds differ");
+    }
+  }
+
   private static void requireResolvedPath(@Nullable PathFragment path)
       throws SerializationException {
     if (path == null || !path.isAbsolute()) {
@@ -484,8 +551,13 @@ public final class NativeRunfilesValueCodec {
   private void writeMetadata(SerializationContext c, FileArtifactValue value, CodedOutputStream out)
       throws SerializationException, IOException {
     requireMetadata(c, value);
+    if (value.getClass() == UNRESOLVED_METADATA_CLASS) {
+      out.writeUInt32NoTag(2);
+      c.serialize(value.getUnresolvedSymlinkTarget(), out);
+      return;
+    }
     boolean resolved = value.getClass() == RESOLVED_METADATA_CLASS;
-    out.writeBoolNoTag(resolved);
+    out.writeUInt32NoTag(resolved ? 1 : 0);
     byte[] digest = value.getDigest();
     collection(admission(c), digest.length, 1, 16);
     out.writeUInt32NoTag(digest.length);
@@ -499,7 +571,14 @@ public final class NativeRunfilesValueCodec {
 
   private FileArtifactValue readMetadata(DeserializationContext c, CodedInputStream in)
       throws SerializationException, IOException {
-    boolean resolved = readBoolean(in);
+    int kind = in.readUInt32();
+    if (kind == 2) {
+      return unresolvedMetadata(c, NativeAnalysisObjectCodecs.read(c, in, String.class));
+    }
+    if (kind != 0 && kind != 1) {
+      throw invalid("Unknown runfiles input metadata kind");
+    }
+    boolean resolved = kind == 1;
     int size = in.readUInt32();
     if (size < 0 || size > 64) {
       throw invalid("Invalid regular input digest length");
@@ -542,8 +621,9 @@ public final class NativeRunfilesValueCodec {
     c.serialize(data.files(), out);
     collection(admission(c), data.fileValues().size(), 8, 32);
     out.writeUInt32NoTag(data.fileValues().size());
-    for (FileArtifactValue metadata : data.fileValues()) {
-      requireMetadata(c, metadata);
+    for (int i = 0; i < data.fileValues().size(); i++) {
+      var metadata = data.fileValues().get(i);
+      requireInputMetadata(c, data.files().get(i), metadata);
       c.serialize(metadata, out);
     }
   }
@@ -563,7 +643,7 @@ public final class NativeRunfilesValueCodec {
     var values = ImmutableList.<FileArtifactValue>builderWithExpectedSize(size);
     for (int i = 0; i < size; i++) {
       var value = NativeAnalysisObjectCodecs.read(c, in, FileArtifactValue.class);
-      requireMetadata(c, value);
+      requireInputMetadata(c, files.get(i), value);
       values.add(value);
     }
     // Never call getMapping/getArtifacts while admitting producer values. Decode owns its newly
@@ -622,7 +702,8 @@ public final class NativeRunfilesValueCodec {
 
   private static void requireInput(Artifact artifact) throws SerializationException {
     if (artifact.getClass() != SourceArtifact.class
-        && artifact.getClass() != DerivedArtifact.class) {
+        && artifact.getClass() != DerivedArtifact.class
+        && artifact.getClass() != UnresolvedSymlinkArtifact.class) {
       throw invalid("Nonordinary runfiles input artifact requires a separate codec");
     }
     requirePath(artifact.getExecPath());
