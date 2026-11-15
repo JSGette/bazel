@@ -137,6 +137,20 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
   }
 
   @Test
+  public void doneReverseDependencyCapabilityDoesNotLoadOrReserveDiskEntry() throws Exception {
+    SkyKey key = key("done-reverse-dependency-capability");
+    NodeEntry entry = graph.createIfAbsentBatch(null, Reason.OTHER, ImmutableList.of(key)).get(key);
+    complete(entry, new StringValue("durable"), 1);
+    reopen();
+    NodeEntry restored = graph.get(null, Reason.OTHER, key);
+    var before = disk.snapshot();
+
+    assertThat(restored.retainsReverseDepsAfterDone()).isTrue();
+
+    assertThat(disk.snapshot()).isEqualTo(before);
+  }
+
+  @Test
   public void completedNodeAndKeyAreCollectibleAndLateLookupDoesNotReevaluate() throws Exception {
     List<WeakReference<?>> originals = publishCollectible();
     for (WeakReference<?> original : originals) {

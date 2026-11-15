@@ -29,6 +29,11 @@ public interface InMemoryNodeEntry extends NodeEntry {
   /** Whether this node stores edges (deps and rdeps). */
   boolean keepsEdges();
 
+  @Override
+  default boolean retainsReverseDepsAfterDone() {
+    return keepsEdges();
+  }
+
   /** Metadata used to decide whether an unchanged dirty node can survive dirty-node GC. */
   record ChangePruningMetadata(Iterable<SkyKey> lastBuildDeps, Version lastEvaluatedVersion) {}
 

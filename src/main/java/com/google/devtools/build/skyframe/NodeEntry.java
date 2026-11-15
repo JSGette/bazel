@@ -250,6 +250,22 @@ public interface NodeEntry {
   @ThreadSafe
   boolean hasAtLeastOneDep() throws InterruptedException;
 
+  /**
+   * Whether this implementation retains reverse dependencies after entering {@link #isDone DONE}.
+   *
+   * <p>This is a pure lifecycle capability, independent of the current state. It must not load
+   * values, reconstruct an entry, or mutate graph state. False means completion already discarded
+   * the reverse dependencies, so invocation retirement must not call {@link #removeReverseDep} on
+   * that completed entry. It does not change removal semantics while the entry is evaluating.
+   *
+   * <p>The default preserves removal for ordinary and external graph implementations. Delegating
+   * entries must forward the capability unless they independently retain reverse dependencies.
+   */
+  @ThreadSafe
+  default boolean retainsReverseDepsAfterDone() {
+    return true;
+  }
+
   /** Removes a reverse dependency, which must be present. */
   @ThreadSafe
   void removeReverseDep(SkyKey reverseDep) throws InterruptedException;

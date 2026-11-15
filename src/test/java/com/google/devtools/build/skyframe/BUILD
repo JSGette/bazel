@@ -62,6 +62,7 @@ java_library(
             "DiskBackedProcessableGraphTest.java",
             "DiskGraphAdjacencyTest.java",
             "ExternalValueRestorationRegistryTest.java",
+            "InvocationDependencyCampaignTest.java",
             "MutableValueReadBridgeTest.java",
             "OwnedGraphEvaluatorTest.java",
         ],
@@ -123,6 +124,30 @@ java_test(
     size = "small",
     test_class = "com.google.devtools.build.skyframe.InvocationDependencyTest",
     runtime_deps = [":skyframe_tests"],
+)
+
+# Explicit 10,000-seed correctness campaign; never part of the normal AllTests classpath.
+java_test(
+    name = "InvocationDependencyCampaignTest",
+    size = "large",
+    timeout = "long",
+    srcs = ["InvocationDependencyCampaignTest.java"],
+    tags = ["manual"],
+    test_class = "com.google.devtools.build.skyframe.InvocationDependencyCampaignTest",
+    deps = [
+        ":testutil",
+        "//src/main/java/com/google/devtools/build/lib/concurrent",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:graph_inconsistency_java_proto",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/test/java/com/google/devtools/build/lib/testutil:TestThread",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
 )
 
 java_test(

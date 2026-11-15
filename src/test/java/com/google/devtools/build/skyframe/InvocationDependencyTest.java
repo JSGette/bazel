@@ -15,6 +15,8 @@ package com.google.devtools.build.skyframe;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -75,6 +77,70 @@ public final class InvocationDependencyTest {
   private final GraphTester tester = new GraphTester();
   private final StoredEventHandler events = new StoredEventHandler();
   private int version;
+
+  @Test
+  public void genericNodeEntryRetainsDoneReverseDepsByDefault() {
+    NodeEntry generic = mock(NodeEntry.class, CALLS_REAL_METHODS);
+    assertThat(generic.retainsReverseDepsAfterDone()).isTrue();
+  }
+
+  @Test
+  public void wrappedNativeChildrenRetireWithBackendCapabilityAndOriginalObserverHooks(
+      @TestParameter({"1", "2"}) int wrappers, @TestParameter boolean keepsEdges) throws Exception {
+    InMemoryGraph activeGraph =
+        keepsEdges
+            ? graph
+            : new InMemoryGraphImpl.EdgelessInMemoryGraphImpl(/* usePooledInterning= */ false);
+    try (FileLedger ledger = ledger()) {
+      Controller key = new Controller(ledger.id, ledger, 2);
+      AtomicInteger computes = new AtomicInteger();
+      AtomicInteger removals = new AtomicInteger();
+      List<SkyKey> children = children(4, computes);
+      controller(key, children, unused -> {});
+      ProcessableGraph observed = activeGraph;
+      for (int level = 0; level < wrappers; level++) {
+        observed =
+            new NotifyingHelper.NotifyingProcessableGraph(
+                observed,
+                (node, type, order, context) -> {
+                  if (type == NotifyingHelper.EventType.REMOVE_REVERSE_DEP
+                      && order == NotifyingHelper.Order.BEFORE
+                      && key.equals(context)) {
+                    assertThat(children).contains(node);
+                    removals.incrementAndGet();
+                  }
+                });
+      }
+      ParallelEvaluator evaluator =
+          evaluator(
+              EvaluationProgressReceiver.NULL,
+              observed,
+              keepsEdges ? IntVersion.of(version++) : Version.constant());
+
+      assertThat(evaluate(key, evaluator).hasError()).isFalse();
+
+      assertThat(computes.get()).isEqualTo(4);
+      assertThat(ledger.records.get()).isEqualTo(4);
+      assertThat(ledger.recordCalls.get()).isEqualTo(4);
+      assertThat(removals.get()).isEqualTo(keepsEdges ? 4 * wrappers : 0);
+      InvocationDependencyState state = evaluator.evaluatorContext.invocationController(key);
+      assertThat(state.pendingCountForTesting()).isEqualTo(0);
+      assertThat(state.peakPendingForTesting()).isAtMost(2);
+      assertThat(state.retiredForTesting()).isEqualTo(4);
+      for (SkyKey child : children) {
+        NodeEntry decorated = observed.get(key, QueryableGraph.Reason.OTHER, child);
+        assertThat(decorated).isNotInstanceOf(InMemoryNodeEntry.class);
+        assertThat(decorated.retainsReverseDepsAfterDone()).isEqualTo(keepsEdges);
+        InMemoryNodeEntry actual = activeGraph.getIfPresent(child);
+        assertThat(actual.isDone()).isTrue();
+        if (keepsEdges) {
+          assertThat(actual.getReverseDepsForDoneEntry()).doesNotContain(key);
+        } else {
+          assertThat(actual).isInstanceOf(NonIncrementalInMemoryNodeEntry.class);
+        }
+      }
+    }
+  }
 
   @Test
   public void nativeControllerRetiresHistoryAndSurvivesCursorEviction(

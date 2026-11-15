@@ -207,6 +207,11 @@ public abstract class DelegatingNodeEntry implements NodeEntry {
   }
 
   @Override
+  public boolean retainsReverseDepsAfterDone() {
+    return getDelegate().retainsReverseDepsAfterDone();
+  }
+
+  @Override
   public void removeReverseDep(SkyKey reverseDep) throws InterruptedException {
     getDelegate().removeReverseDep(reverseDep);
   }

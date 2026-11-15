@@ -1449,7 +1449,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
                   }
                   return switch (method.getName()) {
                     case "getKey" -> key;
-                    case "keepsEdges" -> true;
+                    case "keepsEdges", "retainsReverseDepsAfterDone" -> true;
                     case "getValue", "getValueMaybeWithMetadata", "toValue" ->
                         compatibilityValue(id, key, method.getName());
                     default -> invoke(id, key, method, arguments);

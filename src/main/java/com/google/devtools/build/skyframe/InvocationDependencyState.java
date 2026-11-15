@@ -216,7 +216,8 @@ final class InvocationDependencyState implements AutoCloseable {
           // Child first: on exceptional abort, parent cleanup still knows every removed edge.
           // DONE edgeless nodes already discarded their reverse deps and cannot mutate them.
           // Keep the completion/error checks above and retire the parent's temporary edge below.
-          if (!(child instanceof InMemoryNodeEntry inMemoryChild) || inMemoryChild.keepsEdges()) {
+          // Query through decorators, but remove through the original entry so their hooks run.
+          if (child.retainsReverseDepsAfterDone()) {
             child.removeReverseDep(key);
           }
           completedChildren.add(receipt.child);
