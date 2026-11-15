@@ -1807,6 +1807,74 @@ public final class SkyWalkerActionValuePagerTest {
     return handle;
   }
 
+  @Test(timeout = 60000)
+  public void largeByteBudgetCannotOverrunProductionIoQueue() throws Exception {
+    var io =
+        new ThreadPoolExecutor(
+            2,
+            2,
+            0,
+            TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(64),
+            Thread.ofPlatform().daemon(true).name("pager-capacity-test-", 0).factory(),
+            new ThreadPoolExecutor.AbortPolicy());
+    var release = new CountDownLatch(1);
+    var budget = new ByteBudget(1L << 30);
+    var handles = new ArrayList<SkyWalkerActionValuePager.Handle>();
+    try {
+      pager.close();
+      executor.runAll();
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "large-budget", 1 << 20, budget);
+      blockWorker(io, release);
+      blockWorker(io, release);
+      for (int i = 0; i < 128; i++) {
+        var key = ActionLookupData.create(KEY.getActionLookupKey(), i);
+        var handle = pager.register(key, value(key, 1));
+        handle.graphPublished(key, IntVersion.of(1));
+        handles.add(handle);
+      }
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+      assertThat(io.getQueue().size()).isAtMost(34);
+      release.countDown();
+      for (var handle : handles) {
+        handle.durableReady().get(30, TimeUnit.SECONDS);
+        assertThat(handle.tryEvict()).isTrue();
+      }
+      // Independently flood cold restoration after publication has fully drained.
+      blockWorker(io, release = new CountDownLatch(1));
+      blockWorker(io, release);
+      var ready = new ArrayList<com.google.common.util.concurrent.ListenableFuture<Void>>();
+      for (var handle : handles) {
+        ready.add(handle.requestResident());
+      }
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+      assertThat(io.getQueue().size()).isAtMost(34);
+      release.countDown();
+      for (int i = 0; i < handles.size(); i++) {
+        ready.get(i).get(30, TimeUnit.SECONDS);
+        try (var lease = handles.get(i).acquireResident()) {
+          assertThat(lease.value()).isEqualTo(value(handles.get(i).key(), 1));
+        }
+      }
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+      assertThat(pager.snapshot().publications()).isEqualTo(128);
+      assertThat(pager.snapshot().deserializations()).isEqualTo(128);
+      assertThat(pager.snapshot().failures()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupSchedulingFailures()).isEqualTo(0);
+      assertThat(pager.snapshot().cleanupDroppedKeys()).isEqualTo(0);
+    } finally {
+      release.countDown();
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
   private static ThreadPoolExecutor boundedExecutor() {
     return new ThreadPoolExecutor(
         1,
@@ -1816,6 +1884,85 @@ public final class SkyWalkerActionValuePagerTest {
         new ArrayBlockingQueue<>(2),
         Thread.ofPlatform().daemon(true).name("pager-test-io").factory(),
         new ThreadPoolExecutor.AbortPolicy());
+  }
+
+  @Test(timeout = 60000)
+  public void closeRefundsByteAdmittedOperationsWaitingForExecutorSlots() throws Exception {
+    var io =
+        new ThreadPoolExecutor(
+            2,
+            2,
+            0,
+            TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(64),
+            Thread.ofPlatform().daemon(true).name("pager-close-capacity-test-", 0).factory(),
+            new ThreadPoolExecutor.AbortPolicy());
+    var release = new CountDownLatch(1);
+    var budget = new ByteBudget(1L << 30);
+    var handles = new ArrayList<SkyWalkerActionValuePager.Handle>();
+    try {
+      pager.close();
+      executor.runAll();
+      pager =
+          new SkyWalkerActionValuePager(
+              store, scratch.getFileSystem(), io, "close-large-budget", 1 << 20, budget);
+      blockWorker(io, release);
+      blockWorker(io, release);
+      for (int i = 0; i < 128; i++) {
+        var key = ActionLookupData.create(KEY.getActionLookupKey(), i);
+        handles.add(pager.register(key, value(key, 1)));
+      }
+      assertThat(io.getQueue()).hasSize(32);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(128L * (3 * (1 << 20) + 16384));
+      // Native retirement shuts the executor after closing the pager. Later slot admissions are
+      // rejected; every previously admitted byte reservation must still be refunded exactly once.
+      pager.close();
+      io.shutdown();
+      release.countDown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+      for (var handle : handles) {
+        assertThrows(
+            ExecutionException.class, () -> handle.durableReady().get(1, TimeUnit.SECONDS));
+      }
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+      assertThat(pager.snapshot().pendingSerializationHandles()).isEqualTo(0);
+      assertThat(pager.snapshot().publications()).isEqualTo(0);
+    } finally {
+      release.countDown();
+      pager.close();
+      io.shutdown();
+      assertThat(io.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  public void rejectedExecutorReturnsSlotsAndBytesForLaterAcceptedPublication() throws Exception {
+    var rejecting = new java.util.concurrent.atomic.AtomicBoolean(true);
+    Executor switchable =
+        operation -> {
+          if (rejecting.get()) {
+            throw new java.util.concurrent.RejectedExecutionException(
+                "injected capacity rejection");
+          }
+          executor.execute(operation);
+        };
+    pager.close();
+    var budget = new ByteBudget(1L << 30);
+    pager =
+        new SkyWalkerActionValuePager(
+            store, scratch.getFileSystem(), switchable, "recover-admission", 1 << 20, budget);
+    for (int i = 0; i < 128; i++) {
+      var key = ActionLookupData.create(KEY.getActionLookupKey(), i);
+      var handle = pager.register(key, value(key, 1));
+      assertThrows(ExecutionException.class, () -> handle.durableReady().get(1, TimeUnit.SECONDS));
+    }
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    rejecting.set(false);
+    var handle = pager.register(KEY, value(KEY, 2));
+    executor.runAll();
+    handle.durableReady().get(1, TimeUnit.SECONDS);
+    assertThat(pager.snapshot().publications()).isEqualTo(1);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
   }
 
   private static void blockWorker(ThreadPoolExecutor io, CountDownLatch release) throws Exception {

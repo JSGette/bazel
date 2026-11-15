@@ -39,6 +39,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
@@ -1069,6 +1070,16 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     final Executor executor;
     final int maximumBytes;
     final ByteBudget buffers;
+    // Byte admission and executor admission are independent. A wide root can admit hundreds of
+    // ordinary 1MiB pages, exceeding the production executor's 64 slots. Keep at most 32 admitted
+    // operations queued/running, leaving room for the two coalesced maintenance tasks. Waiting
+    // operations already own their full byte reservation (including fixed bookkeeping allowance).
+    // This bounds submitted work, not the pre-existing graph/byte-waiter population.
+    private final ByteBudget operationSlots = new ByteBudget(32);
+    // Slot refunds can notify other admissions synchronously, including after executor rejection.
+    // Trampoline these bounded, already byte-admitted callbacks instead of recursive resubmission.
+    private final Executor admissionCallbacks =
+        MoreExecutors.newSequentialExecutor(MoreExecutors.directExecutor());
     @Nullable volatile ActionRunfilesPaging runfiles;
     volatile boolean registerRunfiles;
     final Map<Handle, Boolean> handles = new WeakHashMap<>();
@@ -1159,24 +1170,47 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
                 () -> submitGraphOperation(operation, result), MoreExecutors.directExecutor());
         return;
       }
+      executeAdmitted(
+          () -> {
+            try (reservation) {
+              if (closed) {
+                throw new IOException("action pager is closed");
+              }
+              result.set(operation.call());
+            } catch (Exception e) {
+              result.setException(e);
+            } finally {
+              graphOperations.decrementAndGet();
+            }
+          },
+          e -> {
+            reservation.close();
+            graphOperations.decrementAndGet();
+            result.setException(new IOException("action graph executor rejected work", e));
+          });
+    }
+
+    private void executeAdmitted(Runnable operation, Consumer<RuntimeException> rejected) {
+      var slot = operationSlots.tryAcquire(1);
+      if (slot == null) {
+        operationSlots
+            .whenAvailable(1)
+            .addListener(() -> executeAdmitted(operation, rejected), admissionCallbacks);
+        return;
+      }
       try {
         executor.execute(
             () -> {
-              try (reservation) {
-                if (closed) {
-                  throw new IOException("action pager is closed");
-                }
-                result.set(operation.call());
-              } catch (Exception e) {
-                result.setException(e);
-              } finally {
-                graphOperations.decrementAndGet();
+              try (slot) {
+                operation.run();
               }
             });
-      } catch (RuntimeException e) {
-        reservation.close();
-        graphOperations.decrementAndGet();
-        result.setException(new IOException("action graph executor rejected work", e));
+      } catch (RuntimeException failure) {
+        try {
+          rejected.accept(failure);
+        } finally {
+          slot.close();
+        }
       }
     }
 
@@ -1413,32 +1447,31 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
             .addListener(() -> submit(handle, hydration), MoreExecutors.directExecutor());
         return;
       }
-      try {
-        executor.execute(
-            () -> {
-              try (lease) {
-                if (closed) {
-                  throw new IOException("action pager is closed");
-                }
-                ByteBudget workspace = workspaceBytes == 0 ? null : lease.subBudget(workspaceBytes);
-                if (hydration) {
-                  handle.hydrate(
-                      workspace,
-                      handle.rich ? lease.subBudget(handle.maximumBytes() + 128L) : null,
-                      handle.rich ? lease.subBudget(handle.bindingReadAllowance()) : null);
-                } else {
-                  handle.publish(lease.subBudget(handle.maximumBytes() + 8192L), workspace);
-                }
-              } catch (IOException | RuntimeException e) {
-                handle.failed(
-                    hydration,
-                    e instanceof IOException io ? io : new IOException("action paging failed", e));
+      executeAdmitted(
+          () -> {
+            try (lease) {
+              if (closed) {
+                throw new IOException("action pager is closed");
               }
-            });
-      } catch (RuntimeException e) {
-        lease.close();
-        handle.failed(hydration, new IOException("action paging executor rejected work", e));
-      }
+              ByteBudget workspace = workspaceBytes == 0 ? null : lease.subBudget(workspaceBytes);
+              if (hydration) {
+                handle.hydrate(
+                    workspace,
+                    handle.rich ? lease.subBudget(handle.maximumBytes() + 128L) : null,
+                    handle.rich ? lease.subBudget(handle.bindingReadAllowance()) : null);
+              } else {
+                handle.publish(lease.subBudget(handle.maximumBytes() + 8192L), workspace);
+              }
+            } catch (IOException | RuntimeException e) {
+              handle.failed(
+                  hydration,
+                  e instanceof IOException io ? io : new IOException("action paging failed", e));
+            }
+          },
+          e -> {
+            lease.close();
+            handle.failed(hydration, new IOException("action paging executor rejected work", e));
+          });
     }
   }
 
