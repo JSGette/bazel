@@ -11,6 +11,7 @@ import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
 import com.google.devtools.build.lib.actions.ArtifactOwner;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.analysis.Runfiles;
@@ -18,6 +19,8 @@ import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
+import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
+import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Descriptor;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Kind;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Partition;
@@ -28,6 +31,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.util.SortedMap;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -36,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -116,10 +121,144 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         .isNotEqualTo(partition(descriptor(b), Kind.TREE));
     assertThat(partition(descriptor(a), Kind.RICH))
         .isNotEqualTo(partition(descriptor(b), Kind.RICH));
+    assertThat(partition(descriptor(a), Kind.PROXY))
+        .isNotEqualTo(partition(descriptor(b), Kind.PROXY));
     assertThat(rich(reload(a)).getRunfilesTree())
         .isSameInstanceAs(first.producer().getRunfilesTree());
     assertThat(rich(reload(b)).getRunfilesTree())
         .isSameInstanceAs(second.producer().getRunfilesTree());
+    assertThat(rich(reload(a)).getMetadata()).isSameInstanceAs(rich(first.value()).getMetadata());
+    assertThat(rich(reload(b)).getMetadata()).isSameInstanceAs(rich(second.value()).getMetadata());
+  }
+
+  @Test
+  public void nativeMetadataCopyRequiresExactComputedProxyAndKeepsImmutableFields() {
+    var produced = produce("proxy-copy", sharedArtifacts());
+    var original = rich(produced.value());
+    var originalProxy = original.getMetadata();
+    var canonical = FileArtifactValue.createSymlinkTreeProxy(originalProxy.getDigest().clone());
+    var copy = original.withCanonicalMetadataForSerialization(canonical);
+    assertThat(copy).isEqualTo(original);
+    assertThat(copy).isNotSameInstanceAs(original);
+    assertThat(copy.getMetadata()).isSameInstanceAs(canonical);
+    assertThat(original.getMetadata()).isSameInstanceAs(originalProxy);
+    assertThat(copy.getRunfilesTree()).isSameInstanceAs(original.getRunfilesTree());
+    assertThat(copy.serializationData().files())
+        .isSameInstanceAs(original.serializationData().files());
+    assertThat(copy.serializationData().fileValues())
+        .isSameInstanceAs(original.serializationData().fileValues());
+    assertThat(copy.withCanonicalMetadataForSerialization(canonical)).isSameInstanceAs(copy);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            original.withCanonicalMetadataForSerialization(
+                FileArtifactValue.createSymlinkTreeProxy(new byte[] {0})));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            original.withCanonicalMetadataForSerialization(
+                FileArtifactValue.createForNormalFile(originalProxy.getDigest(), null, 0)));
+  }
+
+  @Test
+  public void nativeGeneratedCodecStillUsesOriginalConstructorAndWireFields() throws Exception {
+    var produced = produce("native-serialization", sharedArtifacts());
+    var original = rich(produced.value());
+    var canonical =
+        FileArtifactValue.createSymlinkTreeProxy(original.getMetadata().getDigest().clone());
+    var copy = original.withCanonicalMetadataForSerialization(canonical);
+    var data = original.serializationData();
+    // Isolate the generated RunfilesArtifactValue codec. Its existing native child values are
+    // reference constants here; this checks constructor selection and wire fields, not graph
+    // paging.
+    var registry =
+        AutoRegistry.get()
+            .getBuilder()
+            .addReferenceConstant(data.runfilesTree())
+            .addReferenceConstant(data.files())
+            .addReferenceConstant(data.fileValues())
+            .build();
+    var nativeCodecs = new ObjectCodecs(registry);
+    var originalBytes = nativeCodecs.serializeMemoized(original);
+    var copyBytes = nativeCodecs.serializeMemoized(copy);
+    assertThat(copyBytes).isEqualTo(originalBytes);
+    var restored = (RunfilesArtifactValue) nativeCodecs.deserializeMemoized(copyBytes);
+    assertThat(restored).isEqualTo(original);
+    assertThat(restored.getRunfilesTree()).isSameInstanceAs(data.runfilesTree());
+    assertThat(restored.getMetadata()).isEqualTo(original.getMetadata());
+    assertThat(restored.getMetadata()).isNotSameInstanceAs(canonical);
+    assertThat(restored.getMetadata().getClass()).isEqualTo(canonical.getClass());
+  }
+
+  @Test
+  public void nativeMetadataCopyDoesNotRepeatMappingOrDigestComputation() {
+    var produced = produce("no-proxy-recompute", sharedArtifacts());
+    var data = rich(produced.value()).serializationData();
+    var treeData = ((RunfilesTreeImpl) data.runfilesTree()).serializationData();
+    var mappingCalls = new AtomicInteger();
+    // This observes only the native immutable-copy seam. The adapter still rejects custom trees.
+    var observedTree =
+        new RunfilesTreeImpl(treeData.execPath(), treeData.runfiles()) {
+          @Override
+          public SortedMap<PathFragment, Artifact> getMapping() {
+            assertThat(mappingCalls.incrementAndGet()).isEqualTo(1);
+            return super.getMapping();
+          }
+        };
+    var nativeValue =
+        new RunfilesArtifactValue(
+            observedTree,
+            data.files(),
+            data.fileValues(),
+            data.trees(),
+            data.treeValues(),
+            data.filesets(),
+            data.filesetValues());
+    var canonical =
+        FileArtifactValue.createSymlinkTreeProxy(nativeValue.getMetadata().getDigest().clone());
+    var copy = nativeValue.withCanonicalMetadataForSerialization(canonical);
+    assertThat(copy.getMetadata()).isSameInstanceAs(canonical);
+    assertThat(copy.getRunfilesTree()).isSameInstanceAs(observedTree);
+    assertThat(mappingCalls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void inconsistentOriginalProxyIsRejectedBeforePublicationAndRefundsAdmission()
+      throws Exception {
+    var produced = produce("proxy-before-publication", sharedArtifacts());
+    byte[] digest = rich(produced.value()).getMetadata().getDigest();
+    long before = budget.snapshot().usedBytes();
+    digest[0] ^= 1;
+    try {
+      var failure = assertThrows(IOException.class, () -> encode(produced));
+      assertThat(failure).hasMessageThat().contains("original metadata proxy is inconsistent");
+      assertThat(adapter.snapshot().pages()).isEqualTo(0);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+      assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+    } finally {
+      digest[0] ^= 1;
+    }
+    var page = encode(produced);
+    assertThat(rich(reload(page)).getMetadata())
+        .isSameInstanceAs(rich(produced.value()).getMetadata());
+  }
+
+  @Test
+  public void alteredLiveProxyRejectsRestoreEvenWithRetainedRichShortcut() throws Exception {
+    var produced = produce("proxy-mutation", sharedArtifacts());
+    var page = encode(produced);
+    byte[] digest = rich(produced.value()).getMetadata().getDigest();
+    // Deliberate native contract violation to prove malformed live canonical state fails closed.
+    digest[0] ^= 1;
+    try {
+      var failure = assertThrows(IOException.class, () -> reload(page));
+      assertThat(failure).hasMessageThat().contains("metadata proxy changed");
+    } finally {
+      digest[0] ^= 1;
+    }
+    assertThat(rich(reload(page)).getMetadata())
+        .isSameInstanceAs(rich(produced.value()).getMetadata());
   }
 
   @Test(timeout = 60000)
@@ -200,12 +339,14 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
             encode(first),
             new WeakReference<>(first.value()),
             new WeakReference<>(rich(first.value())),
-            new WeakReference<>(first.producer().getRunfilesTree())),
+            new WeakReference<>(first.producer().getRunfilesTree()),
+            new WeakReference<>(rich(first.value()).getMetadata())),
         new Orphan(
             encode(second),
             new WeakReference<>(second.value()),
             new WeakReference<>(rich(second.value())),
-            new WeakReference<>(second.producer().getRunfilesTree())),
+            new WeakReference<>(second.producer().getRunfilesTree()),
+            new WeakReference<>(rich(second.value()).getMetadata())),
         rawShared);
   }
 
@@ -402,7 +543,8 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
       Page page,
       WeakReference<ActionExecutionValue> envelope,
       WeakReference<RunfilesArtifactValue> rich,
-      WeakReference<RunfilesTree> tree) {}
+      WeakReference<RunfilesTree> tree,
+      WeakReference<FileArtifactValue> proxy) {}
 
   private Orphan orphan(String name) throws Exception {
     var produced = produce(name, sharedArtifacts());
@@ -410,13 +552,15 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         encode(produced),
         new WeakReference<>(produced.value()),
         new WeakReference<>(rich(produced.value())),
-        new WeakReference<>(produced.producer().getRunfilesTree()));
+        new WeakReference<>(produced.producer().getRunfilesTree()),
+        new WeakReference<>(rich(produced.value()).getMetadata()));
   }
 
   private static void awaitCollection(Orphan orphan) {
     GcFinalization.awaitClear(orphan.envelope());
     GcFinalization.awaitClear(orphan.rich());
     GcFinalization.awaitClear(orphan.tree());
+    GcFinalization.awaitClear(orphan.proxy());
   }
 
   @Test(timeout = 60000)

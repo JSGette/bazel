@@ -51,8 +51,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -170,6 +176,147 @@ public final class NativeRunfilesValueCodecTest {
 
   private ActionExecutionValue simpleValue() {
     return singleFileValue(metadata(0));
+  }
+
+  @Test
+  public void cacheCellTracksMappingComputedAfterCaptureAndTreeCollection() throws Exception {
+    var file = generated("late-map", key);
+    RunfilesTreeImpl original =
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(file).build(),
+            null,
+            true,
+            true,
+            RunfileSymlinksMode.CREATE);
+    var data = original.serializationData();
+    var cell = original.mappingCacheForSerialization();
+    assertThat(cell).isNotNull();
+    assertThat(cell.peek()).isNull();
+    // The map does not exist when the serialization state and cache cell are captured.
+    var alias = original.getMapping();
+    var originalRef = new WeakReference<>(original);
+    original = null;
+    GcFinalization.awaitClear(originalRef);
+
+    var restored = RunfilesTreeImpl.fromSerializationData(data, cell);
+
+    assertThat(restored.mappingCacheForSerialization()).isSameInstanceAs(cell);
+    assertThat(restored.getMapping()).isSameInstanceAs(alias);
+    assertThat(alias.values()).contains(file);
+  }
+
+  @Test
+  public void cacheCellTracksReplacementMappingAfterOldMapCollection() throws Exception {
+    var file = generated("replacement-map", key);
+    RunfilesTreeImpl original =
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(file).build(),
+            null,
+            true,
+            true,
+            RunfileSymlinksMode.CREATE);
+    var oldMap = new WeakReference<>(original.getMapping());
+    var data = original.serializationData();
+    var cell = original.mappingCacheForSerialization();
+    GcFinalization.awaitClear(oldMap);
+    assertThat(cell.peek()).isNull();
+
+    var replacement = original.getMapping();
+    var originalRef = new WeakReference<>(original);
+    original = null;
+    GcFinalization.awaitClear(originalRef);
+
+    var restored = RunfilesTreeImpl.fromSerializationData(data, cell);
+    assertThat(restored.getMapping()).isSameInstanceAs(replacement);
+    assertThat(replacement.values()).contains(file);
+  }
+
+  @Test
+  public void cacheCellRetainsNeitherOriginalTreeNorMapping() throws Exception {
+    var file = generated("collected-map", key);
+    RunfilesTreeImpl original =
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(file).build(),
+            null,
+            true,
+            true,
+            RunfileSymlinksMode.CREATE);
+    var data = original.serializationData();
+    var cell = original.mappingCacheForSerialization();
+    var mapRef = new WeakReference<>(original.getMapping());
+    var originalRef = new WeakReference<>(original);
+    original = null;
+    GcFinalization.awaitClear(originalRef);
+    GcFinalization.awaitClear(mapRef);
+    assertThat(cell.peek()).isNull();
+
+    var restored = RunfilesTreeImpl.fromSerializationData(data, cell);
+    var recomputed = restored.getMapping();
+
+    assertThat(recomputed.values()).contains(file);
+    assertThat(cell.peek()).isSameInstanceAs(recomputed);
+    assertThat(restored.getMapping()).isSameInstanceAs(recomputed);
+  }
+
+  @Test
+  public void restoredTreesShareOneCacheDuringConcurrentMappingComputation() throws Exception {
+    var file = generated("parallel-map", key);
+    var original =
+        tree(
+            new Runfiles.Builder("workspace").addArtifact(file).build(),
+            null,
+            true,
+            true,
+            RunfileSymlinksMode.CREATE);
+    var cell = original.mappingCacheForSerialization();
+    var restored = RunfilesTreeImpl.fromSerializationData(original.serializationData(), cell);
+    var ready = new CountDownLatch(4);
+    var start = new CountDownLatch(1);
+    var executor = Executors.newFixedThreadPool(4);
+    var futures = new ArrayList<Future<SortedMap<PathFragment, Artifact>>>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        var selected = i % 2 == 0 ? original : restored;
+        futures.add(
+            executor.submit(
+                () -> {
+                  ready.countDown();
+                  assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                  return selected.getMapping();
+                }));
+      }
+      assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(cell.peek()).isNull();
+      start.countDown();
+      var first = futures.get(0).get(10, TimeUnit.SECONDS);
+      for (var future : futures) {
+        assertThat(future.get(10, TimeUnit.SECONDS)).isSameInstanceAs(first);
+      }
+      assertThat(first.values()).contains(file);
+    } finally {
+      start.countDown();
+      executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  public void disabledMappingCacheCannotAcquireAnotherTreesCacheCell() {
+    var runfiles =
+        new Runfiles.Builder("workspace").addArtifact(generated("no-cache", key)).build();
+    var uncached = tree(runfiles, null, true, false, RunfileSymlinksMode.CREATE);
+    var cached = tree(runfiles, null, true, true, RunfileSymlinksMode.CREATE);
+
+    assertThat(uncached.mappingCacheForSerialization()).isNull();
+    assertThat(
+            RunfilesTreeImpl.fromSerializationData(uncached.serializationData())
+                .mappingCacheForSerialization())
+        .isNull();
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            RunfilesTreeImpl.fromSerializationData(
+                uncached.serializationData(), cached.mappingCacheForSerialization()));
   }
 
   private ActionExecutionValue singleFileValue(FileArtifactValue metadata) {

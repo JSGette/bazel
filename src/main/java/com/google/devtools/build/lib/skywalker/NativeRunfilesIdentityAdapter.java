@@ -50,16 +50,16 @@ import javax.annotation.Nullable;
  * or recovered by this component.
  *
  * <p>The finite identity domain is tree, Runfiles, nonempty nested-set wrapper/backing array,
- * SymlinkEntry, artifact, regular file metadata and rich wrapper. It excludes arbitrary aliases of
- * immutable lists, roots, options, paths and a rich value's separately retained computed metadata
- * proxy. Original semantic fields must remain immutable throughout their graph generation, and
- * callers must exclude concurrent native mutation during publication and restoration. The one
- * admitted native field with a public mutator, Runfiles conflict policy, is checked against the
- * authenticated decoded state before reuse and before commit; detected changes reject restoration.
- * Derived artifact keys have already passed native one-shot assignment; native regular metadata
- * forbids callers from modifying its digest. Only mapping-cache-disabled trees with an already
- * materialized artifact union are accepted. No whole-tree reclamation is claimed: analysis/actions
- * may retain the original closure indefinitely.
+ * SymlinkEntry, artifact, regular file metadata, rich wrapper and its computed metadata proxy. It
+ * excludes arbitrary aliases of immutable lists, roots, options and paths. Original semantic fields
+ * must remain immutable throughout their graph generation, and callers must exclude concurrent
+ * native mutation during publication and restoration. The one admitted native field with a public
+ * mutator, Runfiles conflict policy, is checked against the authenticated decoded state before
+ * reuse and before commit; detected changes reject restoration. Derived artifact keys have already
+ * passed native one-shot assignment; native regular metadata forbids callers from modifying its
+ * digest. Only mapping-cache-disabled trees with an already materialized artifact union are
+ * accepted. No whole-tree reclamation is claimed: analysis/actions may retain the original closure
+ * indefinitely.
  *
  * <p>Charges are declared structural bounds, not measured heap. Caller-owned encoded byte arrays,
  * returned native values and pre-existing native aliases are outside this component's retained byte
@@ -80,6 +80,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   // admits finite maps, partition walks, native wrappers and digest work for 16 files.
   private static final long REBUILD_BYTES = 40L << 20;
   private static final long CODEC_WORK_BYTES = 64L << 20;
+  private static final Class<?> PROXY_CLASS =
+      FileArtifactValue.createSymlinkTreeProxy(new byte[0]).getClass();
 
   public enum Kind {
     ARTIFACT,
@@ -89,7 +91,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     SET,
     RUNFILES,
     TREE,
-    RICH
+    RICH,
+    PROXY
   }
 
   public record Partition(Kind kind, long id, String nativeClass, ImmutableList<Integer> children) {
@@ -288,6 +291,10 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       byte[] bytes = output.toByteArray();
       require(bytes.length <= maximumRecordBytes, "Runfiles identity record exceeds limit");
       Graph graph = Graph.capture(original);
+      // The wire omits the computed proxy. Validate it once against a fresh native computation
+      // after finite shape admission, before authenticating any weak identities. This temporary
+      // mapping/digest work uses the same reserved REBUILD_BYTES workspace as restoration.
+      graph.checkOriginalProxy();
       beforePublishCommit.run();
       var refunds = new ArrayList<ByteBudget.Lease>();
       try {
@@ -631,7 +638,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       throws IOException {
     var buffer = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(buffer)) {
-      out.writeUTF("runfiles-identity-prerequisite-v1");
+      out.writeUTF("runfiles-identity-prerequisite-v2");
       out.writeUTF(authority.toString());
       out.writeUTF(namespace.ownerEpoch().toString());
       out.writeUTF(namespace.graphDatabaseId().toString());
@@ -716,7 +723,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       var childValues = new ArrayList<Object>();
       switch (kind) {
         case ARTIFACT -> checkPath(((Artifact) value).getExecPath().getPathString());
-        case METADATA -> {}
+        case METADATA, PROXY -> {}
         case SYMLINK -> {
           var link = (SymlinkEntry) value;
           checkPath(link.getPath().getPathString());
@@ -765,6 +772,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           childValues.add(data.runfilesTree());
           childValues.addAll(data.files());
           childValues.addAll(data.fileValues());
+          childValues.add(((RunfilesArtifactValue) value).getMetadata());
         }
       }
       require(childValues.size() <= MAX_EDGES - edges, "Runfiles identity edge limit exceeded");
@@ -780,6 +788,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     private static Kind kind(Object value) throws IOException {
       if (value instanceof Artifact) {
         return Kind.ARTIFACT;
+      }
+      if (value.getClass() == PROXY_CLASS) {
+        return Kind.PROXY;
       }
       if (value instanceof FileArtifactValue) {
         return Kind.METADATA;
@@ -829,6 +840,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
     }
 
+    void checkOriginalProxy() throws IOException {
+      var original = (RunfilesArtifactValue) nodes.get(rich).value;
+      var expected = original.withOverriddenRunfilesTree(original.getRunfilesTree()).getMetadata();
+      require(
+          original.getMetadata().getClass() == PROXY_CLASS
+              && expected.equals(original.getMetadata()),
+          "Runfiles identity original metadata proxy is inconsistent with native contents");
+    }
+
     void checkMutableFields(Object[] observed) throws IOException {
       // Validate every partition, even if a live rich/tree shortcut bypasses its reconstruction.
       // Native public policy mutation is legal, but reusing changed state under old bytes is not.
@@ -838,6 +858,13 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
               ((Runfiles) observed[i]).serializationData().conflictPolicy()
                   == ((Runfiles) nodes.get(i).value).serializationData().conflictPolicy(),
               "Runfiles identity conflict policy changed within generation");
+        }
+        if (nodes.get(i).kind == Kind.PROXY && observed[i] != null) {
+          // The decoded native proxy is the LEFT operand. Check even when a live rich shortcut
+          // would otherwise bypass reconstruction, and repeat after the precommit test seam.
+          require(
+              observed[i].getClass() == PROXY_CLASS && nodes.get(i).value.equals(observed[i]),
+              "Runfiles identity metadata proxy changed within generation");
         }
       }
     }
@@ -863,7 +890,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
       result[index] =
           switch (node.kind) {
-            case ARTIFACT, METADATA -> node.value;
+            case ARTIFACT, METADATA, PROXY -> node.value;
             case ARRAY -> children;
             case SYMLINK ->
                 SymlinkEntry.fromSerialization(
@@ -910,13 +937,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                 values.add((FileArtifactValue) children[1 + count + i]);
               }
               yield new RunfilesArtifactValue(
-                  (RunfilesTreeImpl) children[0],
-                  files.build(),
-                  values.build(),
-                  ImmutableList.of(),
-                  ImmutableList.of(),
-                  ImmutableList.of(),
-                  ImmutableList.of());
+                      (RunfilesTreeImpl) children[0],
+                      files.build(),
+                      values.build(),
+                      ImmutableList.of(),
+                      ImmutableList.of(),
+                      ImmutableList.of(),
+                      ImmutableList.of())
+                  .withCanonicalMetadataForSerialization(
+                      (FileArtifactValue) children[1 + 2 * count]);
             }
           };
       return result[index];

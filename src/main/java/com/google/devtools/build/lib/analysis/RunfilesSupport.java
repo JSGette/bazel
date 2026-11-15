@@ -96,8 +96,27 @@ public final class RunfilesSupport {
   @VisibleForTesting
   public static class RunfilesTreeImpl implements RunfilesTree {
 
-    private static final WeakReference<SortedMap<PathFragment, Artifact>> NOT_YET_COMPUTED =
-        new WeakReference<>(null);
+    /**
+     * An optional cache's identity, without ownership of the tree, runfiles or mapping contents.
+     *
+     * <p>Restored trees can share this cell after their caller authenticates their semantic fields
+     * and canonical artifacts. Keeping only this cell alive does not keep the mapping alive. The
+     * cell also tracks a mapping computed after the original tree was serialized.
+     */
+    @VisibleForSerialization
+    public static final class MappingCache {
+      private volatile WeakReference<SortedMap<PathFragment, Artifact>> mapping =
+          new WeakReference<>(null);
+
+      private MappingCache() {}
+
+      /** Reads the current weak referent without computing a mapping or invoking callbacks. */
+      @Nullable
+      @VisibleForSerialization
+      public SortedMap<PathFragment, Artifact> peek() {
+        return mapping.get();
+      }
+    }
 
     private final PathFragment execPath;
     private final Runfiles runfiles;
@@ -109,16 +128,16 @@ public final class RunfilesSupport {
      *
      * <ul>
      *   <li>null if caching is not desired
-     *   <li>A weak reference pointing to null if the cached value is not available (either {@link
-     *       #NOT_YET_COMPUTED} or flushed from RAM)
-     *   <li>A weak reference to the cached value
+     *   <li>A cell whose weak reference points to null if a mapping has not been computed or was
+     *       collected
+     *   <li>A cell with a weak reference to the cached value
      * </ul>
      *
      * <p>Using weak references is preferable to soft references because {@link
      * com.google.devtools.build.lib.runtime.GcThrashingDetector} may throw a manual OOM before all
      * soft references are collected. See b/322474776.
      */
-    @Nullable private volatile WeakReference<SortedMap<PathFragment, Artifact>> cachedMapping;
+    @Nullable private final MappingCache mappingCache;
 
     private final boolean buildRunfileLinks;
     private final RunfileSymlinksMode runfileSymlinksMode;
@@ -131,13 +150,31 @@ public final class RunfilesSupport {
         boolean buildRunfileLinks,
         boolean cacheMapping,
         RunfileSymlinksMode runfileSymlinksMode) {
+      this(
+          execPath,
+          runfiles,
+          repoMappingManifest,
+          originatingTargetRoot,
+          buildRunfileLinks,
+          cacheMapping ? new MappingCache() : null,
+          runfileSymlinksMode);
+    }
+
+    private RunfilesTreeImpl(
+        PathFragment execPath,
+        Runfiles runfiles,
+        @Nullable Artifact repoMappingManifest,
+        @Nullable ArtifactRoot originatingTargetRoot,
+        boolean buildRunfileLinks,
+        @Nullable MappingCache mappingCache,
+        RunfileSymlinksMode runfileSymlinksMode) {
       this.execPath = execPath;
       this.runfiles = runfiles;
       this.repoMappingManifest = repoMappingManifest;
       this.originatingTargetRoot = originatingTargetRoot;
       this.buildRunfileLinks = buildRunfileLinks;
       this.runfileSymlinksMode = runfileSymlinksMode;
-      this.cachedMapping = cacheMapping ? NOT_YET_COMPUTED : null;
+      this.mappingCache = mappingCache;
     }
 
     @VisibleForTesting
@@ -172,7 +209,7 @@ public final class RunfilesSupport {
           repoMappingManifest,
           originatingTargetRoot,
           buildRunfileLinks,
-          cachedMapping != null,
+          mappingCache != null,
           runfileSymlinksMode);
     }
 
@@ -189,6 +226,34 @@ public final class RunfilesSupport {
           checkNotNull(data.runfileSymlinksMode()));
     }
 
+    /** Returns the existing cache cell, or null when mapping caching is disabled. */
+    @Nullable
+    @VisibleForSerialization
+    public MappingCache mappingCacheForSerialization() {
+      return mappingCache;
+    }
+
+    /**
+     * Restores a tree using an authenticated original cache cell without computing its mapping.
+     *
+     * <p>The caller must verify that this cell belongs to the same semantic tree generation and
+     * that any live mapping agrees with its canonical artifact identities. This low-level seam does
+     * not authenticate arbitrary cells or prevent concurrent mutation of an escaped map.
+     */
+    @VisibleForSerialization
+    public static RunfilesTreeImpl fromSerializationData(
+        SerializationData data, MappingCache authenticatedCache) {
+      checkState(data.cacheMapping(), "Cannot attach a mapping cache when caching is disabled");
+      return new RunfilesTreeImpl(
+          checkNotNull(data.execPath()),
+          checkNotNull(data.runfiles()),
+          data.repoMappingManifest(),
+          data.originatingTargetRoot(),
+          data.buildRunfileLinks(),
+          checkNotNull(authenticatedCache),
+          checkNotNull(data.runfileSymlinksMode()));
+    }
+
     @Override
     public PathFragment getExecPath() {
       return execPath;
@@ -196,23 +261,23 @@ public final class RunfilesSupport {
 
     @Override
     public SortedMap<PathFragment, Artifact> getMapping() {
-      if (cachedMapping == null) {
+      if (mappingCache == null) {
         return runfiles.getRunfilesInputs(repoMappingManifest, originatingTargetRoot);
       }
 
-      SortedMap<PathFragment, Artifact> result = cachedMapping.get();
+      SortedMap<PathFragment, Artifact> result = mappingCache.mapping.get();
       if (result != null) {
         return result;
       }
 
-      synchronized (this) {
-        result = cachedMapping.get();
+      synchronized (mappingCache) {
+        result = mappingCache.mapping.get();
         if (result != null) {
           return result;
         }
 
         result = runfiles.getRunfilesInputs(repoMappingManifest, originatingTargetRoot);
-        cachedMapping = new WeakReference<>(result);
+        mappingCache.mapping = new WeakReference<>(result);
         return result;
       }
     }
@@ -250,7 +315,7 @@ public final class RunfilesSupport {
 
     @Override
     public boolean isMappingCached() {
-      return cachedMapping != null;
+      return mappingCache != null;
     }
 
     @Override
@@ -276,8 +341,8 @@ public final class RunfilesSupport {
 
     @Override
     public boolean containsConstantMetadata() {
-      if (cachedMapping != null) {
-        SortedMap<PathFragment, Artifact> mapping = cachedMapping.get();
+      if (mappingCache != null) {
+        SortedMap<PathFragment, Artifact> mapping = mappingCache.peek();
         if (mapping != null) {
           return mapping.values().stream()
               .anyMatch(artifact -> artifact != null && artifact.isConstantMetadata());

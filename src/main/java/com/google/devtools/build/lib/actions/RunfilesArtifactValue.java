@@ -76,6 +76,7 @@ public final class RunfilesArtifactValue implements RichArtifactData {
         runfilesTree, files, fileValues, trees, treeValues, filesets, filesetValues);
   }
 
+  @AutoCodec.Instantiator
   public RunfilesArtifactValue(
       RunfilesTree runfilesTree,
       ImmutableList<Artifact> files,
@@ -101,6 +102,34 @@ public final class RunfilesArtifactValue implements RichArtifactData {
     // Compute the digest of this runfiles tree by combining its layout and the digests of every
     // artifact it references.
     this.metadata = FileArtifactValue.createSymlinkTreeProxy(computeDigest());
+  }
+
+  private RunfilesArtifactValue(RunfilesArtifactValue original, FileArtifactValue metadata) {
+    this.metadata = metadata;
+    this.runfilesTree = original.runfilesTree;
+    this.files = original.files;
+    this.fileValues = original.fileValues;
+    this.trees = original.trees;
+    this.treeValues = original.treeValues;
+    this.filesets = original.filesets;
+    this.filesetValues = original.filesetValues;
+  }
+
+  /**
+   * Reuses an authenticated live metadata proxy after native construction validated its contents.
+   *
+   * <p>The receiver's metadata was computed by the native constructor. Its exact class and LEFT
+   * equality must accept the supplied proxy; an unknown implementation cannot claim compatibility.
+   * This immutable copy performs no mapping/digest recomputation and does not mutate either value.
+   * Callers must separately authenticate the proxy's identity and exclude native digest mutation.
+   */
+  @VisibleForSerialization
+  public RunfilesArtifactValue withCanonicalMetadataForSerialization(FileArtifactValue canonical) {
+    checkNotNull(canonical);
+    checkArgument(
+        canonical.getClass() == metadata.getClass() && metadata.equals(canonical),
+        "Canonical runfiles metadata differs from the computed native proxy");
+    return canonical == metadata ? this : new RunfilesArtifactValue(this, canonical);
   }
 
   private byte[] computeDigest() {
