@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -181,6 +182,7 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
     assertThat(records).isAtMost(64);
     assertThat(summaries).isEqualTo(1);
     assertThat(runfilesFound).isTrue();
+    assertDoesNotContainEvent("SkyWalker runfiles-shape survey v3 ");
     assertThat(
             getSkyframeExecutor()
                 .getSkyWalkerActionValuePagerForTesting()
@@ -194,12 +196,171 @@ public final class SkyWalkerActionPagingIntegrationTest extends BuildIntegration
     writeDiagnosticRunfilesFixture();
     buildTarget("//diagnostics:tool");
     assertDoesNotContainEvent("SkyWalker action-payload rejection ");
+    assertDoesNotContainEvent("SkyWalker runfiles-shape survey v3 ");
     assertThat(
             getSkyframeExecutor()
                 .getSkyWalkerActionValuePagerForTesting()
                 .snapshot()
                 .unsupportedValues())
         .isAtLeast(1);
+  }
+
+  /**
+   * Native consumer scalars only; the integration oracle retains no payload or metadata aliases.
+   */
+  private record SurveyInputs(int files, int trees, int filesets, String output) {}
+
+  @Test(timeout = 120000)
+  public void runfilesShapeSurveyReportsActualNativeInputsAndCoexistsWithV2Rejections()
+      throws Exception {
+    addOptions(
+        "--experimental_skywalker_runfiles_shape_survey",
+        "--experimental_skywalker_paging_budget_bytes=67108864",
+        "--experimental_skywalker_trace");
+    writeSurveyRunfilesFixture();
+    var nativeInputs = new AtomicReference<SurveyInputs>();
+    var observerFailure = new AtomicReference<Throwable>();
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void spawn(SpawnExecutedEvent event) {
+            if (!"//survey:consume"
+                .equals(String.valueOf(event.getActionMetadata().getOwner().getLabel()))) {
+              return;
+            }
+            try {
+              var runfilesInput =
+                  Iterables.getOnlyElement(
+                      event.getSpawn().getInputFiles().flatten().stream()
+                          .filter(
+                              input ->
+                                  input instanceof Artifact artifact && artifact.isRunfilesTree())
+                          .toList());
+              var rich =
+                  checkNotNull(event.getInputMetadataProvider().getRunfilesMetadata(runfilesInput));
+              var data = rich.serializationData();
+              assertThat(data.files()).hasSize(data.fileValues().size());
+              assertThat(data.trees()).isEmpty();
+              assertThat(data.filesets()).isEmpty();
+              var paths = data.files().stream().map(Artifact::getExecPathString).toList();
+              assertThat(paths).contains("survey/data.txt");
+              assertThat(paths.stream().anyMatch(path -> path.endsWith("/survey/tool"))).isTrue();
+              assertThat(event.getExitCode()).isEqualTo(0);
+              assertThat(
+                      nativeInputs.compareAndSet(
+                          null,
+                          new SurveyInputs(
+                              data.files().size(),
+                              data.trees().size(),
+                              data.filesets().size(),
+                              FileSystemUtils.readContentAsLatin1(
+                                  event.getActionMetadata().getPrimaryOutput().getPath()))))
+                  .isTrue();
+            } catch (Exception | AssertionError failure) {
+              observerFailure.compareAndSet(null, failure);
+            }
+          }
+        });
+
+    buildTarget("//survey:consume");
+
+    assertThat(observerFailure.get()).isNull();
+    var expected = checkNotNull(nativeInputs.get());
+    assertThat(expected.output()).isEqualTo("survey-native-data\n");
+    String prefix = "SkyWalker runfiles-shape survey v3 ";
+    int records = 0;
+    int summaries = 0;
+    int oldRecords = 0;
+    int oldSummaries = 0;
+    for (var event : events.collector()) {
+      String message = event.getMessage();
+      if (message.startsWith(prefix)) {
+        if (message.contains("\"type\":\"record\"")) {
+          records++;
+          assertThat(surveyNumber(message, "sequence")).isEqualTo(1);
+          assertThat(surveyNumber(message, "files_total")).isEqualTo(expected.files());
+          assertThat(surveyNumber(message, "files_visited")).isEqualTo(expected.files());
+          assertThat(surveyNumber(message, "trees_total")).isEqualTo(expected.trees());
+          assertThat(surveyNumber(message, "filesets_total")).isEqualTo(expected.filesets());
+          assertThat(surveyNumber(message, "unique_objects")).isGreaterThan(0);
+          assertThat(surveyNumber(message, "examined_edges")).isGreaterThan(0);
+          assertThat(surveyNumber(message, "maximum_depth")).isGreaterThan(0);
+          assertThat(message).contains("\"entry_census_complete\":true");
+          assertThat(message).contains("\"topology_complete\":true");
+          assertThat(message).contains("\"paths_complete\":true");
+          assertThat(message).contains("\"truncated\":false");
+        } else {
+          summaries++;
+          assertThat(message).contains("\"type\":\"summary\"");
+          assertThat(surveyNumber(message, "eligible")).isEqualTo(1);
+          assertThat(surveyNumber(message, "records")).isEqualTo(1);
+          assertThat(surveyNumber(message, "complete")).isEqualTo(1);
+          for (String counter :
+              List.of(
+                  "truncated", "budget_skipped", "concurrency_skipped", "record_limit_skipped")) {
+            assertThat(surveyNumber(message, counter)).isEqualTo(0);
+          }
+        }
+      } else if (message.startsWith("SkyWalker action-payload rejection ")) {
+        if (message.contains("\"type\":\"summary\"")) {
+          oldSummaries++;
+          assertThat(message).contains("\"omitted\":0");
+        } else if (message.contains("\"action_label\":\"//survey:tool\"")
+            && message.contains("\"mnemonic\":\"RunfilesTree\"")) {
+          oldRecords++;
+          // The existing v2 rejection schema still describes one output marker and separate
+          // inner input metadata. The v3 census must not count that output as another input.
+          assertThat(surveyNumber(message, "file_outputs")).isEqualTo(1);
+          assertThat(message).contains("\"inner\":{\"kind\":\"runfiles\"");
+          assertThat(surveyNumber(message, "files")).isEqualTo(expected.files());
+          assertThat(message).contains("RunfilesArtifactValue");
+        }
+      }
+    }
+    assertThat(records).isEqualTo(1);
+    assertThat(summaries).isEqualTo(1);
+    assertThat(oldRecords).isEqualTo(1);
+    assertThat(oldSummaries).isEqualTo(1);
+  }
+
+  private static long surveyNumber(String message, String name) {
+    var matcher =
+        Pattern.compile("\"" + Pattern.quote(name) + "\"\\s*:\\s*([0-9]+)(?=,|})").matcher(message);
+    assertThat(matcher.find()).isTrue();
+    long value = Long.parseLong(matcher.group(1));
+    assertThat(matcher.find()).isFalse();
+    return value;
+  }
+
+  private void writeSurveyRunfilesFixture() throws Exception {
+    write("survey/data.txt", "survey-native-data");
+    write(
+        "survey/defs.bzl",
+        """
+        def _tool(ctx):
+            exe = ctx.actions.declare_file(ctx.label.name)
+            script = "#!/bin/sh\\nset -eu\\ncat \\\"$0.runfiles/%s/%s\\\" > \\\"$1\\\"\\n" % (ctx.workspace_name, ctx.file.data.short_path)
+            ctx.actions.write(exe, script, is_executable = True)
+            return DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [exe, ctx.file.data]))
+
+        tool = rule(implementation = _tool, executable = True,
+                    attrs = {"data": attr.label(allow_single_file = True)})
+
+        def _consume(ctx):
+            out = ctx.actions.declare_file(ctx.label.name + ".out")
+            ctx.actions.run(executable = ctx.executable.tool,
+                            tools = [ctx.attr.tool[DefaultInfo].files_to_run],
+                            outputs = [out], arguments = [out.path], mnemonic = "SurveyConsumer")
+            return DefaultInfo(files = depset([out]))
+
+        consume = rule(implementation = _consume,
+                       attrs = {"tool": attr.label(executable = True, cfg = "exec")})
+        """);
+    write(
+        "survey/BUILD",
+        "load(':defs.bzl', 'tool', 'consume')",
+        "tool(name='tool', data='data.txt')",
+        "consume(name='consume', tool=':tool')");
   }
 
   private void writeDiagnosticRunfilesFixture() throws Exception {

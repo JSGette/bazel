@@ -231,6 +231,7 @@ public final class SkyframeActionExecutor {
       completedActionValueFactory;
 
   @Nullable private SkyWalkerActionPayloadDiagnostics actionPayloadDiagnostics;
+  @Nullable private SkyWalkerRunfilesShapeSurvey runfilesShapeSurvey;
 
   @Nullable private volatile NativeExecutionTrace nativeExecutionTrace;
 
@@ -451,8 +452,19 @@ public final class SkyframeActionExecutor {
     completedActionValueFactory = factory;
   }
 
+  /**
+   * Installs only command-local scalar survey state; workspace admission occurs per observation.
+   */
+  void setRunfilesShapeSurvey(@Nullable SkyWalkerRunfilesShapeSurvey survey) {
+    runfilesShapeSurvey = survey;
+  }
+
   SkyValue referenceCompletedActionValue(
       ActionLookupData key, Action action, ActionExecutionValue value) {
+    var survey = runfilesShapeSurvey;
+    if (survey != null) {
+      survey.observe(key, value);
+    }
     var factory = completedActionValueFactory;
     if (factory == null) {
       return value;
@@ -606,6 +618,8 @@ public final class SkyframeActionExecutor {
     }
     var diagnostics = actionPayloadDiagnostics;
     actionPayloadDiagnostics = null;
+    var survey = runfilesShapeSurvey;
+    runfilesShapeSurvey = null;
     // These may transitively holds a bunch of heavy objects, so it's important to clear it at the
     // end of a build.
     this.reporter = null;
@@ -625,6 +639,9 @@ public final class SkyframeActionExecutor {
     this.actionConcurrencyMeter = null;
     if (diagnostics != null) {
       diagnostics.finish();
+    }
+    if (survey != null) {
+      survey.finish();
     }
   }
 

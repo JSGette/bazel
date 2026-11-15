@@ -584,6 +584,20 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerTrace();
 
   @Option(
+      name = "experimental_skywalker_runfiles_shape_survey",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION, OptionEffectTag.TERMINAL_OUTPUT},
+      help =
+          "Survey bounded resident runfiles structure and metadata classes using shared paging"
+              + " workspace admission. Requires SkyWalker; independent of optional payload paging."
+              + " Emits separate v3 scalar records with explicit skips/truncation, performs no"
+              + " mapping construction or filesystem reads, and does not change paging limits."
+              + " This is not a whole-closure census, heap bound or performance qualification.")
+  public abstract boolean getSkyWalkerRunfilesShapeSurvey();
+
+  @Option(
       name = "experimental_skywalker_native_trace",
       defaultValue = "",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

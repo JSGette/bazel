@@ -2976,6 +2976,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     boolean keepStateAfterBuild =
         tracksStateForIncrementality()
             && options.getOptions(KeepStateAfterBuildOption.class).getKeepStateAfterBuild();
+    skyframeActionExecutor.setRunfilesShapeSurvey(
+        SkyWalkerRunfilesShapeSurvey.create(
+            options.getOptions(BuildRequestOptions.class).getSkyWalkerRunfilesShapeSurvey(),
+            reporter,
+            skyWalkerPagingBuffers));
     skyframeActionExecutor.prepareForExecution(
         reporter,
         executor,

@@ -2260,6 +2260,7 @@ java_library(
     srcs = [
         "RewoundActionOutputChecker.java",
         "SkyWalkerActionPayloadDiagnostics.java",
+        "SkyWalkerRunfilesShapeSurvey.java",
         "SkyframeActionExecutor.java",
     ],
     deps = [
@@ -2289,6 +2290,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/actions:thread_state_receiver",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
         "//src/main/java/com/google/devtools/build/lib/analysis:runfiles",
+        "//src/main/java/com/google/devtools/build/lib/analysis:symlink_entry",
         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
         "//src/main/java/com/google/devtools/build/lib/analysis/config:core_options",
         "//src/main/java/com/google/devtools/build/lib/bugreport",
@@ -2301,6 +2303,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
         "//src/main/java/com/google/devtools/build/lib/profiler",
         "//src/main/java/com/google/devtools/build/lib/runtime:keep_going_option",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
         "//src/main/java/com/google/devtools/build/lib/util:crash_failure_details",
         "//src/main/java/com/google/devtools/build/lib/util:detailed_exit_code",
         "//src/main/java/com/google/devtools/build/lib/util/io",

@@ -280,6 +280,10 @@ public class BuildTool {
       }
       long actionPayloadTarget = request.getBuildOptions().getSkyWalkerActionPayloadTargetBytes();
       long pagingBudget = request.getBuildOptions().getSkyWalkerPagingBudgetBytes();
+      if (request.getBuildOptions().getSkyWalkerRunfilesShapeSurvey()
+          && !request.getBuildOptions().getSkyWalker()) {
+        throw new OptionsParsingException("Runfiles shape survey requires SkyWalker");
+      }
       boolean runfilesPaging = request.getBuildOptions().getSkyWalkerPageRunfilesValues();
       if (pagingBudget < (8L << 20)
           || (pagingBudget != (8L << 20) && !request.getBuildOptions().getSkyWalker())) {
