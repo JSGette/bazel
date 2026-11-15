@@ -6,6 +6,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact;
@@ -17,6 +18,7 @@ import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
@@ -36,6 +38,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.util.Arrays;
 import java.util.SortedMap;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -46,6 +49,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -111,6 +115,320 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
         .findFirst()
         .orElseThrow()
         .id();
+  }
+
+  private record Shape(ActionLookupData key, ActionExecutionValue value, Object[] children) {}
+
+  /** Fresh uninterned arrays and artifacts let the cold test actually release every partition. */
+  private Shape shape(
+      String name, int depth, Function<ImmutableList<Artifact>, Object[]> childrenFactory) {
+    return shape(name, depth, "walk/first", childrenFactory);
+  }
+
+  private Shape shape(
+      String name,
+      int depth,
+      String firstPath,
+      Function<ImmutableList<Artifact>, Object[]> childrenFactory) {
+    var template = produce(name, sharedArtifacts());
+    var root = sharedArtifacts().toList().getFirst().getRoot();
+    var files =
+        ImmutableList.<Artifact>of(
+            new SourceArtifact(root, PathFragment.create(firstPath), ArtifactOwner.NULL_OWNER),
+            new SourceArtifact(root, PathFragment.create("walk/second"), ArtifactOwner.NULL_OWNER));
+    Object[] children = childrenFactory.apply(files);
+    var artifacts =
+        NestedSet.<Artifact>forDeserialization(Order.COMPILE_ORDER, depth, children, null, 0);
+    var cached =
+        NestedSet.<Artifact>forDeserialization(Order.STABLE_ORDER, depth, children, null, 0);
+    var runfiles =
+        Runfiles.fromSerializationData(
+            new Runfiles.SerializationData(
+                "workspace",
+                artifacts,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                Runfiles.ConflictPolicy.WARN,
+                cached));
+    var treeData =
+        ((RunfilesTreeImpl) rich(template.value()).getRunfilesTree()).serializationData();
+    var tree =
+        RunfilesTreeImpl.fromSerializationData(
+            new RunfilesTreeImpl.SerializationData(
+                treeData.execPath(),
+                runfiles,
+                null,
+                null,
+                false,
+                false,
+                treeData.runfileSymlinksMode()));
+    var rich =
+        new RunfilesArtifactValue(
+            tree,
+            files,
+            ImmutableList.of(
+                FileArtifactValue.createForNormalFile(new byte[] {1}, null, 1),
+                FileArtifactValue.createForNormalFile(new byte[] {2}, null, 2)),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of());
+    var output = template.value().getAllFileValues().keySet().iterator().next();
+    return new Shape(
+        template.key(),
+        ActionExecutionValue.create(
+            ImmutableMap.of(output, FileArtifactValue.RUNFILES_TREE_MARKER),
+            ImmutableMap.of(),
+            rich,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER)),
+        children);
+  }
+
+  @Test
+  public void iterativeWalkCountsSharedEdgesAndKeepsPreorderPartitions() throws Exception {
+    var shape =
+        shape(
+            "walk-diamond",
+            3,
+            files -> {
+              Object[] shared = files.toArray();
+              return new Object[] {shared, shared};
+            });
+    var stats = NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value());
+    assertThat(stats.nodes()).isEqualTo(13);
+    assertThat(stats.examinedEdges()).isEqualTo(19);
+    assertThat(stats.maximumDepth()).isEqualTo(6);
+    int outputChars =
+        shape.value().getAllFileValues().keySet().iterator().next().getExecPathString().length();
+    assertThat(stats.pathCharacters())
+        .isEqualTo(2 * outputChars + "walk/first".length() + "walk/second".length());
+    var page = encodeValue(shape.key(), shape.value());
+    var partitions = descriptor(page).partitions();
+    assertThat(partitions.stream().map(Partition::kind).toList())
+        .containsExactly(
+            Kind.ARTIFACT,
+            Kind.RICH,
+            Kind.TREE,
+            Kind.RUNFILES,
+            Kind.SET,
+            Kind.ARRAY,
+            Kind.ARRAY,
+            Kind.ARTIFACT,
+            Kind.ARTIFACT,
+            Kind.SET,
+            Kind.METADATA,
+            Kind.METADATA,
+            Kind.PROXY)
+        .inOrder();
+    assertThat(partitions.get(5).children()).containsExactly(6, 6).inOrder();
+    assertThat(partitions.get(6).children()).containsExactly(7, 8).inOrder();
+    assertThat(partitions.get(9).children()).containsExactly(5);
+    assertThat(stats.examinedEdges())
+        .isEqualTo(partitions.stream().mapToInt(p -> p.children().size()).sum());
+    try (var attempt = adapter.newAttempt()) {
+      var restored =
+          adapter.restore(
+              descriptor(page).owner(), page.key(), descriptor(page), page.bytes(), attempt);
+      assertThat(rich(restored).getRunfilesTree())
+          .isSameInstanceAs(rich(shape.value()).getRunfilesTree());
+      var work = attempt.traversalForTesting();
+      assertThat(work.reconstructionPasses()).isEqualTo(1);
+      assertThat(work.rebuildNodeVisits()).isEqualTo(13);
+      // Only TREE validates its children when all other canonical native aliases remain live.
+      assertThat(work.rebuildEdgeVisits()).isEqualTo(3);
+    }
+    Reference.reachabilityFence(shape);
+  }
+
+  @Test
+  public void iterativeWalkKeepsEqualDistinctArraysAndRejectsGrayCycle() throws Exception {
+    var shape = shape("walk-distinct", 3, files -> new Object[] {files.toArray(), files.toArray()});
+    var page = encodeValue(shape.key(), shape.value());
+    var partitions = descriptor(page).partitions();
+    assertThat(NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value()).nodes())
+        .isEqualTo(14);
+    assertThat(partitions.get(5).children()).containsExactly(6, 9).inOrder();
+    long used = budget.snapshot().usedBytes();
+    Object detachedChild = shape.children()[0];
+    shape.children()[0] = shape.children();
+    var failure =
+        assertThrows(
+            IOException.class,
+            () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value()));
+    assertThat(failure).hasMessageThat().contains("Cyclic runfiles identity graph");
+    // Production still lets the strict codec reject this malformed producer first.
+    assertThrows(IOException.class, () -> encodeValue(shape.key(), shape.value()));
+    assertThat(adapter.snapshot().pages()).isEqualTo(1);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(shape);
+    Reference.reachabilityFence(detachedChild);
+  }
+
+  private static Object[] chain(ImmutableList<Artifact> files, int arrays) {
+    Object[] children = files.toArray();
+    for (int i = 1; i < arrays; i++) {
+      children = new Object[] {children, files.getFirst()};
+    }
+    return children;
+  }
+
+  @Test
+  public void iterativeWalkPreservesExactDepthBoundary() throws Exception {
+    var allowed = shape("walk-depth", 29, files -> chain(files, 28));
+    assertThat(NativeRunfilesIdentityAdapter.inspectGraphForTesting(allowed.value()).maximumDepth())
+        .isEqualTo(32);
+    var page = encodeValue(allowed.key(), allowed.value());
+    assertThat(rich(reload(page)).getRunfilesTree())
+        .isSameInstanceAs(rich(allowed.value()).getRunfilesTree());
+    var denied = shape("walk-depth-overflow", 30, files -> chain(files, 29));
+    long used = budget.snapshot().usedBytes();
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(denied.value())))
+        .hasMessageThat()
+        .contains("too deep");
+    assertThrows(IOException.class, () -> encodeValue(denied.key(), denied.value()));
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(allowed);
+  }
+
+  private static Object[] denseEdges(ImmutableList<Artifact> files, int finalWidth) {
+    Object[] branches = new Object[8];
+    for (int i = 0; i < branches.length; i++) {
+      Object[] branch = new Object[i == 7 ? finalWidth : 32];
+      for (int j = 0; j < branch.length; j++) {
+        branch[j] = files.get(j % 2);
+      }
+      branches[i] = branch;
+    }
+    return branches;
+  }
+
+  @Test
+  public void iterativeWalkChargesRepeatedLeafEdgesAtExactEdgeBoundary() throws Exception {
+    var allowed = shape("walk-edges", 3, files -> denseEdges(files, 9));
+    var stats = NativeRunfilesIdentityAdapter.inspectGraphForTesting(allowed.value());
+    assertThat(stats.examinedEdges()).isEqualTo(256);
+    var page = encodeValue(allowed.key(), allowed.value());
+    assertThat(descriptor(page).partitions().size()).isEqualTo(stats.nodes());
+    var denied = shape("walk-edges-overflow", 3, files -> denseEdges(files, 10));
+    long used = budget.snapshot().usedBytes();
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(denied.value())))
+        .hasMessageThat()
+        .contains("edge limit");
+    assertThrows(IOException.class, () -> encodeValue(denied.key(), denied.value()));
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+    Reference.reachabilityFence(allowed);
+  }
+
+  @Test
+  public void iterativeWalkRejectsWideArraysAndBoundedPathsWithoutAdmission() throws Exception {
+    var wide =
+        shape(
+            "walk-wide",
+            2,
+            files -> {
+              Object[] result = new Object[33];
+              Arrays.fill(result, files.getFirst());
+              result[32] = files.get(1);
+              return result;
+            });
+    long used = budget.snapshot().usedBytes();
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(wide.value())))
+        .hasMessageThat()
+        .contains("too wide");
+    assertThrows(IOException.class, () -> encodeValue(wide.key(), wide.value()));
+    for (String path : ImmutableList.of("x".repeat(257), "a/".repeat(16) + "x")) {
+      var shape = shape("walk-path", 2, path, ImmutableList::toArray);
+      assertThrows(
+          IOException.class,
+          () -> NativeRunfilesIdentityAdapter.inspectGraphForTesting(shape.value()));
+      assertThrows(IOException.class, () -> encodeValue(shape.key(), shape.value()));
+    }
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(used);
+  }
+
+  private record ColdShape(Page page, ImmutableList<WeakReference<Object>> originals) {}
+
+  private ColdShape coldShape() throws Exception {
+    var shape =
+        shape(
+            "walk-cold",
+            3,
+            files -> {
+              Object[] shared = files.toArray();
+              return new Object[] {shared, shared};
+            });
+    var original = rich(shape.value());
+    var tree = (RunfilesTreeImpl) original.getRunfilesTree();
+    var runfiles = tree.serializationData().runfiles();
+    var data = original.serializationData();
+    var objects =
+        ImmutableList.<Object>of(
+            shape.value(),
+            shape.value().getAllFileValues().keySet().iterator().next(),
+            original,
+            original.getMetadata(),
+            tree,
+            runfiles,
+            runfiles.serializationData().artifacts(),
+            runfiles.serializationData().cachedAllArtifacts(),
+            shape.children(),
+            shape.children()[0],
+            data.files().get(0),
+            data.files().get(1),
+            data.fileValues().get(0),
+            data.fileValues().get(1));
+    return new ColdShape(
+        encodeValue(shape.key(), shape.value()),
+        objects.stream().map(WeakReference<Object>::new).collect(ImmutableList.toImmutableList()));
+  }
+
+  @Test(timeout = 60000)
+  public void iterativePostorderRebuildsEntireColdClosureWithLinearStructuralWork()
+      throws Exception {
+    var cold = coldShape();
+    for (var original : cold.originals()) {
+      GcFinalization.awaitClear(original);
+    }
+    adapter.collect();
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+    var page = cold.page();
+    try (var attempt = adapter.newAttempt()) {
+      var restored =
+          adapter.restore(
+              descriptor(page).owner(), page.key(), descriptor(page), page.bytes(), attempt);
+      var runfiles =
+          ((RunfilesTreeImpl) rich(restored).getRunfilesTree())
+              .serializationData()
+              .runfiles()
+              .serializationData();
+      Object[] children = (Object[]) runfiles.artifacts().getChildren();
+      assertThat(children[0]).isSameInstanceAs(children[1]);
+      assertThat(runfiles.cachedAllArtifacts().getChildren()).isSameInstanceAs(children);
+      assertThat(((Object[]) children[0])[0])
+          .isSameInstanceAs(rich(restored).serializationData().files().get(0));
+      assertThat(((Object[]) children[0])[1])
+          .isSameInstanceAs(rich(restored).serializationData().files().get(1));
+      var stats = attempt.traversalForTesting();
+      assertThat(stats.nodes()).isEqualTo(13);
+      assertThat(stats.examinedEdges()).isEqualTo(19);
+      assertThat(stats.reconstructionPasses()).isEqualTo(1);
+      assertThat(stats.rebuildNodeVisits()).isEqualTo(13);
+      assertThat(stats.rebuildEdgeVisits()).isEqualTo(19);
+      assertThat(adapter.snapshot().livePartitions()).isEqualTo(13);
+      Reference.reachabilityFence(restored);
+    }
   }
 
   @Test

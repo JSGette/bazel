@@ -29,6 +29,7 @@ import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -135,6 +136,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   private static final int MAX_EDGES = 256;
   private static final int MAX_FILES = 16;
   private static final int MAX_ATTEMPTS = 4;
+  // The old inclusive 0..MAX_NODES loop allowed exactly 65 passes, independently of four attempts.
+  private static final int MAX_RECONSTRUCTION_PASSES = 65;
   private static final int MAX_MAPPING_ENTRIES = 258;
   private static final long CACHE_OWNER_BYTES = 256;
   private static final long SLOT_BYTES = 1024;
@@ -202,6 +205,75 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   public record Snapshot(
       int pages, int livePartitions, int attempts, long budgetBytes, boolean closed) {}
+
+  /** Scalars only; inspection never retains the native graph or installs an identity. */
+  record TraversalStats(
+      int nodes,
+      int examinedEdges,
+      int maximumDepth,
+      int pathCharacters,
+      int reconstructionPasses,
+      int rebuildNodeVisits,
+      int rebuildEdgeVisits) {}
+
+  static TraversalStats inspectGraphForTesting(ActionExecutionValue value) throws IOException {
+    return Graph.capture(value, new TraversalWork()).work.snapshot();
+  }
+
+  /** Operation-private structural work, covered by the existing fixed working-set admission. */
+  private static final class TraversalWork {
+    private int nodes;
+    private int examinedEdges;
+    private int maximumDepth;
+    private int pathCharacters;
+    private int reconstructionPasses;
+    private int rebuildNodeVisits;
+    private int rebuildEdgeVisits;
+
+    void edge() throws IOException {
+      require(examinedEdges < MAX_EDGES, "Runfiles identity edge work limit exceeded");
+      examinedEdges++;
+    }
+
+    void path(int characters) throws IOException {
+      // At most two checked paths per partition, each at most 256 characters.
+      require(characters <= 32768 - pathCharacters, "Runfiles identity path work limit exceeded");
+      pathCharacters += characters;
+    }
+
+    void nextReconstructionPass() throws IOException {
+      require(
+          reconstructionPasses < MAX_RECONSTRUCTION_PASSES,
+          "Runfiles identity restore exceeded finite race bound");
+      reconstructionPasses++;
+    }
+
+    void rebuildNode() throws IOException {
+      // Lower validation, lower reconstruction and full reconstruction, for each admitted pass.
+      require(
+          rebuildNodeVisits < MAX_RECONSTRUCTION_PASSES * 3 * MAX_NODES,
+          "Runfiles identity reconstruction node work limit exceeded");
+      rebuildNodeVisits++;
+    }
+
+    void rebuildEdge() throws IOException {
+      require(
+          rebuildEdgeVisits < MAX_RECONSTRUCTION_PASSES * 3 * MAX_EDGES,
+          "Runfiles identity reconstruction edge work limit exceeded");
+      rebuildEdgeVisits++;
+    }
+
+    TraversalStats snapshot() {
+      return new TraversalStats(
+          nodes,
+          examinedEdges,
+          maximumDepth,
+          pathCharacters,
+          reconstructionPasses,
+          rebuildNodeVisits,
+          rebuildEdgeVisits);
+    }
+  }
 
   private final NativeRunfilesValueCodec codec;
   private final UUID authority = UUID.randomUUID();
@@ -428,7 +500,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
       byte[] bytes = output.toByteArray();
       require(bytes.length <= maximumRecordBytes, "Runfiles identity record exceeds limit");
-      Graph graph = Graph.capture(original);
+      Graph graph = Graph.capture(original, attempt.work);
       // The wire omits the computed proxy. Validate it once against a fresh native computation
       // after finite shape admission, before authenticating any weak identities. This temporary
       // mapping/digest work uses the same reserved REBUILD_BYTES workspace as restoration.
@@ -524,12 +596,19 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   public final class RestoreAttempt implements AutoCloseable {
     private final ByteBudget.Lease charge;
+    // Only bounded counters; no native value survives through an escaped completed attempt.
+    private final TraversalWork work = new TraversalWork();
     private boolean running;
     private boolean finished;
     private boolean cancelled;
 
     private RestoreAttempt(ByteBudget.Lease charge) {
       this.charge = charge;
+    }
+
+    /** Call only after the operation settles; these counters are not concurrent telemetry. */
+    TraversalStats traversalForTesting() {
+      return work.snapshot();
     }
 
     public void cancel() {
@@ -637,13 +716,14 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       require(digest(bytes).equals(descriptor.candidate()), "Runfiles identity candidate mismatch");
       Graph decoded;
       try {
-        decoded = Graph.capture(codec.read(key, bytes));
+        decoded = Graph.capture(codec.read(key, bytes), attempt.work);
       } catch (SerializationException invalid) {
         throw new IOException("Runfiles identity payload failed strict decoding", invalid);
       }
       decoded.checkShape(descriptor.partitions());
       boolean hookVisited = false;
-      for (int retry = 0; retry <= MAX_NODES; retry++) {
+      for (int retry = 0; retry < MAX_RECONSTRUCTION_PASSES; retry++) {
+        decoded.work.nextReconstructionPass();
         collect();
         Object[] observed = new Object[decoded.nodes.size()];
         synchronized (this) {
@@ -947,22 +1027,64 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   private static final class Graph {
     final List<Node> nodes = new ArrayList<>();
     final IdentityHashMap<Object, Integer> indices = new IdentityHashMap<>();
+    final List<Integer> postorder = new ArrayList<>();
+    final TraversalWork work;
     int edges;
     int output;
     int rich;
 
-    static Graph capture(ActionExecutionValue value) throws IOException {
-      var graph = new Graph();
-      graph.output = graph.visit(value.getAllFileValues().keySet().iterator().next(), 0);
-      graph.rich = graph.visit(value.getRichArtifactData(), 0);
+    private Graph(TraversalWork work) {
+      this.work = work;
+    }
+
+    static Graph capture(ActionExecutionValue value, TraversalWork work) throws IOException {
+      var graph = new Graph(work);
+      graph.output = graph.visit(value.getAllFileValues().keySet().iterator().next());
+      graph.rich = graph.visit(value.getRichArtifactData());
       return graph;
     }
 
-    int visit(@Nullable Object value, int depth) throws IOException {
+    /** A frame retains only the already bounded immediate child snapshot. */
+    private static final class Frame {
+      final int index;
+      final int depth;
+      final List<Object> childValues;
+      final ImmutableList.Builder<Integer> children;
+      int nextChild;
+
+      Frame(int index, int depth, List<Object> childValues) {
+        this.index = index;
+        this.depth = depth;
+        this.childValues = childValues;
+        children = ImmutableList.builderWithExpectedSize(childValues.size());
+      }
+    }
+
+    int visit(@Nullable Object value) throws IOException {
+      var stack = new ArrayDeque<Frame>();
+      int root = enter(value, 0, stack);
+      while (!stack.isEmpty()) {
+        Frame frame = stack.peek();
+        if (frame.nextChild == frame.childValues.size()) {
+          nodes.get(frame.index).children = frame.children.build();
+          postorder.add(frame.index);
+          stack.pop();
+          continue;
+        }
+        work.edge();
+        Object child = frame.childValues.get(frame.nextChild++);
+        frame.children.add(enter(child, frame.depth + 1, stack));
+      }
+      return root;
+    }
+
+    private int enter(@Nullable Object value, int depth, ArrayDeque<Frame> stack)
+        throws IOException {
       if (value == null || value instanceof NestedSet<?> set && set.isEmpty()) {
         return -1;
       }
       require(depth <= 32, "Runfiles identity graph is too deep");
+      work.maximumDepth = Math.max(work.maximumDepth, depth);
       Integer prior = indices.get(value);
       if (prior != null) {
         require(nodes.get(prior).children != null, "Cyclic runfiles identity graph");
@@ -974,6 +1096,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       var node = new Node(kind, value);
       indices.put(value, index);
       nodes.add(node);
+      work.nodes++;
       var childValues = new ArrayList<Object>();
       switch (kind) {
         case ARTIFACT -> checkPath(((Artifact) value).getExecPath().getPathString());
@@ -1032,11 +1155,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
       require(childValues.size() <= MAX_EDGES - edges, "Runfiles identity edge limit exceeded");
       edges += childValues.size();
-      var children = ImmutableList.<Integer>builderWithExpectedSize(childValues.size());
-      for (Object child : childValues) {
-        children.add(visit(child, depth + 1));
-      }
-      node.children = children.build();
+      stack.push(new Frame(index, depth, childValues));
       return index;
     }
 
@@ -1074,8 +1193,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       throw new IOException("Unsupported runfiles identity partition kind");
     }
 
-    private static void checkPath(String path) throws IOException {
+    private void checkPath(String path) throws IOException {
       require(path.length() <= 256, "Runfiles identity path exceeds finite bound");
+      work.path(path.length());
       int segments = 1;
       for (int i = 0; i < path.length(); i++) {
         if (path.charAt(i) == '/') {
@@ -1146,21 +1266,22 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
     Object[] rebuildLower(Object[] observed) throws IOException {
       Object[] lower = observed.clone();
-      boolean[] checkedTrees = new boolean[nodes.size()];
       for (int i = 0; i < nodes.size(); i++) {
+        work.rebuildNode();
         if (isLower(nodes.get(i).kind)) {
           // The strict typed closure has no tree/rich dependency below these partitions.
           for (int child : nodes.get(i).children) {
+            work.rebuildEdge();
             require(
                 child < 0 || isLower(nodes.get(child).kind),
                 "Runfiles lower identity contains a higher dependency");
           }
         }
       }
-      // Validate the complete lower graph before recursion can enter any descendant.
-      for (int i = 0; i < nodes.size(); i++) {
+      // Validate the complete lower graph before reconstructing any descendant.
+      for (int i : postorder) {
         if (isLower(nodes.get(i).kind)) {
-          rebuild(i, lower, checkedTrees);
+          rebuild(i, lower);
         }
       }
       return lower;
@@ -1190,30 +1311,26 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
     Object[] rebuild(Object[] observed) throws IOException {
       Object[] result = observed.clone();
-      boolean[] checkedTrees = new boolean[nodes.size()];
-      for (int i = 0; i < nodes.size(); i++) {
-        rebuild(i, result, checkedTrees);
+      for (int i : postorder) {
+        rebuild(i, result);
       }
       return result;
     }
 
     @SuppressWarnings("unchecked")
-    private Object rebuild(int index, Object[] result, boolean[] checkedTrees) throws IOException {
+    private void rebuild(int index, Object[] result) throws IOException {
+      work.rebuildNode();
       Node node = nodes.get(index);
       if (result[index] != null && node.kind != Kind.TREE) {
-        if (node.kind == Kind.RICH) {
-          // A retained rich wrapper must not bypass validation of a mutated cached map.
-          rebuild(node.children.get(0), result, checkedTrees);
-        }
-        return result[index];
-      }
-      if (node.kind == Kind.TREE && checkedTrees[index]) {
-        return result[index];
+        // Postorder always validates TREE before a retained RICH can take this shortcut.
+        return;
       }
       Object[] children = new Object[node.children.size()];
       for (int i = 0; i < children.length; i++) {
+        work.rebuildEdge();
         int child = node.children.get(i);
-        children[i] = child < 0 ? null : rebuild(child, result, checkedTrees);
+        children[i] = child < 0 ? null : result[child];
+        require(child < 0 || children[i] != null, "Runfiles postorder child is not reconstructed");
       }
       result[index] =
           switch (node.kind) {
@@ -1244,7 +1361,6 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
             }
             case TREE -> {
               var tree = rebuildTree(node, children, (RunfilesTreeImpl) result[index]);
-              checkedTrees[index] = true;
               yield tree;
             }
             case RICH -> {
@@ -1268,7 +1384,6 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                       (FileArtifactValue) children[1 + 2 * count]);
             }
           };
-      return result[index];
     }
 
     private static RunfilesTreeImpl.SerializationData treeData(

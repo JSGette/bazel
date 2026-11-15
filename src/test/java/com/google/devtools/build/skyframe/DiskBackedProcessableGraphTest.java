@@ -2523,6 +2523,173 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     disk.close();
   }
 
+  @Test
+  public void terminalDiscardClosesOrdinaryGraphWithoutCertifyingReopen() throws Exception {
+    publishCollectible();
+    disk.discardAndClose();
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+    disk.discardAndClose();
+    disk.close();
+    IOException failure =
+        assertThrows(
+            IOException.class, () -> new DiskBackedProcessableGraph(path, new TestCodec(), LIMITS));
+    assertThat(failure).hasCauseThat().hasMessageThat().contains("Unclean");
+  }
+
+  @Test
+  public void cleanClosePreservesExternalOwnerAndCannotBeUpgradedAfterReopen() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("clean-owner");
+    node.setValue(
+        disk.prepareExternalValue(key("clean-owner"), new FakeReference("retained"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var oldGraph = disk;
+    oldGraph.close();
+    assertThat(values.owners).hasSize(1);
+    assertThat(values.releases.get()).isEqualTo(0);
+    disk =
+        new DiskBackedProcessableGraph(
+            path, new TestCodec(), LIMITS, new GrowthLimits(64, 16, 16, 16, 16, 4096), values);
+    graph = disk;
+    assertThrows(IOException.class, oldGraph::discardAndClose);
+    assertThat(values.owners).hasSize(1);
+    assertThat(values.releases.get()).isEqualTo(0);
+    assertThat(disk.getIfPresent(key("clean-owner")).isDone()).isTrue();
+    disk.discardAndClose();
+    assertThat(values.owners).isEmpty();
+    assertThat(values.releases.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void terminalDiscardWaitsForIssuedDecodedLeaseAndRetiresInstalledOwner() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("discard-reader");
+    node.setValue(
+        disk.prepareExternalValue(key("discard-reader"), new FakeReference("still-readable"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    var descriptor = (SkyValueReference) node.getValueMaybeWithMetadataNonBlocking();
+    var scope = descriptor.openReadScope();
+    scope.requestResident().get(10, TimeUnit.SECONDS);
+    var lease = scope.acquireResident();
+    assertThrows(IOException.class, disk::discardAndClose);
+    assertThat(disk.isResourceClosedForTesting()).isFalse();
+    assertThat(disk.retainedBytesForTesting()).isGreaterThan(0);
+    assertThat(values.owners).isEmpty();
+    assertThat(values.releases.get()).isEqualTo(1);
+    assertThat(values.restoredReleases.get()).isEqualTo(0);
+    assertThat(lease.value()).isEqualTo(new StringValue("still-readable"));
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, node::getVersion);
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, descriptor::openReadScope);
+    assertThat(disk.whenExternalOperationsComplete().isDone()).isFalse();
+    lease.close();
+    scope.closeAsync().get(10, TimeUnit.SECONDS);
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    disk.discardAndClose();
+    assertThat(values.restoredReleases.get()).isEqualTo(1);
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+  }
+
+  @Test
+  public void terminalDiscardOwnsLatePreparationUntilItsUnpublishedOwnerRetires() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("discard-pending-publication");
+    var original = new FakeReference("private");
+    values.retainGate = SettableFuture.create();
+    var pending = disk.prepareExternalValue(key("discard-pending-publication"), original);
+    assertThat(pending.isDone()).isFalse();
+    assertThat(values.owners).hasSize(1);
+    assertThrows(IOException.class, disk::discardAndClose);
+    assertThat(disk.isResourceClosedForTesting()).isFalse();
+    assertThrows(DiskBackedProcessableGraph.GraphStorageException.class, node::getVersion);
+    values.retainGate.set("private".getBytes(UTF_8));
+    assertThrows(
+        java.util.concurrent.ExecutionException.class, () -> pending.get(10, TimeUnit.SECONDS));
+    disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS);
+    assertThat(values.owners).isEmpty();
+    assertThat(values.discards.get()).isEqualTo(1);
+    assertThat(original.published).isFalse();
+    assertThat(values.publications.get()).isEqualTo(0);
+    disk.discardAndClose();
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+  }
+
+  @Test
+  public void terminalDiscardFailureKeepsInstalledOwnerAndSameGraphForRetry() throws Exception {
+    var values = new FakeExternalValues();
+    openExternalGraph(values);
+    var node = startNode("discard-release-failure");
+    node.setValue(
+        disk.prepareExternalValue(key("discard-release-failure"), new FakeReference("retained"))
+            .get(10, TimeUnit.SECONDS),
+        IntVersion.of(1),
+        null);
+    values.failRelease = true;
+    assertThrows(IOException.class, disk::discardAndClose);
+    assertThat(values.owners).hasSize(1);
+    assertThat(values.releases.get()).isEqualTo(1);
+    assertThat(disk.isResourceClosedForTesting()).isFalse();
+    assertThat(disk.retainedBytesForTesting()).isGreaterThan(0);
+    assertThrows(
+        java.util.concurrent.ExecutionException.class,
+        () -> disk.whenExternalOperationsComplete().get(10, TimeUnit.SECONDS));
+    values.failRelease = false;
+    disk.retryExternalCleanup().get(10, TimeUnit.SECONDS);
+    assertThat(values.owners).isEmpty();
+    assertThat(values.releases.get()).isEqualTo(2);
+    // close() cannot switch a pending terminal discard back to clean/reopen semantics.
+    disk.close();
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+    IOException failure =
+        assertThrows(
+            IOException.class,
+            () ->
+                new DiskBackedProcessableGraph(
+                    path,
+                    new TestCodec(),
+                    LIMITS,
+                    new GrowthLimits(64, 16, 16, 16, 16, 4096),
+                    values));
+    assertThat(failure).hasCauseThat().hasMessageThat().contains("Unclean");
+  }
+
+  @Test
+  public void terminalDiscardConnectionCloseRetryDoesNotRepeatMetadataOrRefundEarly()
+      throws Exception {
+    publishCollectible();
+    var metadataAttempts = new AtomicInteger();
+    var connectionAttempts = new AtomicInteger();
+    disk.setCloseHookForTesting(
+        point -> {
+          switch (point) {
+            case BEFORE_ADJACENCY_CLEANUP -> metadataAttempts.incrementAndGet();
+            case BEFORE_CLEAN_MARKER -> throw new AssertionError("Discard must not certify reuse");
+            case BEFORE_CONNECTION_CLOSE -> {
+              if (connectionAttempts.incrementAndGet() == 1) {
+                throw new IllegalStateException("injected connection close failure");
+              }
+            }
+          }
+        });
+    assertThrows(IOException.class, disk::discardAndClose);
+    assertThat(disk.isResourceClosedForTesting()).isFalse();
+    assertThat(disk.retainedBytesForTesting()).isGreaterThan(0);
+    assertThat(metadataAttempts.get()).isEqualTo(1);
+    disk.discardAndClose();
+    assertThat(connectionAttempts.get()).isEqualTo(2);
+    assertThat(metadataAttempts.get()).isEqualTo(1);
+    assertThat(disk.isResourceClosedForTesting()).isTrue();
+    assertThat(disk.retainedBytesForTesting()).isEqualTo(0);
+  }
+
   private void openExternalGraph(FakeExternalValues values) throws IOException {
     disk.close();
     path = temporaryFolder.getRoot().toPath().resolve("external-graph.sqlite");
@@ -2629,6 +2796,7 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     volatile ListenableFuture<Void> restoredRelease = Futures.immediateVoidFuture();
     boolean failRetainAfterCommit;
     boolean failDiscard;
+    boolean failRelease;
     SettableFuture<SkyValueReference> restoreGate;
     SettableFuture<byte[]> retainGate;
 
@@ -2698,6 +2866,10 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     public ListenableFuture<Void> release(
         DiskBackedProcessableGraph.ExternalValueOwner owner, byte[] descriptor) {
       releases.incrementAndGet();
+      if (failRelease) {
+        return Futures.immediateFailedFuture(
+            new IOException("injected graph owner release failure"));
+      }
       owners.remove(owner);
       return Futures.immediateVoidFuture();
     }

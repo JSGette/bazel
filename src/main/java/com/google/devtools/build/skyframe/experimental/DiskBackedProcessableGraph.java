@@ -330,6 +330,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private final Map<Long, AdjacencyReference> adjacencyViews = new TreeMap<>();
   private boolean closed;
   private boolean databaseClosed;
+  private boolean discardRequested;
   private Consumer<ClosePoint> closeHook = unused -> {};
   @Nullable private Throwable poisoned;
 
@@ -1337,7 +1338,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   private void checkOpen() {
-    if (closed || poisoned != null) {
+    if (closed || discardRequested || poisoned != null) {
       throw new GraphStorageException("Disk graph is closed or unusable", poisoned);
     }
     if (restorations != null) {
@@ -3442,6 +3443,31 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
+  /**
+   * Permanently retires this graph instead of preserving completed rows for reopening.
+   *
+   * <p>The caller must first quiesce evaluation and retire its evaluator-owned value leases. This
+   * monotonic transition fences further graph access and releases every installed or unpublished
+   * external payload owner. Already issued read scopes retain their independent pins until their
+   * last lease closes. Pending operations and failed cleanup keep this same graph owner alive:
+   * await {@link #whenExternalOperationsComplete}, retry failed cleanup if necessary, then call
+   * this method again. Neither this method nor {@link #close} waits for payload I/O.
+   *
+   * <p>A discarded database is never certified reusable. It may be deleted only after this method
+   * succeeds and every other session-owned resource has retired. Ordinary {@code close()} retains
+   * its existing clean-close/reopen behavior. A clean close that has already retired metadata
+   * cannot be upgraded to discard: another graph may now own the database and its payload roots.
+   */
+  public synchronized void discardAndClose() throws IOException {
+    if (!discardRequested) {
+      if (closed || databaseClosed) {
+        throw new IOException("Cannot discard graph after metadata was closed for reopening");
+      }
+      discardRequested = true;
+    }
+    close();
+  }
+
   @Override
   public synchronized void close() throws IOException {
     if (databaseClosed) {
@@ -3472,7 +3498,9 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       try (Statement retire = database.createStatement()) {
         retire.executeUpdate(
             "UPDATE external_values SET state=2 WHERE "
-                + (poisoned != null || !active.isEmpty() ? "state!=2" : "state=0"));
+                + (discardRequested || poisoned != null || !active.isEmpty()
+                    ? "state!=2"
+                    : "state=0"));
       } catch (SQLException e) {
         throw new IOException("Cannot retire unpublished graph payloads", e);
       }
@@ -3513,7 +3541,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         collectAdjacencyHistory(reference.nodeId);
         reservedBytes -= reference.charge + reference.pageBytes;
       }
-      if (poisoned == null && active.isEmpty()) {
+      if (!discardRequested && poisoned == null && active.isEmpty()) {
         closeHook.accept(ClosePoint.BEFORE_CLEAN_MARKER);
         setCleanShutdown(true);
       }
