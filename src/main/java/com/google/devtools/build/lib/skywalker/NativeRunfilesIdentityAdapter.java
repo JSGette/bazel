@@ -10,6 +10,7 @@ import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl;
+import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl.MappingCache;
 import com.google.devtools.build.lib.analysis.SymlinkEntry;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
@@ -19,6 +20,7 @@ import com.google.devtools.build.lib.skyframe.serialization.SerializationExcepti
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.Digest;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphNamespace;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore.GraphOwner;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -34,6 +36,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
@@ -57,21 +61,24 @@ import javax.annotation.Nullable;
  * mutator, Runfiles conflict policy, is checked against the authenticated decoded state before
  * reuse and before commit; detected changes reject restoration. Derived artifact keys have already
  * passed native one-shot assignment; native regular metadata forbids callers from modifying its
- * digest. Only mapping-cache-disabled trees with an already materialized artifact union are
- * accepted. No whole-tree reclamation is claimed: analysis/actions may retain the original closure
- * indefinitely.
+ * digest. An admitted page strongly owns only its fixed-size mapping-cache cell, whose map stays
+ * weak and whose fields have no native graph backrefs. Live mappings are checked against native
+ * semantics and canonical artifact identities. Trees require an already materialized artifact
+ * union. No whole-tree reclamation is claimed: analysis/actions may retain the original closure.
  *
  * <p>Charges are declared structural bounds, not measured heap. Caller-owned encoded byte arrays,
  * returned native values and pre-existing native aliases are outside this component's retained byte
  * domain. Operations reserve bounded codec/reconstruction working space before allocating. There
  * are no internal threads, I/O, blocking permits, callback executions under the authority monitor,
- * or strong original-object caches.
+ * or strong native-graph caches. The bounded page-owned cache cells contain only weak map refs.
  */
 public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   private static final int MAX_NODES = 64;
   private static final int MAX_EDGES = 256;
   private static final int MAX_FILES = 16;
   private static final int MAX_ATTEMPTS = 4;
+  private static final int MAX_MAPPING_ENTRIES = 258;
+  private static final long CACHE_OWNER_BYTES = 256;
   private static final long SLOT_BYTES = 1024;
   private static final long ATTEMPT_BYTES = 256;
   private static final long CONTROL_BYTES = 4096;
@@ -92,7 +99,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     RUNFILES,
     TREE,
     RICH,
-    PROXY
+    PROXY,
+    CACHE_CELL
   }
 
   public record Partition(Kind kind, long id, String nativeClass, ImmutableList<Integer> children) {
@@ -169,7 +177,34 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     }
   }
 
-  private record Page(Descriptor descriptor, ByteBudget.Lease charge) {}
+  private static final class Page {
+    private final Descriptor descriptor;
+    private final ByteBudget.Lease charge;
+    // Guarded by the adapter. Clear these strong references before refunding their ownership.
+    private ImmutableMap<Long, MappingCache> caches;
+
+    Page(Descriptor descriptor, ByteBudget.Lease charge, ImmutableMap<Long, MappingCache> caches) {
+      this.descriptor = descriptor;
+      this.charge = charge;
+      this.caches = caches;
+    }
+
+    Descriptor descriptor() {
+      return descriptor;
+    }
+
+    ByteBudget.Lease charge() {
+      return charge;
+    }
+
+    ImmutableMap<Long, MappingCache> caches() {
+      return caches;
+    }
+
+    void releaseCacheOwnership() {
+      caches = ImmutableMap.of();
+    }
+  }
 
   public NativeRunfilesIdentityAdapter(
       NativeRunfilesValueCodec codec,
@@ -211,9 +246,12 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   private long operationBytes() {
-    // One decoded codec closure plus one reconstruction workspace. A losing iteration exposes
-    // none of its new objects, so its workspace is reclaimable before the next reconstruction.
-    // No reconstructed nested set is interned and mapping caching is explicitly disabled.
+    // One decoded codec closure plus one reconstruction workspace. Unpublished temporaries from
+    // a losing iteration are reclaimable before its retry; admitted canonical lower partitions
+    // have separate slot charges, and native callers own any map aliases they acquire.
+    // Reconstructed nested sets are not interned; cache cells hold maps only weakly. The finite
+    // workspace includes independent semantic-map validation. Separately admitted lower identity
+    // slots keep their own charge if a native map exposes them before final result commit.
     return CODEC_WORK_BYTES + REBUILD_BYTES + 3L * maximumRecordBytes;
   }
 
@@ -350,7 +388,16 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                   certificate,
                   bytes.length,
                   partitions);
-          ByteBudget.Lease pageCharge = reserve(1024L + 1024L * partitions.size());
+          var cacheOwners = ImmutableMap.<Long, MappingCache>builder();
+          int cacheCount = 0;
+          for (int i = 0; i < ids.length; i++) {
+            if (graph.nodes.get(i).kind == Kind.CACHE_CELL) {
+              cacheOwners.put(ids[i], (MappingCache) graph.nodes.get(i).value);
+              cacheCount++;
+            }
+          }
+          ByteBudget.Lease pageCharge =
+              reserve(1024L + 1024L * partitions.size() + CACHE_OWNER_BYTES * cacheCount);
           refunds.add(pageCharge);
           var staged = new ArrayList<Slot>();
           for (int i = 0; i < ids.length; i++) {
@@ -363,7 +410,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           for (Slot slot : staged) {
             slots.put(slot.partition.id(), slot);
           }
-          pages.put(pageId, new Page(descriptor, pageCharge));
+          pages.put(pageId, new Page(descriptor, pageCharge, cacheOwners.buildOrThrow()));
           refunds.clear();
           return new Published(descriptor, bytes);
         }
@@ -466,11 +513,12 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         throw new IOException("Runfiles identity payload failed strict decoding", invalid);
       }
       decoded.checkShape(descriptor.partitions());
+      boolean hookVisited = false;
       for (int retry = 0; retry <= MAX_NODES; retry++) {
         collect();
         Object[] observed = new Object[decoded.nodes.size()];
         synchronized (this) {
-          checkRestore(expectedOwner, descriptor, attempt);
+          Page page = checkRestore(expectedOwner, descriptor, attempt);
           for (int i = 0; i < observed.length; i++) {
             Slot slot = slots.get(descriptor.partitions().get(i).id());
             if (slot != null) {
@@ -481,61 +529,49 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                   "Runfiles identity canonical partition mismatch");
               observed[i] = slot.get();
             }
+            if (descriptor.partitions().get(i).kind() == Kind.CACHE_CELL) {
+              MappingCache owned = page.caches().get(descriptor.partitions().get(i).id());
+              require(
+                  owned != null && observed[i] == owned,
+                  "Runfiles identity mapping cache lacks authenticated page ownership");
+            }
           }
         }
         // Native reconstruction and the test pause occur outside the authority monitor.
         decoded.checkMutableFields(observed);
+        if (decoded.hasMappingCache()) {
+          Object[] lower = decoded.rebuildLower(observed);
+          try {
+            decoded.checkLowerMappingCaches(lower);
+          } catch (IOException invalidMap) {
+            synchronized (this) {
+              checkRestore(expectedOwner, descriptor, attempt);
+              // A concurrent lower-identity winner may have just populated the shared cell.
+              // Retry with that authenticated winner; do not relax a stable map mismatch.
+              if (hasWinner(descriptor, observed)) {
+                continue;
+              }
+            }
+            throw invalidMap;
+          }
+          // The native rich constructor can publish through the original cell before final
+          // result commit. Admit its artifact identities first, so cancellation cannot strand an
+          // escaped map whose artifacts were never registered. These weak slots remain charged
+          // while any escaped alias survives, even if this attempt subsequently fails.
+          if (!admitCanonical(expectedOwner, descriptor, attempt, observed, lower, true)) {
+            continue;
+          }
+        }
         Object[] canonical = decoded.rebuild(observed);
         ActionExecutionValue result = decoded.envelope(canonical);
-        if (retry == 0) {
+        if (!hookVisited) {
+          hookVisited = true;
           beforeRestoreCommit.run();
         }
         decoded.checkMutableFields(observed);
-        var refunds = new ArrayList<ByteBudget.Lease>();
-        try {
-          synchronized (this) {
-            checkRestore(expectedOwner, descriptor, attempt);
-            boolean raced = false;
-            int missing = 0;
-            for (int i = 0; i < observed.length; i++) {
-              Partition partition = descriptor.partitions().get(i);
-              Slot slot = slots.get(partition.id());
-              Object current = slot == null ? null : slot.get();
-              if (current != null && current != observed[i]) {
-                raced = true;
-                break;
-              }
-              if (slot == null) {
-                missing++;
-              }
-            }
-            if (raced) {
-              continue;
-            }
-            require(
-                missing <= maximumPartitions - slots.size(),
-                "Runfiles identity restore capacity exhausted");
-            var staged = new ArrayList<Slot>();
-            for (int i = 0; i < canonical.length; i++) {
-              Partition partition = descriptor.partitions().get(i);
-              Slot current = slots.get(partition.id());
-              if (current == null || current.get() == null) {
-                ByteBudget.Lease charge = reserve(SLOT_BYTES);
-                refunds.add(charge);
-                staged.add(new Slot(canonical[i], collected, partition, charge));
-              }
-            }
-            for (Slot slot : staged) {
-              Slot replaced = slots.put(slot.partition.id(), slot);
-              if (replaced != null) {
-                refunds.add(replaced.charge);
-              }
-              refunds.remove(slot.charge);
-            }
-            return result;
-          }
-        } finally {
-          refunds.forEach(ByteBudget.Lease::close);
+        decoded.checkMappingCaches(canonical);
+        if (admitCanonical(expectedOwner, descriptor, attempt, observed, canonical, false)) {
+          return result;
         }
       }
       throw new IOException("Runfiles identity restore exceeded finite race bound");
@@ -544,7 +580,82 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     }
   }
 
-  private void checkRestore(GraphOwner expectedOwner, Descriptor descriptor, RestoreAttempt attempt)
+  /** Called under the authority monitor; an observed representative is pinned by its caller. */
+  private boolean hasWinner(Descriptor descriptor, Object[] observed) {
+    for (int i = 0; i < observed.length; i++) {
+      Slot slot = slots.get(descriptor.partitions().get(i).id());
+      Object current = slot == null ? null : slot.get();
+      if (current != null && current != observed[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean admitCanonical(
+      GraphOwner owner,
+      Descriptor descriptor,
+      RestoreAttempt attempt,
+      Object[] observed,
+      Object[] canonical,
+      boolean lowerOnly)
+      throws IOException {
+    var refunds = new ArrayList<ByteBudget.Lease>();
+    try {
+      synchronized (this) {
+        checkRestore(owner, descriptor, attempt);
+        if (hasWinner(descriptor, observed)) {
+          return false;
+        }
+        int missing = 0;
+        for (Partition part : descriptor.partitions()) {
+          if ((!lowerOnly || isLower(part.kind())) && !slots.containsKey(part.id())) {
+            missing++;
+          }
+        }
+        require(
+            missing <= maximumPartitions - slots.size(),
+            "Runfiles identity restore capacity exhausted");
+        var staged = new ArrayList<Slot>();
+        for (int i = 0; i < canonical.length; i++) {
+          Partition part = descriptor.partitions().get(i);
+          if (lowerOnly && !isLower(part.kind())) {
+            continue;
+          }
+          require(canonical[i] != null, "Missing canonical runfiles partition");
+          Slot current = slots.get(part.id());
+          if (current == null || current.get() == null) {
+            ByteBudget.Lease charge = reserve(SLOT_BYTES);
+            refunds.add(charge);
+            staged.add(new Slot(canonical[i], collected, part, charge));
+          }
+        }
+        for (Slot slot : staged) {
+          Slot replaced = slots.put(slot.partition.id(), slot);
+          if (replaced != null) {
+            refunds.add(replaced.charge);
+          }
+          refunds.remove(slot.charge);
+        }
+        if (lowerOnly) {
+          for (int i = 0; i < canonical.length; i++) {
+            if (isLower(descriptor.partitions().get(i).kind())) {
+              observed[i] = canonical[i];
+            }
+          }
+        }
+        return true;
+      }
+    } finally {
+      refunds.forEach(ByteBudget.Lease::close);
+    }
+  }
+
+  private static boolean isLower(Kind kind) {
+    return kind != Kind.TREE && kind != Kind.RICH;
+  }
+
+  private Page checkRestore(GraphOwner expectedOwner, Descriptor descriptor, RestoreAttempt attempt)
       throws IOException {
     require(
         !closed && !attempt.cancelled && !Thread.currentThread().isInterrupted(),
@@ -557,6 +668,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
             && expectedOwner.equals(descriptor.owner())
             && codec.formatId().equals(descriptor.codec()),
         "Runfiles identity descriptor binding mismatch or retired page");
+    return page;
   }
 
   /** Retires only this page; live raw aliases keep their separate weak-partition admission debt. */
@@ -568,6 +680,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           removed != null && removed.descriptor().equals(descriptor),
           "Unknown runfiles identity page");
       pages.remove(descriptor.pageId());
+      removed.releaseCacheOwnership();
       pendingRefunds++;
     }
     refundTracked(List.of(removed.charge()));
@@ -605,6 +718,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           "Runfiles identity operations still retiring; retry close");
       closeRefundsRunning = true;
       for (Page page : pages.values()) {
+        page.releaseCacheOwnership();
         refunds.add(page.charge());
       }
       for (Slot slot : slots.values()) {
@@ -638,7 +752,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       throws IOException {
     var buffer = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(buffer)) {
-      out.writeUTF("runfiles-identity-prerequisite-v2");
+      out.writeUTF("runfiles-identity-prerequisite-v3");
       out.writeUTF(authority.toString());
       out.writeUTF(namespace.ownerEpoch().toString());
       out.writeUTF(namespace.graphDatabaseId().toString());
@@ -723,7 +837,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       var childValues = new ArrayList<Object>();
       switch (kind) {
         case ARTIFACT -> checkPath(((Artifact) value).getExecPath().getPathString());
-        case METADATA, PROXY -> {}
+        case METADATA, PROXY, CACHE_CELL -> {}
         case SYMLINK -> {
           var link = (SymlinkEntry) value;
           checkPath(link.getPath().getPathString());
@@ -753,14 +867,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         }
         case TREE -> {
           var data = ((RunfilesTreeImpl) value).serializationData();
-          require(
-              !data.cacheMapping(), "Cached runfiles mappings require another identity adapter");
+          MappingCache cache = ((RunfilesTreeImpl) value).mappingCacheForSerialization();
+          require(data.cacheMapping() == (cache != null), "Runfiles mapping cache policy mismatch");
           checkPath(data.execPath().getPathString());
           if (data.originatingTargetRoot() != null) {
             checkPath(data.originatingTargetRoot().getExecPath().getPathString());
           }
           childValues.add(data.runfiles());
           childValues.add(data.repoMappingManifest());
+          childValues.add(cache);
         }
         case RICH -> {
           var data = ((RunfilesArtifactValue) value).serializationData();
@@ -791,6 +906,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
       if (value.getClass() == PROXY_CLASS) {
         return Kind.PROXY;
+      }
+      if (value.getClass() == MappingCache.class) {
+        return Kind.CACHE_CELL;
       }
       if (value instanceof FileArtifactValue) {
         return Kind.METADATA;
@@ -842,7 +960,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
     void checkOriginalProxy() throws IOException {
       var original = (RunfilesArtifactValue) nodes.get(rich).value;
-      var expected = original.withOverriddenRunfilesTree(original.getRunfilesTree()).getMetadata();
+      var tree = (RunfilesTreeImpl) original.getRunfilesTree();
+      var data = tree.serializationData();
+      var semanticTree =
+          RunfilesTreeImpl.fromSerializationData(
+              treeData(data, data.runfiles(), data.repoMappingManifest(), false));
+      // Never authenticate cached layout merely because a newly computed proxy agrees with it.
+      // The serialized semantic fields, with caching disabled, are the independent authority.
+      checkMappingCache(tree.mappingCacheForSerialization(), semanticTree);
+      var expected = original.withOverriddenRunfilesTree(semanticTree).getMetadata();
       require(
           original.getMetadata().getClass() == PROXY_CLASS
               && expected.equals(original.getMetadata()),
@@ -869,28 +995,89 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
     }
 
-    Object[] rebuild(Object[] observed) {
-      Object[] result = observed.clone();
+    boolean hasMappingCache() {
+      for (Node node : nodes) {
+        if (node.kind == Kind.CACHE_CELL) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    Object[] rebuildLower(Object[] observed) throws IOException {
+      Object[] lower = observed.clone();
+      boolean[] checkedTrees = new boolean[nodes.size()];
       for (int i = 0; i < nodes.size(); i++) {
-        rebuild(i, result);
+        if (isLower(nodes.get(i).kind)) {
+          // The strict typed closure has no tree/rich dependency below these partitions.
+          for (int child : nodes.get(i).children) {
+            require(
+                child < 0 || isLower(nodes.get(child).kind),
+                "Runfiles lower identity contains a higher dependency");
+          }
+        }
+      }
+      // Validate the complete lower graph before recursion can enter any descendant.
+      for (int i = 0; i < nodes.size(); i++) {
+        if (isLower(nodes.get(i).kind)) {
+          rebuild(i, lower, checkedTrees);
+        }
+      }
+      return lower;
+    }
+
+    void checkLowerMappingCaches(Object[] lower) throws IOException {
+      for (Node node : nodes) {
+        if (node.kind != Kind.TREE) {
+          continue;
+        }
+        int cacheIndex = node.children.get(2);
+        if (cacheIndex < 0) {
+          continue;
+        }
+        var data = ((RunfilesTreeImpl) node.value).serializationData();
+        int manifestIndex = node.children.get(1);
+        var semantic =
+            RunfilesTreeImpl.fromSerializationData(
+                treeData(
+                    data,
+                    (Runfiles) lower[node.children.get(0)],
+                    manifestIndex < 0 ? null : (Artifact) lower[manifestIndex],
+                    false));
+        checkMappingCache((MappingCache) lower[cacheIndex], semantic);
+      }
+    }
+
+    Object[] rebuild(Object[] observed) throws IOException {
+      Object[] result = observed.clone();
+      boolean[] checkedTrees = new boolean[nodes.size()];
+      for (int i = 0; i < nodes.size(); i++) {
+        rebuild(i, result, checkedTrees);
       }
       return result;
     }
 
     @SuppressWarnings("unchecked")
-    private Object rebuild(int index, Object[] result) {
-      if (result[index] != null) {
+    private Object rebuild(int index, Object[] result, boolean[] checkedTrees) throws IOException {
+      Node node = nodes.get(index);
+      if (result[index] != null && node.kind != Kind.TREE) {
+        if (node.kind == Kind.RICH) {
+          // A retained rich wrapper must not bypass validation of a mutated cached map.
+          rebuild(node.children.get(0), result, checkedTrees);
+        }
         return result[index];
       }
-      Node node = nodes.get(index);
+      if (node.kind == Kind.TREE && checkedTrees[index]) {
+        return result[index];
+      }
       Object[] children = new Object[node.children.size()];
       for (int i = 0; i < children.length; i++) {
         int child = node.children.get(i);
-        children[i] = child < 0 ? null : rebuild(child, result);
+        children[i] = child < 0 ? null : rebuild(child, result, checkedTrees);
       }
       result[index] =
           switch (node.kind) {
-            case ARTIFACT, METADATA, PROXY -> node.value;
+            case ARTIFACT, METADATA, PROXY, CACHE_CELL -> node.value;
             case ARRAY -> children;
             case SYMLINK ->
                 SymlinkEntry.fromSerialization(
@@ -916,16 +1103,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                       set(children[3], data.cachedAllArtifacts())));
             }
             case TREE -> {
-              var data = ((RunfilesTreeImpl) node.value).serializationData();
-              yield RunfilesTreeImpl.fromSerializationData(
-                  new RunfilesTreeImpl.SerializationData(
-                      data.execPath(),
-                      (Runfiles) children[0],
-                      (Artifact) children[1],
-                      data.originatingTargetRoot(),
-                      data.buildRunfileLinks(),
-                      false,
-                      data.runfileSymlinksMode()));
+              var tree = rebuildTree(node, children, (RunfilesTreeImpl) result[index]);
+              checkedTrees[index] = true;
+              yield tree;
             }
             case RICH -> {
               var data = ((RunfilesArtifactValue) node.value).serializationData();
@@ -949,6 +1129,97 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
             }
           };
       return result[index];
+    }
+
+    private static RunfilesTreeImpl.SerializationData treeData(
+        RunfilesTreeImpl.SerializationData data,
+        Runfiles runfiles,
+        @Nullable Artifact manifest,
+        boolean cache) {
+      return new RunfilesTreeImpl.SerializationData(
+          data.execPath(),
+          runfiles,
+          manifest,
+          data.originatingTargetRoot(),
+          data.buildRunfileLinks(),
+          cache,
+          data.runfileSymlinksMode());
+    }
+
+    private static RunfilesTreeImpl rebuildTree(
+        Node node, Object[] children, @Nullable RunfilesTreeImpl existing) throws IOException {
+      var data = ((RunfilesTreeImpl) node.value).serializationData();
+      var cache = (MappingCache) children[2];
+      require(data.cacheMapping() == (cache != null), "Runfiles mapping cache policy changed");
+      if (existing != null) {
+        require(
+            existing.mappingCacheForSerialization() == cache,
+            "Runfiles tree changed authenticated mapping cache identity");
+      }
+      if (cache != null) {
+        var semanticTree =
+            RunfilesTreeImpl.fromSerializationData(
+                treeData(data, (Runfiles) children[0], (Artifact) children[1], false));
+        checkMappingCache(cache, semanticTree);
+      }
+      if (existing != null) {
+        return existing;
+      }
+      var canonicalData =
+          treeData(data, (Runfiles) children[0], (Artifact) children[1], cache != null);
+      return cache == null
+          ? RunfilesTreeImpl.fromSerializationData(canonicalData)
+          : RunfilesTreeImpl.fromSerializationData(canonicalData, cache);
+    }
+
+    void checkMappingCaches(Object[] canonical) throws IOException {
+      for (int i = 0; i < nodes.size(); i++) {
+        Node node = nodes.get(i);
+        if (node.kind != Kind.TREE) {
+          continue;
+        }
+        Object[] children = new Object[node.children.size()];
+        for (int j = 0; j < children.length; j++) {
+          int child = node.children.get(j);
+          children[j] = child < 0 ? null : canonical[child];
+        }
+        rebuildTree(node, children, (RunfilesTreeImpl) canonical[i]);
+      }
+    }
+
+    private static void checkMappingCache(
+        @Nullable MappingCache cache, RunfilesTreeImpl semanticTree) throws IOException {
+      if (cache == null) {
+        return;
+      }
+      SortedMap<PathFragment, Artifact> live = cache.peek();
+      if (live == null) {
+        return;
+      } // Native recomputation is permitted only without a live map.
+      require(
+          live.getClass() == TreeMap.class
+              && live.comparator() == null
+              && live.size() <= MAX_MAPPING_ENTRIES,
+          "Runfiles live mapping exceeds its native finite shape");
+      // Check the live map's bound and every key before native mapping work or key comparisons.
+      // PathFragment is sealed; no caller-defined key implementation can run here.
+      for (Map.Entry<?, ?> entry : live.entrySet()) {
+        require(
+            entry.getKey() instanceof PathFragment path
+                && path.getPathString().length() <= 384
+                && path.segmentCount() <= 20,
+            "Runfiles live mapping path exceeds its finite bound");
+      }
+      var expected = semanticTree.getMapping();
+      require(
+          expected.size() <= MAX_MAPPING_ENTRIES && live.size() == expected.size(),
+          "Runfiles live mapping differs from authenticated semantic contents");
+      for (Map.Entry<?, ?> entry : live.entrySet()) {
+        var path = (PathFragment) entry.getKey();
+        require(
+            expected.containsKey(path) && expected.get(path) == entry.getValue(),
+            "Runfiles live mapping differs from canonical artifact identities");
+      }
     }
 
     @SuppressWarnings("unchecked")
