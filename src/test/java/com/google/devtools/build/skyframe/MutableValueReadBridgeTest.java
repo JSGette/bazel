@@ -3,6 +3,7 @@
 package com.google.devtools.build.skyframe;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.util.concurrent.ListenableFuture;
@@ -494,18 +495,78 @@ public final class MutableValueReadBridgeTest {
   @Test(timeout = 30000)
   public void sequentialLateReadsNeedNoGlobalRegistryDrainOrForcedGc() throws Exception {
     try (var f = new Fixture()) {
+      int successfulReads = 0;
       for (int i = 0; i < 128; i++) {
         var scope = f.open();
         await(scope.requestResident());
         try (var lease = scope.acquireResident()) {
           assertThat(((Value) lease.value()).target()).isEqualTo("target");
+          successfulReads++;
         }
         await(scope.closeAsync());
-        // The next read can arrive before physical pin cleanup completes.
+        // Readiness can wake this thread before the registry worker leaves its callback. A new
+        // reader may reuse that live cell; closing a scope does not force an otherwise unused
+        // decode.
       }
       await(f.generations.whenIdle());
+      assertThat(successfulReads).isEqualTo(128);
+      assertThat(f.bridge.activeReadsForTesting()).isEqualTo(0);
+      assertThat(f.readers.snapshot().usedBytes()).isEqualTo(0);
       assertThat(f.generations.snapshot().cells()).isEqualTo(0);
-      assertThat(f.generations.snapshot().decodes()).isEqualTo(128);
+      assertThat(f.generations.snapshot().decodes()).isAtLeast(1);
+      assertThat(f.generations.snapshot().decodes()).isAtMost(128);
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void readFromReadinessCallbackReusesCellBeforeRegistryWorkerRetiresIt() throws Exception {
+    try (var f = new Fixture()) {
+      f.adapter.entered = new CountDownLatch(1);
+      f.adapter.release = new CountDownLatch(1);
+      var first = f.open();
+      var ready = first.requestResident();
+      assertThat(f.adapter.entered.await(10, TimeUnit.SECONDS)).isTrue();
+      var workerPaused = new CountDownLatch(1);
+      var workerRelease = new CountDownLatch(1);
+      var callbackExited = SettableFuture.<Void>create();
+      ready.addListener(
+          () -> {
+            try {
+              workerPaused.countDown();
+              assertThat(workerRelease.await(10, TimeUnit.SECONDS)).isTrue();
+              callbackExited.set(null);
+            } catch (Throwable failure) {
+              callbackExited.setException(failure);
+            }
+          },
+          directExecutor());
+      f.adapter.release.countDown();
+      try {
+        assertThat(workerPaused.await(10, TimeUnit.SECONDS)).isTrue();
+        await(ready);
+        try (var lease = first.acquireResident()) {
+          assertThat(((Value) lease.value()).target()).isEqualTo("target");
+        }
+        await(first.closeAsync());
+        // The independent dispatcher can retire a read and admit its successor while the
+        // registry worker is paused before its final retirement check. Neither read owns that task.
+        assertThat(f.generations.snapshot().cells()).isEqualTo(1);
+        var second = f.open();
+        await(second.requestResident());
+        try (var lease = second.acquireResident()) {
+          assertThat(((Value) lease.value()).target()).isEqualTo("target");
+        }
+        await(second.closeAsync());
+        assertThat(f.generations.snapshot().decodes()).isEqualTo(1);
+      } finally {
+        workerRelease.countDown();
+      }
+      await(callbackExited);
+      await(f.generations.whenIdle());
+      assertThat(f.bridge.activeReadsForTesting()).isEqualTo(0);
+      assertThat(f.readers.snapshot().usedBytes()).isEqualTo(0);
+      assertThat(f.generations.snapshot().cells()).isEqualTo(0);
+      assertThat(f.generations.snapshot().decodes()).isEqualTo(1);
     }
   }
 

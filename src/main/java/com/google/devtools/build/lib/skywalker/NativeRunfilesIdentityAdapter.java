@@ -132,24 +132,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     }
   }
 
-  private static final int MAX_NODES = 64;
-  private static final int MAX_EDGES = 256;
-  private static final int MAX_FILES = 16;
-  private static final int MAX_ATTEMPTS = 4;
-  // The old inclusive 0..MAX_NODES loop allowed exactly 65 passes, independently of four attempts.
-  private static final int MAX_RECONSTRUCTION_PASSES = 65;
-  private static final int MAX_MAPPING_ENTRIES = 258;
-  private static final long CACHE_OWNER_BYTES = 256;
-  private static final long SLOT_BYTES = 1024;
   private static final long ATTEMPT_BYTES = 256;
   private static final long CONTROL_BYTES = 4096;
-  // At most 256 structural edges, 256 path characters, 64 prefix characters and 16
-  // segments: the codec's conservative path-work formula is below 32 MiB. The remainder
-  // admits finite maps, partition walks, native wrappers and digest work for 16 files. Publication
-  // matching uses at most 32 KiB of that remainder: an identity table for <=256 weak slots (at most
-  // 1024 reference cells), <=64 primitive IDs and scalar work counters. It has no retained owner.
-  private static final long REBUILD_BYTES = 40L << 20;
-  private static final long CODEC_WORK_BYTES = 64L << 20;
   private static final Class<?> PROXY_CLASS =
       FileArtifactValue.createSymlinkTreeProxy(new byte[0]).getClass();
 
@@ -171,7 +155,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       Objects.requireNonNull(kind);
       Objects.requireNonNull(nativeClass);
       Objects.requireNonNull(children);
-      if (id <= 0 || nativeClass.length() > 256 || children.size() > MAX_EDGES) {
+      if (id <= 0
+          || nativeClass.length() > 256
+          || children.size() > RunfilesAdmissionProfile.WIDE_CENSUS_V1.shape().edges()) {
         throw new IllegalArgumentException("Invalid runfiles identity partition");
       }
     }
@@ -185,7 +171,29 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       Digest candidate,
       Digest certificate,
       int encodedBytes,
-      ImmutableList<Partition> partitions) {
+      ImmutableList<Partition> partitions,
+      RunfilesAdmissionProfile profile) {
+    public Descriptor(
+        IdentityNamespace namespace,
+        PublicationOwner owner,
+        long pageId,
+        String codec,
+        Digest candidate,
+        Digest certificate,
+        int encodedBytes,
+        ImmutableList<Partition> partitions) {
+      this(
+          namespace,
+          owner,
+          pageId,
+          codec,
+          candidate,
+          certificate,
+          encodedBytes,
+          partitions,
+          RunfilesAdmissionProfile.TINY_V1);
+    }
+
     public Descriptor {
       Objects.requireNonNull(namespace);
       Objects.requireNonNull(owner);
@@ -193,10 +201,13 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       Objects.requireNonNull(candidate);
       Objects.requireNonNull(certificate);
       Objects.requireNonNull(partitions);
+      Objects.requireNonNull(profile);
       if (pageId <= 0
           || codec.length() > 256
           || encodedBytes < 1
-          || partitions.size() > MAX_NODES) {
+          || partitions.size() > profile.shape().partitions()
+          || partitions.stream().mapToLong(part -> part.children().size()).sum()
+              > profile.shape().edges()) {
         throw new IllegalArgumentException("Invalid runfiles identity descriptor");
       }
     }
@@ -209,7 +220,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       int pages, int livePartitions, int attempts, long budgetBytes, boolean closed) {}
 
   /** Scalars only; inspection never retains the native graph or installs an identity. */
-  record TraversalStats(
+  public record TraversalStats(
       int nodes,
       int examinedEdges,
       int maximumDepth,
@@ -218,8 +229,45 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       int rebuildNodeVisits,
       int rebuildEdgeVisits) {}
 
+  public record OperationMeasurement(
+      int encodedBytes,
+      NativeRunfilesValueCodec.Measurement serialization,
+      TraversalStats traversal) {}
+
+  public record RetainedMeasurement(
+      int pages,
+      int weakSlots,
+      long pagePartitions,
+      long pageEdges,
+      long slotEdges,
+      long pageChargeBytes,
+      long slotChargeBytes) {}
+
+  /**
+   * One fixed scalar record per last successful operation; no history or native representatives.
+   */
+  public record Measurement(
+      String profileId,
+      String profileDigest,
+      @Nullable OperationMeasurement lastSuccessfulPublication,
+      @Nullable OperationMeasurement lastSuccessfulRestore,
+      @Nullable OperationMeasurement successfulOperationComponentMaxima,
+      long committedPublications,
+      long committedRestores,
+      long firstRestoredPages,
+      RetainedMeasurement current,
+      int peakPages,
+      int peakWeakSlots,
+      long peakPageEdges,
+      long peakSlotEdges) {}
+
   static TraversalStats inspectGraphForTesting(ActionExecutionValue value) throws IOException {
-    return Graph.capture(value, new TraversalWork()).work.snapshot();
+    return inspectGraphForTesting(value, RunfilesAdmissionProfile.TINY_V1);
+  }
+
+  static TraversalStats inspectGraphForTesting(
+      ActionExecutionValue value, RunfilesAdmissionProfile profile) throws IOException {
+    return Graph.capture(value, new TraversalWork(profile)).work.snapshot();
   }
 
   /** Scalars only; the exact publication matcher never exposes its temporary native identities. */
@@ -228,7 +276,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   PublicationMatchStats inspectPublicationMatchesForTesting(ActionExecutionValue value)
       throws IOException {
-    Graph graph = Graph.capture(value, new TraversalWork());
+    Graph graph = Graph.capture(value, new TraversalWork(profile));
     synchronized (this) {
       return matchPublicationPartitions(graph).stats();
     }
@@ -238,6 +286,12 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   /** Operation-private structural work, covered by the existing fixed working-set admission. */
   private static final class TraversalWork {
+    final RunfilesAdmissionProfile profile;
+
+    TraversalWork(RunfilesAdmissionProfile profile) {
+      this.profile = profile;
+    }
+
     private int nodes;
     private int examinedEdges;
     private int maximumDepth;
@@ -247,19 +301,22 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     private int rebuildEdgeVisits;
 
     void edge() throws IOException {
-      require(examinedEdges < MAX_EDGES, "Runfiles identity edge work limit exceeded");
+      require(
+          examinedEdges < profile.shape().edges(), "Runfiles identity edge work limit exceeded");
       examinedEdges++;
     }
 
     void path(int characters) throws IOException {
-      // At most two checked paths per partition, each at most 256 characters.
-      require(characters <= 32768 - pathCharacters, "Runfiles identity path work limit exceeded");
+      // This cumulative scalar work bound is independent of the per-path and per-node bounds.
+      require(
+          characters <= profile.shape().pathCharacterWork() - pathCharacters,
+          "Runfiles identity path work limit exceeded");
       pathCharacters += characters;
     }
 
     void nextReconstructionPass() throws IOException {
       require(
-          reconstructionPasses < MAX_RECONSTRUCTION_PASSES,
+          reconstructionPasses < profile.maximumReconstructionPasses(),
           "Runfiles identity restore exceeded finite race bound");
       reconstructionPasses++;
     }
@@ -267,14 +324,15 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     void rebuildNode() throws IOException {
       // Lower validation, lower reconstruction and full reconstruction, for each admitted pass.
       require(
-          rebuildNodeVisits < MAX_RECONSTRUCTION_PASSES * 3 * MAX_NODES,
+          rebuildNodeVisits
+              < profile.maximumReconstructionPasses() * 3 * profile.shape().partitions(),
           "Runfiles identity reconstruction node work limit exceeded");
       rebuildNodeVisits++;
     }
 
     void rebuildEdge() throws IOException {
       require(
-          rebuildEdgeVisits < MAX_RECONSTRUCTION_PASSES * 3 * MAX_EDGES,
+          rebuildEdgeVisits < profile.maximumReconstructionPasses() * 3 * profile.shape().edges(),
           "Runfiles identity reconstruction edge work limit exceeded");
       rebuildEdgeVisits++;
     }
@@ -292,6 +350,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   }
 
   private final NativeRunfilesValueCodec codec;
+  private final RunfilesAdmissionProfile profile;
   private final UUID authority = UUID.randomUUID();
   private final IdentityNamespace namespace;
   private final ByteBudget budget;
@@ -309,6 +368,18 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   private boolean controlReleased;
   private boolean closeRefundsRunning;
   private int pendingRefunds;
+  @Nullable private OperationMeasurement lastSuccessfulPublication;
+  @Nullable private OperationMeasurement lastSuccessfulRestore;
+  @Nullable private OperationMeasurement successfulOperationComponentMaxima;
+  private int peakPages;
+  private int peakWeakSlots;
+  private long peakPageEdges;
+  private long peakSlotEdges;
+  private long committedPublications;
+  private long committedRestores;
+  private long firstRestoredPages;
+  private volatile boolean failPublicationMeasurementForTesting;
+  private volatile boolean failRestoreSlotInstallationForTesting;
   private volatile Runnable beforeRestoreCommit = () -> {};
   private volatile Runnable beforePublishCommit = () -> {};
 
@@ -328,6 +399,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     private final ByteBudget.Lease charge;
     // Guarded by the adapter. Clear these strong references before refunding their ownership.
     private ImmutableMap<Long, MappingCache> caches;
+    private boolean restored;
 
     Page(Descriptor descriptor, ByteBudget.Lease charge, ImmutableMap<Long, MappingCache> caches) {
       this.descriptor = descriptor;
@@ -377,16 +449,56 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       int maximumPages,
       int maximumRecordBytes)
       throws IOException {
+    this(
+        codec,
+        namespace,
+        budget,
+        maximumPartitions,
+        maximumPages,
+        maximumRecordBytes,
+        RunfilesAdmissionProfile.TINY_V1);
+  }
+
+  public NativeRunfilesIdentityAdapter(
+      NativeRunfilesValueCodec codec,
+      GraphNamespace namespace,
+      ByteBudget budget,
+      int maximumPartitions,
+      int maximumPages,
+      int maximumRecordBytes,
+      RunfilesAdmissionProfile profile)
+      throws IOException {
+    this(
+        codec,
+        new GraphIdentityNamespace(namespace),
+        budget,
+        maximumPartitions,
+        maximumPages,
+        maximumRecordBytes,
+        profile);
+  }
+
+  public NativeRunfilesIdentityAdapter(
+      NativeRunfilesValueCodec codec,
+      IdentityNamespace namespace,
+      ByteBudget budget,
+      int maximumPartitions,
+      int maximumPages,
+      int maximumRecordBytes,
+      RunfilesAdmissionProfile profile)
+      throws IOException {
+    this.profile = Objects.requireNonNull(profile);
     this.codec = Objects.requireNonNull(codec);
     this.namespace = Objects.requireNonNull(namespace);
     this.budget = Objects.requireNonNull(budget);
     if (maximumPartitions < 1
-        || maximumPartitions > 256
+        || maximumPartitions > profile.maximumLivePartitions()
         || maximumPages < 1
-        || maximumPages > 16
+        || maximumPages > profile.maximumPages()
         || maximumRecordBytes < 256
-        || maximumRecordBytes > (4 << 20)
-        || codec.declaredAllocationBytes() > CODEC_WORK_BYTES) {
+        || maximumRecordBytes > profile.maximumRecordBytes()
+        || codec.declaredAllocationBytes() > profile.codecWorkBytes()
+        || codec.profile() != profile) {
       throw new IllegalArgumentException("Invalid finite runfiles identity limits");
     }
     this.maximumPartitions = maximumPartitions;
@@ -419,7 +531,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     // Reconstructed nested sets are not interned; cache cells hold maps only weakly. The finite
     // workspace includes independent semantic-map validation. Separately admitted lower identity
     // slots keep their own charge if a native map exposes them before final result commit.
-    return CODEC_WORK_BYTES + REBUILD_BYTES + 3L * maximumRecordBytes;
+    return profile.operationBytes(maximumRecordBytes);
   }
 
   private final class BoundedOutput extends OutputStream {
@@ -509,8 +621,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     try (var work = reserve(workspace, operationBytes())) {
       collect();
       var output = new BoundedOutput();
+      NativeRunfilesValueCodec.Measurement serialization;
       try {
-        codec.write(key, original, output);
+        serialization = codec.writeMeasured(key, original, output);
       } catch (SerializationException invalid) {
         throw new IOException("Runfiles identity payload is outside the strict codec", invalid);
       }
@@ -519,10 +632,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       Graph graph = Graph.capture(original, attempt.work);
       // The wire omits the computed proxy. Validate it once against a fresh native computation
       // after finite shape admission, before authenticating any weak identities. This temporary
-      // mapping/digest work uses the same reserved REBUILD_BYTES workspace as restoration.
+      // mapping/digest work uses the same reserved profile reconstruction workspace as restoration.
       graph.checkOriginalProxy();
       beforePublishCommit.run();
-      var refunds = new ArrayList<ByteBudget.Lease>();
+      // Allocate every pending-owner cell before acquiring a lease; later adds cannot grow it.
+      var refunds = new ArrayList<ByteBudget.Lease>(profile.shape().partitions() + 1);
       try {
         synchronized (this) {
           require(!closed && !attempt.cancelled, "Runfiles identity authority is closed");
@@ -566,7 +680,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
                   candidate,
                   certificate,
                   bytes.length,
-                  partitions);
+                  partitions,
+                  profile);
           var cacheOwners = ImmutableMap.<Long, MappingCache>builder();
           int cacheCount = 0;
           for (int i = 0; i < ids.length; i++) {
@@ -575,26 +690,53 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
               cacheCount++;
             }
           }
+          var staged = new ArrayList<Slot>(missing);
           ByteBudget.Lease pageCharge =
-              reserve(1024L + 1024L * partitions.size() + CACHE_OWNER_BYTES * cacheCount);
+              reserve(profile.pageCharge(partitions.size(), graph.edges, cacheCount));
           refunds.add(pageCharge);
-          var staged = new ArrayList<Slot>();
           for (int i = 0; i < ids.length; i++) {
             if (!slots.containsKey(ids[i])) {
-              ByteBudget.Lease charge = reserve(SLOT_BYTES);
+              ByteBudget.Lease charge =
+                  reserve(profile.slotCharge(partitions.get(i).children().size()));
               refunds.add(charge);
               staged.add(new Slot(graph.nodes.get(i).value, collected, partitions.get(i), charge));
             }
           }
-          for (Slot slot : staged) {
-            slots.put(slot.partition.id(), slot);
+          for (int i = 0; i < staged.size(); i++) {
+            Slot slot = staged.get(i);
+            try {
+              slots.put(slot.partition.id(), slot);
+            } finally {
+              // HashMap may install before a failing resize; inspect actual owner identity.
+              if (slots.get(slot.partition.id()) == slot) {
+                refunds.set(i + 1, null);
+              }
+            }
           }
-          pages.put(pageId, new Page(descriptor, pageCharge, cacheOwners.buildOrThrow()));
-          refunds.clear();
+          var page = new Page(descriptor, pageCharge, cacheOwners.buildOrThrow());
+          try {
+            pages.put(pageId, page);
+          } finally {
+            if (pages.get(pageId) == page) {
+              refunds.set(0, null);
+            }
+          }
+          committedPublications = Math.incrementExact(committedPublications);
+          updateRetainedPeaks();
+          if (failPublicationMeasurementForTesting) {
+            throw new OutOfMemoryError("Injected post-publication diagnostic allocation failure");
+          }
+          lastSuccessfulPublication =
+              new OperationMeasurement(bytes.length, serialization, attempt.work.snapshot());
+          updateOperationMaxima(lastSuccessfulPublication);
           return new Published(descriptor, bytes);
         }
       } finally {
-        refunds.forEach(ByteBudget.Lease::close);
+        for (ByteBudget.Lease refund : refunds) {
+          if (refund != null) {
+            refund.close();
+          }
+        }
       }
     } finally {
       finish(attempt);
@@ -640,7 +782,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
   public final class RestoreAttempt implements AutoCloseable {
     private final ByteBudget.Lease charge;
     // Only bounded counters; no native value survives through an escaped completed attempt.
-    private final TraversalWork work = new TraversalWork();
+    private final TraversalWork work = new TraversalWork(profile);
     private boolean running;
     private boolean finished;
     private boolean cancelled;
@@ -679,7 +821,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
 
   public synchronized RestoreAttempt newAttempt() throws IOException {
     require(
-        !closed && attempts.size() < MAX_ATTEMPTS, "Runfiles restore attempt capacity unavailable");
+        !closed && attempts.size() < profile.maximumAttempts(),
+        "Runfiles restore attempt capacity unavailable");
     var attempt = new RestoreAttempt(reserve(ATTEMPT_BYTES));
     attempts.add(attempt);
     return attempt;
@@ -758,14 +901,17 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       byte[] bytes = encoded.clone();
       require(digest(bytes).equals(descriptor.candidate()), "Runfiles identity candidate mismatch");
       Graph decoded;
+      NativeRunfilesValueCodec.Measurement serialization;
       try {
-        decoded = Graph.capture(codec.read(key, bytes), attempt.work);
+        var value = codec.readMeasured(key, bytes);
+        serialization = value.measurement();
+        decoded = Graph.capture(value.value(), attempt.work);
       } catch (SerializationException invalid) {
         throw new IOException("Runfiles identity payload failed strict decoding", invalid);
       }
       decoded.checkShape(descriptor.partitions());
       boolean hookVisited = false;
-      for (int retry = 0; retry < MAX_RECONSTRUCTION_PASSES; retry++) {
+      for (int retry = 0; retry < profile.maximumReconstructionPasses(); retry++) {
         decoded.work.nextReconstructionPass();
         collect();
         Object[] observed = new Object[decoded.nodes.size()];
@@ -823,6 +969,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         decoded.checkMutableFields(observed);
         decoded.checkMappingCaches(canonical);
         if (admitCanonical(expectedOwner, descriptor, attempt, observed, canonical, false)) {
+          synchronized (this) {
+            lastSuccessfulRestore =
+                new OperationMeasurement(bytes.length, serialization, attempt.work.snapshot());
+            updateOperationMaxima(lastSuccessfulRestore);
+          }
           return result;
         }
       }
@@ -852,10 +1003,11 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       Object[] canonical,
       boolean lowerOnly)
       throws IOException {
-    var refunds = new ArrayList<ByteBudget.Lease>();
+    // One new lease and at most one replaced lease per finite decoded partition.
+    var refunds = new ArrayList<ByteBudget.Lease>(2 * descriptor.partitions().size());
     try {
       synchronized (this) {
-        checkRestore(owner, descriptor, attempt);
+        Page page = checkRestore(owner, descriptor, attempt);
         if (hasWinner(descriptor, observed)) {
           return false;
         }
@@ -868,7 +1020,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         require(
             missing <= maximumPartitions - slots.size(),
             "Runfiles identity restore capacity exhausted");
-        var staged = new ArrayList<Slot>();
+        var staged = new ArrayList<Slot>(canonical.length);
         for (int i = 0; i < canonical.length; i++) {
           Partition part = descriptor.partitions().get(i);
           if (lowerOnly && !isLower(part.kind())) {
@@ -877,19 +1029,29 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           require(canonical[i] != null, "Missing canonical runfiles partition");
           Slot current = slots.get(part.id());
           if (current == null || current.get() == null) {
-            ByteBudget.Lease charge = reserve(SLOT_BYTES);
+            ByteBudget.Lease charge = reserve(profile.slotCharge(part.children().size()));
             refunds.add(charge);
             staged.add(new Slot(canonical[i], collected, part, charge));
           }
         }
         for (int i = 0; i < staged.size(); i++) {
           Slot slot = staged.get(i);
-          Slot replaced = slots.put(slot.partition.id(), slot);
-          // The first staged.size() entries correspond one-for-one to newly acquired leases.
-          // Transfer this exact charge without searching/shifting the pending refund list.
-          refunds.set(i, null);
-          if (replaced != null) {
-            refunds.add(replaced.charge);
+          Slot replaced = slots.get(slot.partition.id());
+          try {
+            slots.put(slot.partition.id(), slot);
+            if (failRestoreSlotInstallationForTesting) {
+              throw new OutOfMemoryError("Injected post-restore-slot installation failure");
+            }
+          } finally {
+            // A failing HashMap resize can still install the new slot. Transfer its lease and
+            // retire the displaced owner only if this exact slot actually became authoritative.
+            // The list was pre-sized for both leases, so this cleanup performs no allocation.
+            if (slots.get(slot.partition.id()) == slot) {
+              refunds.set(i, null);
+              if (replaced != null) {
+                refunds.add(replaced.charge);
+              }
+            }
           }
         }
         if (lowerOnly) {
@@ -898,7 +1060,14 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
               observed[i] = canonical[i];
             }
           }
+        } else {
+          committedRestores = Math.incrementExact(committedRestores);
+          if (!page.restored) {
+            firstRestoredPages = Math.incrementExact(firstRestoredPages);
+            page.restored = true;
+          }
         }
+        updateRetainedPeaks();
         return true;
       }
     } finally {
@@ -926,7 +1095,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
             && page.descriptor().equals(descriptor)
             && namespace.equals(descriptor.namespace())
             && expectedOwner.equals(descriptor.owner())
-            && codec.formatId().equals(descriptor.codec()),
+            && codec.formatId().equals(descriptor.codec())
+            && descriptor.profile() == profile,
         "Runfiles identity descriptor binding mismatch or retired page");
     return page;
   }
@@ -955,12 +1125,104 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     }
   }
 
+  /** Scalar diagnostic only; the original Snapshot protocol is unchanged. */
+  public Measurement measurement() {
+    collect();
+    synchronized (this) {
+      return new Measurement(
+          profile.id(),
+          profile.digest(),
+          lastSuccessfulPublication,
+          lastSuccessfulRestore,
+          successfulOperationComponentMaxima,
+          committedPublications,
+          committedRestores,
+          firstRestoredPages,
+          retainedMeasurement(),
+          peakPages,
+          peakWeakSlots,
+          peakPageEdges,
+          peakSlotEdges);
+    }
+  }
+
+  /** Component maxima can come from different successful operations; no single-operation claim. */
+  private void updateOperationMaxima(OperationMeasurement current) {
+    var prior = successfulOperationComponentMaxima;
+    if (prior == null) {
+      successfulOperationComponentMaxima = current;
+      return;
+    }
+    var a = prior.serialization();
+    var b = current.serialization();
+    var x = prior.traversal();
+    var y = current.traversal();
+    successfulOperationComponentMaxima =
+        new OperationMeasurement(
+            Math.max(prior.encodedBytes(), current.encodedBytes()),
+            new NativeRunfilesValueCodec.Measurement(
+                Math.max(a.objects(), b.objects()),
+                Math.max(a.memoReservations(), b.memoReservations()),
+                Math.max(a.collectionEntries(), b.collectionEntries()),
+                Math.max(a.allocationBytes(), b.allocationBytes()),
+                Math.max(a.peakDepth(), b.peakDepth()),
+                Math.max(a.dagArrays(), b.dagArrays()),
+                Math.max(a.dagEdges(), b.dagEdges()),
+                Math.max(a.dagTypedChecks(), b.dagTypedChecks())),
+            new TraversalStats(
+                Math.max(x.nodes(), y.nodes()),
+                Math.max(x.examinedEdges(), y.examinedEdges()),
+                Math.max(x.maximumDepth(), y.maximumDepth()),
+                Math.max(x.pathCharacters(), y.pathCharacters()),
+                Math.max(x.reconstructionPasses(), y.reconstructionPasses()),
+                Math.max(x.rebuildNodeVisits(), y.rebuildNodeVisits()),
+                Math.max(x.rebuildEdgeVisits(), y.rebuildEdgeVisits())));
+  }
+
+  private RetainedMeasurement retainedMeasurement() {
+    long pagePartitions = 0;
+    long pageEdges = 0;
+    long slotEdges = 0;
+    long pageBytes = 0;
+    long slotBytes = 0;
+    for (Page page : pages.values()) {
+      pagePartitions += page.descriptor().partitions().size();
+      for (Partition part : page.descriptor().partitions()) {
+        pageEdges += part.children().size();
+      }
+      pageBytes += page.charge().bytes();
+    }
+    for (Slot slot : slots.values()) {
+      slotEdges += slot.partition.children().size();
+      slotBytes += slot.charge.bytes();
+    }
+    return new RetainedMeasurement(
+        pages.size(), slots.size(), pagePartitions, pageEdges, slotEdges, pageBytes, slotBytes);
+  }
+
+  /** Caller owns the monitor. Include lower slots exposed before final native map publication. */
+  private void updateRetainedPeaks() {
+    var current = retainedMeasurement();
+    peakPages = Math.max(peakPages, current.pages());
+    peakWeakSlots = Math.max(peakWeakSlots, current.weakSlots());
+    peakPageEdges = Math.max(peakPageEdges, current.pageEdges());
+    peakSlotEdges = Math.max(peakSlotEdges, current.slotEdges());
+  }
+
   void setBeforeRestoreCommitForTesting(Runnable hook) {
     beforeRestoreCommit = Objects.requireNonNull(hook);
   }
 
   void setBeforePublishCommitForTesting(Runnable hook) {
     beforePublishCommit = Objects.requireNonNull(hook);
+  }
+
+  void setFailPublicationMeasurementForTesting(boolean fail) {
+    failPublicationMeasurementForTesting = fail;
+  }
+
+  void setFailRestoreSlotInstallationForTesting(boolean fail) {
+    failRestoreSlotInstallationForTesting = fail;
   }
 
   @Override
@@ -1012,7 +1274,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       throws IOException {
     var buffer = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(buffer)) {
-      out.writeUTF("runfiles-identity-publication-v4");
+      out.writeUTF("runfiles-identity-publication-v5");
+      out.writeUTF(profile.digest());
       out.writeUTF(authority.toString());
       out.writeUTF(namespace.ownerEpoch().toString());
       out.writeUTF(namespace.identity().toString());
@@ -1080,12 +1343,14 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     final IdentityHashMap<Object, Integer> indices = new IdentityHashMap<>();
     final List<Integer> postorder = new ArrayList<>();
     final TraversalWork work;
+    final RunfilesAdmissionProfile profile;
     int edges;
     int output;
     int rich;
 
     private Graph(TraversalWork work) {
       this.work = work;
+      this.profile = work.profile;
     }
 
     static Graph capture(ActionExecutionValue value, TraversalWork work) throws IOException {
@@ -1154,7 +1419,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         require(nodes.get(prior).children != null, "Cyclic runfiles identity graph");
         return prior;
       }
-      require(nodes.size() < MAX_NODES, "Runfiles identity graph has too many partitions");
+      require(
+          nodes.size() < profile.shape().partitions(),
+          "Runfiles identity graph has too many partitions");
       Kind kind = kind(value);
       int index = nodes.size();
       var node = new Node(kind, value);
@@ -1172,7 +1439,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         }
         case ARRAY -> {
           Object[] array = (Object[]) value;
-          require(array.length <= 32, "Runfiles identity array is too wide");
+          require(
+              array.length <= profile.shape().arrayWidth(), "Runfiles identity array is too wide");
           for (Object child : array) {
             childValues.add(child);
           }
@@ -1185,7 +1453,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         case RUNFILES -> {
           var data = ((Runfiles) value).serializationData();
           require(
-              data.cachedAllArtifacts() != null && data.prefix().length() <= 64,
+              data.cachedAllArtifacts() != null
+                  && data.prefix().length() <= profile.shape().prefixCharacters(),
               "Runfiles identity requires a pre-existing artifact union and bounded prefix");
           childValues.add(data.artifacts());
           childValues.add(data.symlinks());
@@ -1207,7 +1476,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
         case RICH -> {
           var data = ((RunfilesArtifactValue) value).serializationData();
           require(
-              data.files().size() <= MAX_FILES
+              data.files().size() <= profile.shape().files()
                   && data.trees().isEmpty()
                   && data.filesets().isEmpty(),
               "Runfiles identity file/tree/fileset shape exceeds finite subset");
@@ -1217,7 +1486,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           childValues.add(((RunfilesArtifactValue) value).getMetadata());
         }
       }
-      require(childValues.size() <= MAX_EDGES - edges, "Runfiles identity edge limit exceeded");
+      require(
+          childValues.size() <= profile.shape().edges() - edges,
+          "Runfiles identity edge limit exceeded");
       edges += childValues.size();
       stack.push(new Frame(index, depth, childValues));
       return index;
@@ -1258,7 +1529,9 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
     }
 
     private void checkPath(String path) throws IOException {
-      require(path.length() <= 256, "Runfiles identity path exceeds finite bound");
+      require(
+          path.length() <= profile.shape().pathCharacters(),
+          "Runfiles identity path exceeds finite bound");
       work.path(path.length());
       int segments = 1;
       for (int i = 0; i < path.length(); i++) {
@@ -1266,11 +1539,13 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           segments++;
         }
       }
-      require(segments <= 16, "Runfiles identity path has too many segments");
+      require(
+          segments <= profile.shape().pathSegments(),
+          "Runfiles identity path has too many segments");
     }
 
     private void checkDepth(int depth) throws IOException {
-      require(depth <= 32, "Runfiles identity graph is too deep");
+      require(depth <= profile.shape().depth(), "Runfiles identity graph is too deep");
       work.maximumDepth = Math.max(work.maximumDepth, depth);
     }
 
@@ -1470,7 +1745,7 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
           data.runfileSymlinksMode());
     }
 
-    private static RunfilesTreeImpl rebuildTree(
+    private RunfilesTreeImpl rebuildTree(
         Node node, Object[] children, @Nullable RunfilesTreeImpl existing) throws IOException {
       var data = ((RunfilesTreeImpl) node.value).serializationData();
       var cache = (MappingCache) children[2];
@@ -1511,8 +1786,8 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       }
     }
 
-    private static void checkMappingCache(
-        @Nullable MappingCache cache, RunfilesTreeImpl semanticTree) throws IOException {
+    private void checkMappingCache(@Nullable MappingCache cache, RunfilesTreeImpl semanticTree)
+        throws IOException {
       if (cache == null) {
         return;
       }
@@ -1523,20 +1798,20 @@ public final class NativeRunfilesIdentityAdapter implements AutoCloseable {
       require(
           live.getClass() == TreeMap.class
               && live.comparator() == null
-              && live.size() <= MAX_MAPPING_ENTRIES,
+              && live.size() <= profile.shape().mappingEntries(),
           "Runfiles live mapping exceeds its native finite shape");
       // Check the live map's bound and every key before native mapping work or key comparisons.
       // PathFragment is sealed; no caller-defined key implementation can run here.
       for (Map.Entry<?, ?> entry : live.entrySet()) {
         require(
             entry.getKey() instanceof PathFragment path
-                && path.getPathString().length() <= 384
-                && path.segmentCount() <= 20,
+                && path.getPathString().length() <= profile.shape().mappingPathCharacters()
+                && path.segmentCount() <= profile.shape().mappingPathSegments(),
             "Runfiles live mapping path exceeds its finite bound");
       }
       var expected = semanticTree.getMapping();
       require(
-          expected.size() <= MAX_MAPPING_ENTRIES && live.size() == expected.size(),
+          expected.size() <= profile.shape().mappingEntries() && live.size() == expected.size(),
           "Runfiles live mapping differs from authenticated semantic contents");
       // Native Runfiles.getRunfilesInputs returns a natural TreeMap. Its ordered entries and the
       // already validated live TreeMap can be compared once each, including native null values.

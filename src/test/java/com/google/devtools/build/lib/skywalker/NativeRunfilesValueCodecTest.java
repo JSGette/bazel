@@ -692,7 +692,7 @@ public final class NativeRunfilesValueCodecTest {
   @Test
   public void resolvedPathsAndMetadataFramingRemainBoundedAndStrict() throws Exception {
     var codec = codec();
-    assertThat(codec.formatId()).startsWith("strict-native-runfiles-prerequisite-v3:");
+    assertThat(codec.formatId()).startsWith("strict-native-runfiles-prerequisite-v4:");
     for (String path : ImmutableList.of("/" + "x".repeat(1025), "/a".repeat(65))) {
       var original =
           singleFileValue(
@@ -1145,6 +1145,147 @@ public final class NativeRunfilesValueCodecTest {
         tree(runfiles, null, false, true, RunfileSymlinksMode.CREATE),
         ImmutableList.of(file),
         ImmutableList.of(metadata(0)));
+  }
+
+  private NativeRunfilesValueCodec profiledCodec(RunfilesAdmissionProfile profile) {
+    return new NativeRunfilesValueCodec(
+        fileSystem,
+        ImmutableList.of(CoreOptions.class),
+        RUNTIME,
+        profile.serializationLimits(),
+        RECORD_LIMIT,
+        profile);
+  }
+
+  private ActionExecutionValue largeProfileValue(int fileCount, int depth) {
+    var files = ImmutableList.<Artifact>builderWithExpectedSize(fileCount);
+    var values = ImmutableList.<FileArtifactValue>builderWithExpectedSize(fileCount);
+    for (int i = 0; i < fileCount; i++) {
+      files.add(source("wide/file" + i, ArtifactOwner.NULL_OWNER));
+      values.add(metadata(i));
+    }
+    var inputs = files.build();
+    Object[] shared = inputs.toArray();
+    Object deep = shared;
+    for (int i = 0; i < depth - 2; i++) {
+      deep = new Object[] {deep, inputs.getFirst()};
+    }
+    Object[] children = {shared, deep};
+    var artifacts =
+        NestedSet.<Artifact>forDeserialization(Order.COMPILE_ORDER, depth + 1, children, null, 0);
+    var cached =
+        NestedSet.<Artifact>forDeserialization(Order.STABLE_ORDER, depth + 1, children, null, 0);
+    var runfiles =
+        Runfiles.fromSerializationData(
+            new Runfiles.SerializationData(
+                "workspace",
+                artifacts,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                Runfiles.ConflictPolicy.WARN,
+                cached));
+    return value(
+        tree(runfiles, null, false, true, RunfileSymlinksMode.CREATE), inputs, values.build());
+  }
+
+  @Test
+  public void wideCodecMeasuresActualLargeSerializationAndPreservesDeepDagIdentity()
+      throws Exception {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    var codec = profiledCodec(profile);
+    var original = largeProfileValue(2048, 58);
+    var bytes = new ByteArrayOutputStream();
+    var written = codec.writeMeasured(key, original, bytes);
+    assertThat(written.objects()).isGreaterThan(2048);
+    assertThat(written.memoReservations()).isGreaterThan(2048);
+    assertThat(written.dagEdges()).isGreaterThan(2048);
+    assertThat(written.collectionEntries()).isGreaterThan(2048);
+    assertThat(written.allocationBytes()).isAtMost(profile.codecWorkBytes());
+    var decoded = codec.readMeasured(key, bytes.toByteArray());
+    assertThat(decoded.measurement().memoReservations()).isGreaterThan(2048);
+    assertThat(decoded.measurement().allocationBytes()).isAtMost(profile.codecWorkBytes());
+    assertThat(decoded.measurement().peakDepth())
+        .isAtMost(profile.serializationLimits().maxDepth());
+    var rich = rich(decoded.value());
+    assertThat(rich.serializationData().files()).hasSize(2048);
+    var data =
+        ((RunfilesTreeImpl) rich.getRunfilesTree())
+            .serializationData()
+            .runfiles()
+            .serializationData();
+    Object[] root = (Object[]) data.artifacts().getChildren();
+    Object deep = root[1];
+    for (int i = 0; i < 56; i++) {
+      deep = ((Object[]) deep)[0];
+    }
+    assertThat(deep).isSameInstanceAs(root[0]);
+    assertThat(data.cachedAllArtifacts().getChildren()).isSameInstanceAs(root);
+    assertThat(((Object[]) deep)[0]).isSameInstanceAs(rich.serializationData().files().getFirst());
+    assertThat(fingerprint(rich.getRunfilesTree(), true))
+        .isEqualTo(fingerprint(rich(original).getRunfilesTree(), true));
+    // This codec-only shape intentionally exceeds the old cumulative 4096 expansion slots;
+    // codec reservations are not a claim that the stricter identity adapter admits all maxima.
+    assertThrows(SerializationException.class, () -> encode(codec(), original));
+  }
+
+  @Test
+  public void explicitTinyProfileMatchesDefaultAndProfilesCannotReadEachOthersRecords()
+      throws Exception {
+    var value = simpleValue();
+    var tiny = profiledCodec(RunfilesAdmissionProfile.TINY_V1);
+    var wide = profiledCodec(RunfilesAdmissionProfile.WIDE_CENSUS_V1);
+    byte[] defaultBytes = encode(codec(), value);
+    assertThat(tiny.formatId()).isEqualTo(codec().formatId());
+    assertThat(encode(tiny, value)).isEqualTo(defaultBytes);
+    assertThat(wide.formatId()).isNotEqualTo(tiny.formatId());
+    byte[] wideBytes = encode(wide, value);
+    assertThrows(SerializationException.class, () -> tiny.read(key, wideBytes));
+    assertThrows(SerializationException.class, () -> wide.read(key, defaultBytes));
+  }
+
+  @Test
+  public void wideProfileStillRejectsUnknownMetadataAndExcessiveDeclaredLimits() throws Exception {
+    var wide = profiledCodec(RunfilesAdmissionProfile.WIDE_CENSUS_V1);
+    var unsupported = singleFileValue(FileArtifactValue.createForRemoteFile(new byte[] {1}, 17, 1));
+    assertThrows(SerializationException.class, () -> encode(wide, unsupported));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new NativeRunfilesValueCodec(
+                fileSystem,
+                ImmutableList.of(CoreOptions.class),
+                RUNTIME,
+                RunfilesAdmissionProfile.WIDE_CENSUS_V1.serializationLimits(),
+                RECORD_LIMIT,
+                RunfilesAdmissionProfile.TINY_V1));
+    var deep = sharedDagValue(65);
+    assertThrows(SerializationException.class, () -> encode(wide, deep));
+  }
+
+  @Test
+  public void wideRecordCeilingIsExactWhileLegacyTinyConstructorRemainsCompatible() {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    assertThat(
+            new NativeRunfilesValueCodec(
+                fileSystem,
+                ImmutableList.of(CoreOptions.class),
+                RUNTIME,
+                profile.serializationLimits(),
+                profile.maximumRecordBytes(),
+                profile))
+        .isNotNull();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new NativeRunfilesValueCodec(
+                fileSystem,
+                ImmutableList.of(CoreOptions.class),
+                RUNTIME,
+                profile.serializationLimits(),
+                profile.maximumRecordBytes() + 1,
+                profile));
+    // Constructor compatibility only; this does not expand tiny adapter/pager admission.
+    assertThat(codec(LIMITS, 64 << 20, RUNTIME)).isNotNull();
   }
 
   @Test

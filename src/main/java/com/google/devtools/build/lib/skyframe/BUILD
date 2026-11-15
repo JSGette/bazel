@@ -4208,6 +4208,7 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_configured_target_publisher",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_identity_adapter",
         "//src/main/java/com/google/devtools/build/lib/skywalker:package_value_pager",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/util",
         "//src/main/java/com/google/devtools/build/lib/util:TestType",
         "//src/main/java/com/google/devtools/build/lib/util:abrupt_exit_exception",

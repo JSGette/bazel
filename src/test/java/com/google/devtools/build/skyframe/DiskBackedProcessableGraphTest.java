@@ -30,6 +30,8 @@ import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.skywalker.BoundedOpaqueGraphCodec;
+import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.GrowthLimits;
 import com.google.devtools.build.skyframe.DiskBackedProcessableGraph.Limits;
@@ -221,6 +223,423 @@ public final class DiskBackedProcessableGraphTest extends GraphTest {
     complete(entry, value, 1);
     return List.of(
         new WeakReference<>(entry), new WeakReference<>(key), new WeakReference<>(value));
+  }
+
+  @Test
+  public void opaqueSqlRowRetainsOriginalUntilFinalRemoval() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(1, null)) {
+      WeakReference<StringValue> original = publishOpaqueValue("payload", "opaque-original");
+      byte[] descriptor = opaqueRows().get(0).descriptor();
+      GcFinalization.awaitFullGc();
+      assertOpaqueIdentity(fixture.codec, descriptor, original, "opaque-original");
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      assertThat(disk.snapshot().activeDelegates()).isEqualTo(0);
+      AtomicBoolean refundedOutsideMonitors = new AtomicBoolean();
+      fixture
+          .budget
+          .whenAvailable(fixture.budget.snapshot().limitBytes())
+          .addListener(
+              () -> {
+                assertThat(Thread.holdsLock(disk)).isFalse();
+                assertThat(Thread.holdsLock(fixture.codec)).isFalse();
+                assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(0);
+                refundedOutsideMonitors.set(true);
+              },
+              MoreExecutors.directExecutor());
+
+      disk.remove(key("opaque-original"));
+
+      assertThat(refundedOutsideMonitors.get()).isTrue();
+      assertThat(opaqueRows()).isEmpty();
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(0);
+      GcFinalization.awaitClear(original);
+      assertThrows(IOException.class, () -> fixture.codec.decodeValue(descriptor));
+      // This collection happens while the command registry and graph are still open.
+      assertThat(fixture.codec.snapshot().closed()).isFalse();
+      assertThat(disk.isResourceClosedForTesting()).isFalse();
+    }
+  }
+
+  @Test
+  public void opaqueIdenticalValueInTwoSqlRowsSurvivesFirstRemoval() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(1, null)) {
+      WeakReference<StringValue> original =
+          publishOpaqueValue("shared", "opaque-shared-first", "opaque-shared-second");
+      List<OpaqueRow> rows = opaqueRows();
+      assertThat(rows).hasSize(2);
+      assertThat(rows.get(0).descriptor()).isEqualTo(rows.get(1).descriptor());
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(2);
+
+      disk.remove(key("opaque-shared-first"));
+      GcFinalization.awaitFullGc();
+
+      assertThat(opaqueRows()).hasSize(1);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertOpaqueIdentity(
+          fixture.codec, rows.get(1).descriptor(), original, "opaque-shared-second");
+      disk.remove(key("opaque-shared-second"));
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(0);
+      GcFinalization.awaitClear(original);
+    }
+  }
+
+  @Test
+  public void opaqueEqualButDistinctSqlValuesRetireIndependently() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(2, null)) {
+      WeakReference<StringValue> first = publishOpaqueValue("equal", "opaque-equal-first");
+      WeakReference<StringValue> second = publishOpaqueValue("equal", "opaque-equal-second");
+      assertEqualDistinctOpaqueValues(first, second);
+      List<OpaqueRow> rows = opaqueRows();
+      assertThat(rows.get(0).descriptor()).isNotEqualTo(rows.get(1).descriptor());
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(2);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(2);
+
+      disk.remove(key("opaque-equal-first"));
+
+      GcFinalization.awaitClear(first);
+      assertOpaqueIdentity(fixture.codec, rows.get(1).descriptor(), second, "opaque-equal-second");
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      disk.remove(key("opaque-equal-second"));
+      GcFinalization.awaitClear(second);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void opaqueSqlSlotReuseRejectsRetiredDescriptor() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(1, null)) {
+      WeakReference<StringValue> original = publishOpaqueValue("same", "opaque-reused");
+      OpaqueRow first = opaqueRows().get(0);
+      disk.remove(key("opaque-reused"));
+      GcFinalization.awaitClear(original);
+
+      WeakReference<StringValue> replacement = publishOpaqueValue("same", "opaque-reused");
+      OpaqueRow second = opaqueRows().get(0);
+
+      // A one-slot quota forces actual storage reuse. A fresh node incarnation and slot nonce
+      // must not authorize the old descriptor even though the native values compare equal.
+      assertThat(second.nodeId()).isNotEqualTo(first.nodeId());
+      assertThat(second.descriptor()).isNotEqualTo(first.descriptor());
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThrows(IOException.class, () -> fixture.codec.decodeValue(first.descriptor()));
+      assertOpaqueIdentity(fixture.codec, second.descriptor(), replacement, "opaque-reused");
+      disk.remove(key("opaque-reused"));
+      GcFinalization.awaitClear(replacement);
+    }
+  }
+
+  @Test
+  public void opaqueSuccessfulReplacementAndEqualityPruningKeepOneSqlOwner() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(2, null)) {
+      WeakReference<StringValue> original = publishOpaqueValue("old", "opaque-pruned");
+      byte[] oldDescriptor = opaqueRows().get(0).descriptor();
+
+      WeakReference<StringValue> replacement =
+          completeOpaqueReplacement("opaque-pruned", "replacement", 2);
+
+      GcFinalization.awaitClear(original);
+      assertThrows(IOException.class, () -> fixture.codec.decodeValue(oldDescriptor));
+      byte[] replacementDescriptor = opaqueRows().get(0).descriptor();
+      assertOpaqueIdentity(fixture.codec, replacementDescriptor, replacement, "opaque-pruned");
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+
+      WeakReference<StringValue> equalButUnused =
+          completeOpaqueReplacement("opaque-pruned", "replacement", 3);
+
+      // Native equality pruning keeps the previous exact value, but still rewrites the SQL row.
+      // Transferring then retiring that same slot must not remove or accumulate its row owner.
+      GcFinalization.awaitClear(equalButUnused);
+      assertThat(opaqueRows().get(0).descriptor()).isEqualTo(replacementDescriptor);
+      assertOpaqueIdentity(fixture.codec, replacementDescriptor, replacement, "opaque-pruned");
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      disk.remove(key("opaque-pruned"));
+      GcFinalization.awaitClear(replacement);
+    }
+  }
+
+  @Test
+  public void opaqueSqlReplacementRetiresOldOwnerEvenAfterPostCommitFailure() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(2, null)) {
+      WeakReference<StringValue> original = publishOpaqueValue("old", "opaque-replacement");
+      OpaqueRow before = opaqueRows().get(0);
+      NodeEntry entry = beginOpaqueReplacement("opaque-replacement");
+      RuntimeException injected = new RuntimeException("injected after opaque SQL commit");
+      disk.setExternalCommitHookForTesting(
+          point -> {
+            if (point == DiskBackedProcessableGraph.ExternalCommitPoint.AFTER_COMMIT) {
+              throw injected;
+            }
+          });
+
+      WeakReference<StringValue> replacement = failOpaqueReplacement(entry, injected, "new");
+
+      OpaqueRow after = opaqueRows().get(0);
+      assertThat(after.nodeId()).isEqualTo(before.nodeId());
+      assertThat(after.generation()).isGreaterThan(before.generation());
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().declaredTicketBytes()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      GcFinalization.awaitClear(original);
+      assertOpaqueDecodedIdentity(fixture.codec, after.descriptor(), replacement);
+      assertThrows(IOException.class, () -> fixture.codec.decodeValue(before.descriptor()));
+      assertThrows(RuntimeException.class, () -> disk.getIfPresent(key("opaque-replacement")));
+    }
+  }
+
+  @Test
+  public void opaquePreCommitRollbackKeepsOldSqlOwnerAndRefundsNewTicket() throws Exception {
+    try (var fixture = new OpaqueGraphFixture(2, null)) {
+      WeakReference<StringValue> original = publishOpaqueValue("old", "opaque-rollback");
+      OpaqueRow before = opaqueRows().get(0);
+      NodeEntry entry = beginOpaqueReplacement("opaque-rollback");
+      RuntimeException injected = new RuntimeException("injected before opaque SQL commit");
+      disk.setExternalCommitHookForTesting(
+          point -> {
+            if (point == DiskBackedProcessableGraph.ExternalCommitPoint.BEFORE_COMMIT) {
+              throw injected;
+            }
+          });
+
+      failOpaqueReplacement(entry, injected, "rolled-back");
+
+      OpaqueRow after = opaqueRows().get(0);
+      assertThat(after.nodeId()).isEqualTo(before.nodeId());
+      assertThat(after.generation()).isEqualTo(before.generation());
+      assertThat(after.descriptor()).isEqualTo(before.descriptor());
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      assertThat(fixture.codec.snapshot().declaredTicketBytes()).isEqualTo(0);
+      GcFinalization.awaitFullGc();
+      assertOpaqueDecodedIdentity(fixture.codec, after.descriptor(), original);
+      assertThrows(RuntimeException.class, () -> disk.getIfPresent(key("opaque-rollback")));
+    }
+  }
+
+  @Test
+  public void opaqueAmbiguousReplacementCommitRetainsBoundedOwners(
+      @TestParameter boolean commitBeforeThrowing) throws Exception {
+    var connection = new OpaqueCommitFailureConnection(commitBeforeThrowing);
+    WeakReference<StringValue> original;
+    WeakReference<StringValue> replacement;
+    try (var fixture = new OpaqueGraphFixture(2, connection)) {
+      original = publishOpaqueValue("old", "opaque-ambiguous");
+      OpaqueRow before = opaqueRows().get(0);
+      NodeEntry entry = beginOpaqueReplacement("opaque-ambiguous");
+      connection.armed = true;
+      replacement = failOpaqueReplacement(entry, connection.failure, "uncertain");
+
+      OpaqueRow after = opaqueRows().get(0);
+      assertThat(connection.failedCommits).isEqualTo(1);
+      assertThat(after.nodeId()).isEqualTo(before.nodeId());
+      assertThat(after.generation() > before.generation()).isEqualTo(commitBeforeThrowing);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(2);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().declaredTicketBytes()).isGreaterThan(0);
+      assertThat(fixture.budget.snapshot().usedBytes())
+          .isAtMost(fixture.budget.snapshot().limitBytes());
+      GcFinalization.awaitFullGc();
+      assertOpaqueDecodedIdentity(fixture.codec, before.descriptor(), original);
+      assertOpaqueDecodedIdentity(
+          fixture.codec, after.descriptor(), commitBeforeThrowing ? replacement : original);
+      long retained = fixture.budget.snapshot().usedBytes();
+      assertThrows(RuntimeException.class, () -> startNode("opaque-unadmitted"));
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(1);
+      assertThat(fixture.budget.snapshot().usedBytes()).isEqualTo(retained);
+    }
+    GcFinalization.awaitClear(original);
+    GcFinalization.awaitClear(replacement);
+  }
+
+  @Test
+  public void opaqueAmbiguousRemovalRetainsOriginalUntilTerminalCleanup(
+      @TestParameter boolean commitBeforeThrowing) throws Exception {
+    var connection = new OpaqueCommitFailureConnection(commitBeforeThrowing);
+    WeakReference<StringValue> original;
+    try (var fixture = new OpaqueGraphFixture(1, connection)) {
+      original = publishOpaqueValue("retained", "opaque-remove-ambiguous");
+      byte[] descriptor = opaqueRows().get(0).descriptor();
+      connection.armed = true;
+
+      RuntimeException failure =
+          assertThrows(RuntimeException.class, () -> disk.remove(key("opaque-remove-ambiguous")));
+
+      assertThat(failure).hasCauseThat().isSameInstanceAs(connection.failure);
+      assertThat(opaqueRows()).hasSize(commitBeforeThrowing ? 0 : 1);
+      assertThat(fixture.codec.snapshot().ownedValueRecords()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().values()).isEqualTo(1);
+      assertThat(fixture.codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      GcFinalization.awaitFullGc();
+      assertOpaqueDecodedIdentity(fixture.codec, descriptor, original);
+    }
+    GcFinalization.awaitClear(original);
+  }
+
+  private final class OpaqueGraphFixture implements AutoCloseable {
+    final ByteBudget budget = new ByteBudget(1 << 20);
+    final BoundedOpaqueGraphCodec codec;
+
+    OpaqueGraphFixture(int valueSlots, @Nullable OpaqueCommitFailureConnection connection)
+        throws IOException {
+      disk.close();
+      path = temporaryFolder.getRoot().toPath().resolve("opaque-owned.sqlite");
+      codec =
+          new BoundedOpaqueGraphCodec(
+              budget, new BoundedOpaqueGraphCodec.Limits(32, 32, valueSlots, 16));
+      if (connection == null) {
+        disk = new DiskBackedProcessableGraph(path, codec, LIMITS);
+      } else {
+        disk =
+            new DiskBackedProcessableGraph(
+                path,
+                codec,
+                LIMITS,
+                new GrowthLimits(16, 16, 16, 16, 16, 4096),
+                null,
+                connection::open);
+      }
+      graph = disk;
+    }
+
+    @Override
+    public void close() throws IOException {
+      disk.discardAndClose();
+      codec.close();
+      assertThat(codec.snapshot().ownedValueRecords()).isEqualTo(0);
+      assertThat(codec.snapshot().pendingValueEncodings()).isEqualTo(0);
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    }
+  }
+
+  private WeakReference<StringValue> publishOpaqueValue(String payload, String... nodeNames)
+      throws Exception {
+    StringValue value = new StringValue(payload);
+    for (String name : nodeNames) {
+      startNode(name).setValue(value, IntVersion.of(1), null);
+    }
+    return new WeakReference<>(value);
+  }
+
+  private NodeEntry beginOpaqueReplacement(String name) throws Exception {
+    NodeEntry entry = disk.get(null, Reason.OTHER, key(name));
+    entry.markDirty(DirtyType.CHANGE);
+    assertThat(entry.addReverseDepAndCheckIfDone(null)).isEqualTo(DependencyState.NEEDS_SCHEDULING);
+    entry.markRebuilding();
+    return entry;
+  }
+
+  private WeakReference<StringValue> completeOpaqueReplacement(
+      String name, String payload, long version) throws Exception {
+    NodeEntry entry = beginOpaqueReplacement(name);
+    StringValue proposed = new StringValue(payload);
+    entry.setValue(proposed, IntVersion.of(version), null);
+    return new WeakReference<>(proposed);
+  }
+
+  private static WeakReference<StringValue> failOpaqueReplacement(
+      NodeEntry entry, Throwable injected, String payload) {
+    StringValue value = new StringValue(payload);
+    RuntimeException failure =
+        assertThrows(RuntimeException.class, () -> entry.setValue(value, IntVersion.of(2), null));
+    if (injected instanceof RuntimeException) {
+      assertThat(failure).isSameInstanceAs(injected);
+    } else {
+      assertThat(failure).hasCauseThat().isSameInstanceAs(injected);
+    }
+    return new WeakReference<>(value);
+  }
+
+  private void assertOpaqueIdentity(
+      BoundedOpaqueGraphCodec codec,
+      byte[] descriptor,
+      WeakReference<StringValue> original,
+      String name)
+      throws Exception {
+    assertOpaqueDecodedIdentity(codec, descriptor, original);
+    assertThat(disk.get(null, Reason.OTHER, key(name)).getValue()).isSameInstanceAs(original.get());
+  }
+
+  private static void assertOpaqueDecodedIdentity(
+      BoundedOpaqueGraphCodec codec, byte[] descriptor, WeakReference<StringValue> original)
+      throws IOException {
+    assertThat(original.get()).isNotNull();
+    assertThat(codec.decodeValue(descriptor)).isSameInstanceAs(original.get());
+  }
+
+  private static void assertEqualDistinctOpaqueValues(
+      WeakReference<StringValue> first, WeakReference<StringValue> second) {
+    assertThat(first.get()).isNotNull();
+    assertThat(first.get()).isEqualTo(second.get());
+    assertThat(first.get()).isNotSameInstanceAs(second.get());
+  }
+
+  private record OpaqueRow(long nodeId, long generation, byte[] descriptor) {}
+
+  private List<OpaqueRow> opaqueRows() throws SQLException {
+    List<OpaqueRow> result = new ArrayList<>();
+    try (Connection inspection =
+            DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
+        Statement query = inspection.createStatement();
+        ResultSet rows =
+            query.executeQuery(
+                "SELECT node_id,generation,data FROM node_values ORDER BY node_id")) {
+      while (rows.next()) {
+        byte[] data = rows.getBytes(3);
+        assertThat(data.length).isEqualTo(1 + BoundedOpaqueGraphCodec.HANDLE_BYTES);
+        assertThat(data[0]).isEqualTo((byte) 0);
+        result.add(
+            new OpaqueRow(
+                rows.getLong(1), rows.getLong(2), Arrays.copyOfRange(data, 1, data.length)));
+      }
+    }
+    return result;
+  }
+
+  /** A real SQLite commit with one explicitly armed, optionally post-commit driver failure. */
+  private static final class OpaqueCommitFailureConnection {
+    final SQLException failure = new SQLException("injected uncertain opaque commit");
+    final boolean commitBeforeThrowing;
+    boolean armed;
+    int failedCommits;
+
+    OpaqueCommitFailureConnection(boolean commitBeforeThrowing) {
+      this.commitBeforeThrowing = commitBeforeThrowing;
+    }
+
+    Connection open(Path path) throws SQLException {
+      Connection opened = DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
+      return (Connection)
+          Proxy.newProxyInstance(
+              Connection.class.getClassLoader(),
+              new Class<?>[] {Connection.class},
+              (proxy, method, arguments) -> {
+                if (armed && method.getName().equals("commit")) {
+                  armed = false;
+                  failedCommits++;
+                  if (commitBeforeThrowing) {
+                    opened.commit();
+                  }
+                  throw failure;
+                }
+                try {
+                  return method.invoke(opened, arguments);
+                } catch (InvocationTargetException exception) {
+                  throw exception.getCause();
+                }
+              });
+    }
   }
 
   @Test

@@ -14,6 +14,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/skyframe",
         "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
         "//src/main/java/com/google/devtools/build/skyframe:version",
+        "//src/main/java/com/google/devtools/build/skyframe/experimental:disk_graph",
         "//third_party/java/guava:concurrent",
         "//third_party/java/guava:testing",
         "//third_party/java/junit",
@@ -151,6 +152,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_identity_adapter",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_value_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
@@ -203,6 +205,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/skywalker:completion_store",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_identity_adapter",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_value_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
         "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
@@ -351,6 +354,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/skyframe/config",
         "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
         "//src/main/java/com/google/devtools/build/lib/skywalker:native_runfiles_value_codec",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/util",
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
@@ -1591,6 +1595,18 @@ java_test(
         "//third_party/java/guava:testing",
         "//third_party/java/junit",
         "//third_party/java/protobuf",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
+    name = "RunfilesAdmissionProfileTest",
+    srcs = ["RunfilesAdmissionProfileTest.java"],
+    test_class = "com.google.devtools.build.lib.skywalker.RunfilesAdmissionProfileTest",
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skywalker:byte_budget",
+        "//src/main/java/com/google/devtools/build/lib/skywalker:runfiles_admission_profile",
+        "//third_party/java/junit",
         "//third_party/java/truth",
     ],
 )

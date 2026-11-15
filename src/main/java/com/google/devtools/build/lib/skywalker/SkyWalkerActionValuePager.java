@@ -138,7 +138,8 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
       boolean rich =
           services.registerRunfiles
               && value.getRichArtifactData() instanceof RunfilesArtifactValue runfiles
-              && runfiles.serializationData().files().size() <= 16
+              && runfiles.serializationData().files().size()
+                  <= java.util.Objects.requireNonNull(services.runfiles).profile().shape().files()
               && runfiles.serializationData().trees().isEmpty()
               && runfiles.serializationData().filesets().isEmpty();
       if (reason != null && !rich) {
@@ -179,13 +180,25 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
   public synchronized void configureRunfilesPaging(
       boolean enabled, Iterable<Class<? extends FragmentOptions>> optionClasses)
       throws IOException {
+    configureRunfilesPaging(enabled, optionClasses, RunfilesAdmissionProfile.TINY_V1);
+  }
+
+  public synchronized void configureRunfilesPaging(
+      boolean enabled,
+      Iterable<Class<? extends FragmentOptions>> optionClasses,
+      RunfilesAdmissionProfile profile)
+      throws IOException {
     if (services.closed) {
       throw new IOException("Action pager is closed");
+    }
+    java.util.Objects.requireNonNull(profile);
+    if (enabled && services.runfiles != null && services.runfiles.profile() != profile) {
+      throw new IOException("Cannot change runfiles admission profile while its authority is live");
     }
     if (enabled && services.runfiles == null) {
       services.runfiles =
           new ActionRunfilesPaging(
-              fileSystem, optionClasses, commandId, runtimeEpoch, services.buffers);
+              fileSystem, optionClasses, commandId, runtimeEpoch, services.buffers, profile);
     }
     services.registerRunfiles = enabled;
   }
@@ -194,11 +207,32 @@ public final class SkyWalkerActionValuePager implements AutoCloseable {
     return services.runfiles != null;
   }
 
+  @Nullable
+  public RunfilesAdmissionProfile runfilesProfile() {
+    var runfiles = services.runfiles;
+    return runfiles == null ? null : runfiles.profile();
+  }
+
   /** A finite declared domain, not a measurement of native graph or decoded heap. */
   @Nullable
   public NativeRunfilesIdentityAdapter.Snapshot runfilesSnapshot() {
     var runfiles = services.runfiles;
     return runfiles == null ? null : runfiles.snapshot();
+  }
+
+  /** Bounded scalar observations; counts describe separate admission domains, not native heap. */
+  @Nullable
+  public NativeRunfilesIdentityAdapter.Measurement runfilesMeasurement() {
+    var runfiles = services.runfiles;
+    return runfiles == null ? null : runfiles.measurement();
+  }
+
+  public record RunfilesTicketSnapshot(int current, int peak) {}
+
+  @Nullable
+  public RunfilesTicketSnapshot runfilesTicketSnapshot() {
+    var runfiles = services.runfiles;
+    return runfiles == null ? null : runfiles.ticketSnapshot();
   }
 
   /** Must follow graph discard and executor drain; failure keeps the authority owned for retry. */

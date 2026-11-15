@@ -75,12 +75,9 @@ import javax.annotation.Nullable;
  * These are conservative declared structural allocations, not measured heap ownership.
  */
 public final class NativeRunfilesValueCodec {
-  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 3};
-  private static final String FORMAT = "strict-native-runfiles-prerequisite-v3";
+  private static final byte[] MAGIC = {'S', 'W', 'R', 'F', 4};
+  private static final String FORMAT = "strict-native-runfiles-prerequisite-v4";
   private static final int HEADER_BYTES = MAGIC.length + 32;
-  private static final int MAX_ENTRIES = 4096;
-  private static final int MAX_PATH_CHARS = 1024;
-  private static final int MAX_PATH_SEGMENTS = 64;
   private static final Class<?> REGULAR_METADATA_CLASS =
       FileArtifactValue.createForNormalFile(new byte[0], null, 0).getClass();
   private static final Class<?> RESOLVED_METADATA_CLASS =
@@ -93,6 +90,7 @@ public final class NativeRunfilesValueCodec {
               "target", DigestHashFunction.SHA256.getHashFunction())
           .getClass();
   private final FileSystem fileSystem;
+  private final RunfilesAdmissionProfile profile;
   private final SerializationLimits limits;
   private final int maximumRecordBytes;
   private final ObjectCodecRegistry registry;
@@ -104,10 +102,42 @@ public final class NativeRunfilesValueCodec {
       String runtimeIdentity,
       SerializationLimits limits,
       int maximumRecordBytes) {
+    this(
+        fileSystem,
+        optionClasses,
+        runtimeIdentity,
+        limits,
+        maximumRecordBytes,
+        RunfilesAdmissionProfile.TINY_V1);
+  }
+
+  public NativeRunfilesValueCodec(
+      FileSystem fileSystem,
+      Iterable<Class<? extends FragmentOptions>> optionClasses,
+      String runtimeIdentity,
+      SerializationLimits limits,
+      int maximumRecordBytes,
+      RunfilesAdmissionProfile profile) {
+    this.profile = Objects.requireNonNull(profile);
     this.fileSystem = Objects.requireNonNull(fileSystem);
     this.limits = Objects.requireNonNull(limits);
     if (maximumRecordBytes < 256 || maximumRecordBytes > (64 << 20)) {
       throw new IllegalArgumentException("Invalid runfiles record limit");
+    }
+    // The legacy standalone tiny constructor had a separate 64 MiB record ceiling. Preserve
+    // that API while enforcing the new wide profile's explicitly authenticated 4 MiB envelope.
+    if (profile == RunfilesAdmissionProfile.WIDE_CENSUS_V1
+        && maximumRecordBytes > profile.maximumRecordBytes()) {
+      throw new IllegalArgumentException("Runfiles record limit exceeds selected wide profile");
+    }
+    SerializationLimits admitted = profile.serializationLimits();
+    if (limits.maxObjects() > admitted.maxObjects()
+        || limits.maxMemoEntries() > admitted.maxMemoEntries()
+        || limits.maxDepth() > admitted.maxDepth()
+        || limits.maxCollectionLength() > admitted.maxCollectionLength()
+        || limits.maxCollectionEntries() > admitted.maxCollectionEntries()
+        || limits.maxAllocationBytes() > admitted.maxAllocationBytes()) {
+      throw new IllegalArgumentException("Runfiles serialization limits exceed selected profile");
     }
     this.maximumRecordBytes = maximumRecordBytes;
     var options = NativeBuildOptionsCodec.forSnapshots(optionClasses, runtimeIdentity);
@@ -134,6 +164,7 @@ public final class NativeRunfilesValueCodec {
     registry = builder.build();
     MessageDigest digest = sha256();
     hashText(digest, FORMAT);
+    hashText(digest, profile.digest());
     hashText(digest, NativeAnalysisObjectCodecs.FORMAT);
     hashText(digest, options.formatId());
     hashText(digest, fileSystem.getClass().getName());
@@ -146,12 +177,49 @@ public final class NativeRunfilesValueCodec {
     return FORMAT + ":" + HexFormat.of().formatHex(identity);
   }
 
+  RunfilesAdmissionProfile profile() {
+    return profile;
+  }
+
   // Declared codec allocation admission only; this is not the retained native closure size.
   long declaredAllocationBytes() {
     return limits.maxAllocationBytes();
   }
 
+  /** Operation-local scalar reservations; no codec/native objects survive through this record. */
+  public record Measurement(
+      int objects,
+      int memoReservations,
+      long collectionEntries,
+      long allocationBytes,
+      int peakDepth,
+      int dagArrays,
+      long dagEdges,
+      long dagTypedChecks) {}
+
+  record Decoded(ActionExecutionValue value, Measurement measurement) {}
+
+  private static Measurement measurement(NativeAnalysisObjectCodecs.Operation operation) {
+    var admission = operation.snapshot();
+    var dag = operation.dagSnapshot();
+    return new Measurement(
+        admission.objects(),
+        admission.memoReservations(),
+        admission.collectionEntries(),
+        admission.allocationBytes(),
+        admission.peakDepth(),
+        dag.arrays(),
+        dag.elements(),
+        dag.typedChecks());
+  }
+
   public void write(ActionLookupData key, ActionExecutionValue value, OutputStream destination)
+      throws SerializationException, IOException {
+    writeMeasured(key, value, destination);
+  }
+
+  Measurement writeMeasured(
+      ActionLookupData key, ActionExecutionValue value, OutputStream destination)
       throws SerializationException, IOException {
     if (!value.getDiscoveredModules().isEmpty()
         || !value.getAllTreeArtifactValues().isEmpty()
@@ -171,10 +239,15 @@ public final class NativeRunfilesValueCodec {
     limited.write(identity);
     var operation = NativeAnalysisObjectCodecs.operation(registry, fileSystem, limits, true);
     operation.serializeMemoizedToStream(envelope, limited, 256);
+    return measurement(operation);
   }
 
   public ActionExecutionValue read(ActionLookupData expectedKey, byte[] record)
       throws SerializationException {
+    return readMeasured(expectedKey, record).value();
+  }
+
+  Decoded readMeasured(ActionLookupData expectedKey, byte[] record) throws SerializationException {
     if (record == null || record.length < HEADER_BYTES || record.length > maximumRecordBytes) {
       throw invalid("Runfiles record length is outside its bound");
     }
@@ -193,11 +266,13 @@ public final class NativeRunfilesValueCodec {
     if (!(decoded instanceof Envelope envelope) || !envelope.key().equals(expectedKey)) {
       throw invalid("Runfiles envelope has the wrong root or action owner");
     }
-    return ActionExecutionValue.create(
-        ImmutableMap.of(envelope.artifact(), FileArtifactValue.RUNFILES_TREE_MARKER),
-        ImmutableMap.of(),
-        envelope.rich(),
-        NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    var value =
+        ActionExecutionValue.create(
+            ImmutableMap.of(envelope.artifact(), FileArtifactValue.RUNFILES_TREE_MARKER),
+            ImmutableMap.of(),
+            envelope.rich(),
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    return new Decoded(value, measurement(operation));
   }
 
   private record Envelope(
@@ -258,7 +333,7 @@ public final class NativeRunfilesValueCodec {
     return result;
   }
 
-  private static void requireOutputPath(ArtifactRoot root, PathFragment path)
+  private void requireOutputPath(ArtifactRoot root, PathFragment path)
       throws SerializationException {
     requirePath(path);
     if (root.isSourceRoot()
@@ -308,8 +383,7 @@ public final class NativeRunfilesValueCodec {
     return SymlinkEntry.fromSerialization(path, artifact);
   }
 
-  private static void requireLink(PathFragment path, Artifact artifact)
-      throws SerializationException {
+  private void requireLink(PathFragment path, Artifact artifact) throws SerializationException {
     requirePath(path);
     if (path.isAbsolute() || path.containsUplevelReferences() || path.isEmpty()) {
       throw invalid("Unsupported runfiles symlink path");
@@ -440,8 +514,7 @@ public final class NativeRunfilesValueCodec {
             path, runfiles, manifest, root, buildLinks, cacheMapping, mode));
   }
 
-  private static void requireOriginatingRoot(@Nullable ArtifactRoot root)
-      throws SerializationException {
+  private void requireOriginatingRoot(@Nullable ArtifactRoot root) throws SerializationException {
     if (root != null) {
       if (root.isSourceRoot()) {
         throw invalid("Runfiles originating target root must be an output root");
@@ -515,7 +588,7 @@ public final class NativeRunfilesValueCodec {
 
   private FileArtifactValue unresolvedMetadata(SerializationDependencyProvider c, String target)
       throws SerializationException {
-    if (target.length() > MAX_PATH_CHARS || target.indexOf('\0') >= 0) {
+    if (target.length() > profile.codecPathCharacters() || target.indexOf('\0') >= 0) {
       throw invalid("Unresolved symlink target exceeds its finite path bound");
     }
     collection(admission(c), target.length(), 4, 512);
@@ -540,8 +613,7 @@ public final class NativeRunfilesValueCodec {
     }
   }
 
-  private static void requireResolvedPath(@Nullable PathFragment path)
-      throws SerializationException {
+  private void requireResolvedPath(@Nullable PathFragment path) throws SerializationException {
     if (path == null || !path.isAbsolute()) {
       throw invalid("Resolved input path must be absolute");
     }
@@ -636,7 +708,7 @@ public final class NativeRunfilesValueCodec {
     requireFiles(files);
     requireClosure(c, tree, files);
     int size = count(c, in, 16, 64);
-    if (size != files.size() || size > MAX_ENTRIES) {
+    if (size != files.size() || size > profile.codecEntries()) {
       throw invalid("Runfiles metadata/input count mismatch");
     }
     admission(c).reserveObjects(1);
@@ -661,8 +733,8 @@ public final class NativeRunfilesValueCodec {
         ImmutableList.of());
   }
 
-  private static void requireFiles(ImmutableList<Artifact> files) throws SerializationException {
-    if (files.size() > MAX_ENTRIES) {
+  private void requireFiles(ImmutableList<Artifact> files) throws SerializationException {
+    if (files.size() > profile.codecEntries()) {
       throw invalid("Runfiles input count exceeds finite limit");
     }
     for (Artifact file : files) {
@@ -670,7 +742,7 @@ public final class NativeRunfilesValueCodec {
     }
   }
 
-  private static void requireClosure(
+  private void requireClosure(
       SerializationDependencyProvider c, RunfilesTreeImpl tree, ImmutableList<Artifact> files)
       throws SerializationException {
     collection(admission(c), files.size(), 64, 64);
@@ -700,7 +772,7 @@ public final class NativeRunfilesValueCodec {
     }
   }
 
-  private static void requireInput(Artifact artifact) throws SerializationException {
+  private void requireInput(Artifact artifact) throws SerializationException {
     if (artifact.getClass() != SourceArtifact.class
         && artifact.getClass() != DerivedArtifact.class
         && artifact.getClass() != UnresolvedSymlinkArtifact.class) {
@@ -709,8 +781,9 @@ public final class NativeRunfilesValueCodec {
     requirePath(artifact.getExecPath());
   }
 
-  private static void requirePath(PathFragment path) throws SerializationException {
-    if (path.getPathString().length() > MAX_PATH_CHARS || path.segmentCount() > MAX_PATH_SEGMENTS) {
+  private void requirePath(PathFragment path) throws SerializationException {
+    if (path.getPathString().length() > profile.codecPathCharacters()
+        || path.segmentCount() > profile.codecPathSegments()) {
       throw invalid("Runfiles path exceeds finite expansion bound");
     }
   }
@@ -725,10 +798,10 @@ public final class NativeRunfilesValueCodec {
     return (NestedSet<SymlinkEntry>) value;
   }
 
-  private static Expansion validateRunfiles(
+  private Expansion validateRunfiles(
       SerializationDependencyProvider c, Runfiles.SerializationData data)
       throws SerializationException {
-    if (data.prefix().length() > 256
+    if (data.prefix().length() > profile.codecPrefixCharacters()
         || data.prefix().contains("/")
         || data.prefix().contains("\\")
         || data.prefix().equals(".")
@@ -768,7 +841,7 @@ public final class NativeRunfilesValueCodec {
     return new HashSet<>(0);
   }
 
-  private static void reserveExpansion(
+  private void reserveExpansion(
       SerializationDependencyProvider c, RunfilesTreeImpl.SerializationData tree, int files)
       throws SerializationException {
     var expansion = validateRunfiles(c, runfilesData(c, tree.runfiles()));
@@ -785,7 +858,7 @@ public final class NativeRunfilesValueCodec {
   }
 
   /** Bounded structural walk. Never flatten a nested set, resolve storage, or invoke callbacks. */
-  private static final class Expansion {
+  private final class Expansion {
     private final SerializationDependencyProvider context;
     private final int prefixChars;
     @Nullable private final Set<Artifact> inputs;
@@ -827,9 +900,9 @@ public final class NativeRunfilesValueCodec {
       admission(context).reserveObjects(3);
       // The explicit stack has one slot per admitted array depth. Charge its full capacity
       // before allocating it; map entries and frames are charged before each insertion.
-      admission(context).reserveBytes(96 + 64 + 8 * 65);
+      admission(context).reserveBytes(96L + 64 + 8L * (profile.codecNestedDepth() + 1));
       var visited = new IdentityHashMap<Object[], Frame>(0);
-      var stack = new Frame[65];
+      var stack = new Frame[profile.codecNestedDepth() + 1];
       try {
         int count = enter(set.getChildren(), symlinks, visited, stack, 0) < 0 ? 1 : 0;
         while (count > 0) {
@@ -870,8 +943,8 @@ public final class NativeRunfilesValueCodec {
       }
     }
 
-    private static void checkDepth(int depth) throws SerializationException {
-      if (depth > 64) {
+    private void checkDepth(int depth) throws SerializationException {
+      if (depth > profile.codecNestedDepth()) {
         throw invalid("Runfiles nested DAG exceeds finite traversal bound");
       }
     }
@@ -885,7 +958,7 @@ public final class NativeRunfilesValueCodec {
         int depth)
         throws SerializationException {
       checkDepth(depth);
-      if (++slots > MAX_ENTRIES) {
+      if (++slots > profile.codecEntries()) {
         throw invalid("Runfiles nested DAG exceeds finite traversal bound");
       }
       if (node instanceof Object[] children) {
@@ -899,7 +972,7 @@ public final class NativeRunfilesValueCodec {
           checkDepth(depth + prior.height);
           return prior.height;
         }
-        if (children.length > MAX_ENTRIES - slots) {
+        if (children.length > profile.codecEntries() - slots) {
           throw invalid("Runfiles nested array exceeds finite traversal bound");
         }
         admission(context).reserveObjects(2);
@@ -941,7 +1014,7 @@ public final class NativeRunfilesValueCodec {
       long parents = path.segmentCount() + 4L;
       pathWork += 16L * chars * parents + 512L * parents;
       pathObjects += 16L + 8L * parents;
-      if (pathWork > (32L << 20)) {
+      if (pathWork > profile.mappingWorkBytes()) {
         throw invalid("Runfiles mapping path work exceeds finite expansion bound");
       }
     }

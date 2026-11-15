@@ -245,6 +245,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContex
 import com.google.devtools.build.lib.skywalker.ByteBudget;
 import com.google.devtools.build.lib.skywalker.CommandDiskGraphSession;
 import com.google.devtools.build.lib.skywalker.NativeConfiguredTargetPublisher;
+import com.google.devtools.build.lib.skywalker.RunfilesAdmissionProfile;
 import com.google.devtools.build.lib.skywalker.SkyWalkerActionValuePager;
 import com.google.devtools.build.lib.skywalker.SkyWalkerPackageValuePager;
 import com.google.devtools.build.lib.skywalker.SqliteCompletionStore;
@@ -1209,6 +1210,21 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public void configureSkyWalkerActionValuePaging(
       boolean enabled, String runtimeSessionId, long encodedResidentTargetBytes, boolean runfiles)
       throws IOException {
+    configureSkyWalkerActionValuePaging(
+        enabled,
+        runtimeSessionId,
+        encodedResidentTargetBytes,
+        runfiles,
+        RunfilesAdmissionProfile.TINY_V1);
+  }
+
+  public void configureSkyWalkerActionValuePaging(
+      boolean enabled,
+      String runtimeSessionId,
+      long encodedResidentTargetBytes,
+      boolean runfiles,
+      RunfilesAdmissionProfile profile)
+      throws IOException {
     retryPendingEvaluatorDiscard();
     if (skyWalkerCommandDiskGraph != null) {
       var session = skyWalkerCommandDiskGraph;
@@ -1261,7 +1277,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
                 1 << 20,
                 skyWalkerPagingBuffers);
         skyWalkerActionValuePager.configureRunfilesPaging(
-            runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses());
+            runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses(), profile);
       } catch (IOException | RuntimeException | Error failure) {
         if (failure instanceof SqliteCompletionStore.OpenFailure failedOpen) {
           skyWalkerActionFailedOpen = failedOpen;
@@ -1277,7 +1293,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       }
     }
     skyWalkerActionValuePager.configureRunfilesPaging(
-        runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses());
+        runfiles, ruleClassProvider.getFragmentRegistry().getOptionsClasses(), profile);
     skyWalkerActionValuePager.setEncodedResidentTargetBytes(encodedResidentTargetBytes);
     skyframeActionExecutor.setCompletedActionValueFactory(skyWalkerActionValuePager::register);
     skyWalkerActionPagingActive = true;
@@ -1303,6 +1319,19 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           reporter.handle(
               Event.info(
                   "SkyWalker finite runfiles identity snapshot: " + pager.runfilesSnapshot()));
+          var profile = checkNotNull(pager.runfilesProfile());
+          reporter.handle(
+              Event.info(
+                  "SkyWalker finite runfiles admission measurement: "
+                      + pager.runfilesMeasurement()
+                      + " tickets="
+                      + pager.runfilesTicketSnapshot()
+                      + " retainedBytes="
+                      + profile.retainedBytes()
+                      + " workspaceBytes="
+                      + profile.operationBytes(profile.maximumRecordBytes())
+                      + " minimumRootBytes="
+                      + profile.minimumRootBytes()));
         }
       }
     } finally {

@@ -166,6 +166,48 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     byte[] encodeVersion(Version version, int limit) throws IOException;
 
     Version decodeVersion(byte[] bytes) throws IOException;
+
+    /**
+     * Opt-in runtime ownership of ordinary node_values records; no change to external references.
+     */
+    default boolean ownsValueRecords() {
+      return false;
+    }
+
+    /**
+     * A bounded speculative encoding. Transfer/discard detach ownership before returning callbacks;
+     * callbacks must retain no native value and run outside both the codec and graph monitors.
+     */
+    interface PreparedValueEncoding {
+      byte[] bytes();
+
+      Runnable commit();
+
+      Runnable discard();
+    }
+
+    default PreparedValueEncoding prepareValue(SkyValue value, int limit, ValueRecordOwner owner)
+        throws IOException {
+      throw new IOException("Codec does not own graph value records");
+    }
+
+    /**
+     * Trusted graph-internal, exactly-once retirement after a checked SQL row is committed removed.
+     * Validate before decrementing; after decrement no callback may make the same row retryable.
+     */
+    default Runnable retireValue(ValueRecordOwner owner, byte[] bytes) throws IOException {
+      throw new IOException("Codec does not own graph value records");
+    }
+  }
+
+  /** Actual graph-runtime authority plus a never-reused node incarnation and payload generation. */
+  public record ValueRecordOwner(UUID graphRuntime, long nodeIncarnation, long valueGeneration) {
+    public ValueRecordOwner {
+      java.util.Objects.requireNonNull(graphRuntime);
+      if (nodeIncarnation <= 0 || valueGeneration <= 0) {
+        throw new IllegalArgumentException("Value record ownership requires positive identities");
+      }
+    }
   }
 
   /** Exact graph database/runtime, never-reused node incarnation and prepared value generation. */
@@ -317,6 +359,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   private static final long ADJACENCY_VIEW_BYTES = 256;
   private static final int ADJACENCY_PAGE_ROWS = 32;
   private final Codec codec;
+  private final UUID valueOwnerEpoch = UUID.randomUUID();
   @Nullable private final ExternalValues externalValues;
   @Nullable private final ExternalValueRestorationRegistry restorations;
   private ListenableFuture<Void> externalTail = Futures.immediateVoidFuture();
@@ -1882,11 +1925,22 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   @Override
-  public synchronized void removeIfDone(SkyKey key) {
-    checkOpen();
-    NodeEntry entry = getIfPresent(key);
-    if (entry != null && entry.isDone()) {
-      remove(key);
+  public void removeIfDone(SkyKey key) {
+    List<Runnable> refunds = codec.ownsValueRecords() ? new ArrayList<>(2) : null;
+    Throwable primary = null;
+    try {
+      synchronized (this) {
+        checkOpen();
+        NodeEntry entry = getIfPresent(key);
+        if (entry != null && entry.isDone()) {
+          removeLocked(key, refunds);
+        }
+      }
+    } catch (RuntimeException | Error failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      runValueRefunds(refunds, primary);
     }
   }
 
@@ -1897,11 +1951,29 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
   }
 
   @Override
-  public synchronized void remove(SkyKey key) {
+  public void remove(SkyKey key) {
+    List<Runnable> refunds = codec.ownsValueRecords() ? new ArrayList<>(2) : null;
+    Throwable primary = null;
+    try {
+      synchronized (this) {
+        removeLocked(key, refunds);
+      }
+    } catch (RuntimeException | Error failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      runValueRefunds(refunds, primary);
+    }
+  }
+
+  private void removeLocked(SkyKey key, @Nullable List<Runnable> refunds) {
     checkOpen();
+    long operationCharge = codec.ownsValueRecords() ? 3L * limits.maxRecordBytes() : 0;
+    reserve(operationCharge);
     try {
       byte[] encoded = keyIdentityBytes(key);
       long removedId = 0;
+      ValueRecord retired = null;
       database.setAutoCommit(false);
       try (PreparedStatement select =
           database.prepareStatement("SELECT id FROM nodes WHERE identity=?")) {
@@ -1910,6 +1982,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           if (rows.next()) {
             long id = rows.getLong(1);
             removedId = id;
+            retired = valueRecordToRetire(row(id));
             if (active.remove(id) != null) {
               reservedBytes -= activeCharge();
             }
@@ -1931,21 +2004,90 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
         delete.setBytes(1, encoded);
         delete.executeUpdate();
       }
+      externalCommitHook.accept(ExternalCommitPoint.BEFORE_COMMIT);
       database.commit();
+      if (retired != null) {
+        java.util.Objects.requireNonNull(refunds)
+            .add(codec.retireValue(retired.owner(), retired.bytes()));
+      }
+      externalCommitHook.accept(ExternalCommitPoint.AFTER_COMMIT);
       database.setAutoCommit(true);
       drainExternalReleases();
       if (removedId != 0) {
         collectAdjacencyHistory(removedId);
       }
       // Escaped old wrappers remain charged until collected and fail on their next operation.
-    } catch (SQLException | IOException e) {
+    } catch (SQLException | IOException | RuntimeException | Error e) {
       try {
         database.rollback();
         database.setAutoCommit(true);
-      } catch (SQLException cleanup) {
-        e.addSuppressed(cleanup);
+      } catch (SQLException | RuntimeException | Error cleanup) {
+        if (e != cleanup) {
+          e.addSuppressed(cleanup);
+        }
       }
-      throw failure(e);
+      poisoned = e;
+      if (e instanceof Error error) {
+        throw error;
+      }
+      throw failure((Exception) e);
+    } finally {
+      reservedBytes -= operationCharge;
+    }
+  }
+
+  private record ValueRecord(ValueRecordOwner owner, byte[] bytes) {}
+
+  @Nullable
+  private ValueRecord valueRecordToRetire(Row row) throws SQLException, IOException {
+    if (!codec.ownsValueRecords() || row.adjacency().generation() == 0) {
+      return null;
+    }
+    byte[] bytes = readPayload(row);
+    if (bytes[0] == 1) {
+      return null; // External descriptor lifetime belongs to its existing bridge.
+    }
+    if (bytes[0] != 0) {
+      throw new IOException("Unsupported ordinary value record tag");
+    }
+    return new ValueRecord(
+        new ValueRecordOwner(valueOwnerEpoch, row.id(), row.adjacency().generation()),
+        java.util.Arrays.copyOfRange(bytes, 1, bytes.length));
+  }
+
+  private void runValueRefunds(@Nullable List<Runnable> refunds, @Nullable Throwable primary) {
+    if (refunds == null || refunds.isEmpty()) {
+      return;
+    }
+    if (Thread.holdsLock(this)) {
+      throw new IllegalStateException("Value refunds require the graph monitor to be released");
+    }
+    Throwable failed = null;
+    for (Runnable refund : refunds) {
+      try {
+        refund.run();
+      } catch (RuntimeException | Error failure) {
+        if (failed == null) {
+          failed = failure;
+        } else if (failed != failure) {
+          failed.addSuppressed(failure);
+        }
+      }
+    }
+    if (failed != null) {
+      synchronized (this) {
+        poisoned = failed;
+      }
+      if (primary != null) {
+        if (primary != failed) {
+          primary.addSuppressed(failed);
+        }
+        return;
+      }
+      if (failed instanceof Error error) {
+        throw error;
+      }
+      throw (RuntimeException) failed;
     }
   }
 
@@ -2039,12 +2181,18 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     }
   }
 
-  private void storeCompleted(long id, NativeEntry entry, int flags, byte[] data)
+  private void storeCompleted(
+      long id, NativeEntry entry, int flags, byte[] data, @Nullable List<Runnable> refunds)
       throws SQLException, IOException {
     SkyValue value = entry.getValueMaybeWithMetadataNonBlocking();
     StoredReference reference = value instanceof StoredReference stored ? stored : null;
+    Codec.PreparedValueEncoding preparedEncoding = null;
+    boolean commitAttempted = false;
+    Throwable primary = null;
     database.setAutoCommit(false);
     try {
+      Row previous = row(id);
+      ValueRecord retired = valueRecordToRetire(previous);
       if (reference != null) {
         if (reference.graphOwner != this || reference.owner.nodeIncarnation() != id) {
           throw new IOException("Foreign external graph descriptor");
@@ -2081,8 +2229,15 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           install.executeUpdate();
         }
       }
-      Adjacency next = writeCompletedAdjacency(id, entry, row(id).adjacency());
-      byte[] payload = encodeGraphValue(value);
+      Adjacency next = writeCompletedAdjacency(id, entry, previous.adjacency());
+      if (reference == null && codec.ownsValueRecords()) {
+        preparedEncoding =
+            codec.prepareValue(
+                value,
+                limits.maxRecordBytes() - 1,
+                new ValueRecordOwner(valueOwnerEpoch, id, next.generation()));
+      }
+      byte[] payload = encodeGraphValue(value, preparedEncoding);
       try (PreparedStatement writeValue =
           database.prepareStatement(
               "INSERT INTO node_values VALUES(?,?,?,?) ON CONFLICT(node_id) DO UPDATE SET"
@@ -2098,19 +2253,50 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
       store(id, DONE, null, flags, data);
       observePublishedVersions(entry);
       externalCommitHook.accept(ExternalCommitPoint.BEFORE_COMMIT);
+      commitAttempted = true;
       database.commit();
+      // The checked SQL mutation owns the ticket now. Detach/refcount exactly once before any
+      // post-commit observer can fail; only the detached budget callbacks run outside the monitor.
+      if (preparedEncoding != null) {
+        java.util.Objects.requireNonNull(refunds).add(preparedEncoding.commit());
+      }
+      if (retired != null) {
+        java.util.Objects.requireNonNull(refunds)
+            .add(codec.retireValue(retired.owner(), retired.bytes()));
+      }
       if (reference instanceof PreparedValue prepared) {
         prepared.installed = true;
       }
       externalCommitHook.accept(ExternalCommitPoint.AFTER_COMMIT);
-    } catch (SQLException | IOException | RuntimeException e) {
-      database.rollback();
+    } catch (SQLException | IOException | RuntimeException | Error e) {
+      primary = e;
+      try {
+        database.rollback();
+        if (!commitAttempted && preparedEncoding != null) {
+          java.util.Objects.requireNonNull(refunds).add(preparedEncoding.discard());
+        }
+      } catch (SQLException | RuntimeException | Error cleanup) {
+        if (cleanup != e) {
+          e.addSuppressed(cleanup);
+        }
+      }
+      // A thrown commit may already have persisted its bytes. Keep that one charged pending
+      // encoding in the codec until terminal command cleanup; rollback is not commit evidence.
       if (e instanceof IllegalStateException && !(e instanceof CapacityException)) {
         poisoned = e;
       }
       throw e;
     } finally {
-      database.setAutoCommit(true);
+      try {
+        database.setAutoCommit(true);
+      } catch (SQLException | RuntimeException | Error cleanup) {
+        if (primary == null) {
+          throw cleanup;
+        }
+        if (primary != cleanup) {
+          primary.addSuppressed(cleanup);
+        }
+      }
     }
     if (reference instanceof PreparedValue prepared) {
       prepared.original.graphPublished(entry.getKey(), entry.getVersion());
@@ -2920,11 +3106,27 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     digest.update(bytes);
   }
 
-  private synchronized Object invoke(long id, SkyKey key, Method method, Object[] arguments)
+  private Object invoke(long id, SkyKey key, Method method, Object[] arguments) throws Throwable {
+    List<Runnable> refunds = codec.ownsValueRecords() ? new ArrayList<>(2) : null;
+    Throwable primary = null;
+    try {
+      synchronized (this) {
+        return invokeLocked(id, key, method, arguments, refunds);
+      }
+    } catch (Throwable failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      runValueRefunds(refunds, primary);
+    }
+  }
+
+  private Object invokeLocked(
+      long id, SkyKey key, Method method, Object[] arguments, @Nullable List<Runnable> refunds)
       throws Throwable {
     checkOpen();
     // One reconstruction/encoding buffer reservation at a time, because calls are serialized.
-    long operationCharge = 3L * limits.maxRecordBytes();
+    long operationCharge = (codec.ownsValueRecords() ? 5L : 3L) * limits.maxRecordBytes();
     reserve(operationCharge);
     boolean acquiredActive = false;
     boolean invocationStarted = false;
@@ -3029,7 +3231,7 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           int flags =
               (ValueWithMetadata.justValue(completed) == null ? 0 : HAS_VALUE)
                   | (ValueWithMetadata.getMaybeErrorInfo(completed) == null ? 0 : HAS_ERROR);
-          storeCompleted(id, entry, flags, encoded);
+          storeCompleted(id, entry, flags, encoded, refunds);
           recordsWritten++;
         }
         if (active.remove(id) != null) {
@@ -3399,7 +3601,8 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
     return buffer.toByteArray();
   }
 
-  private byte[] encodeGraphValue(SkyValue value) throws IOException {
+  private byte[] encodeGraphValue(
+      SkyValue value, @Nullable Codec.PreparedValueEncoding preparedEncoding) throws IOException {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (DataOutputStream out = new DataOutputStream(bytes)) {
       if (value instanceof StoredReference reference && reference.graphOwner == this) {
@@ -3414,7 +3617,10 @@ public final class DiskBackedProcessableGraph implements InMemoryGraph, AutoClos
           throw new IOException("Unsupported external reference or reference metadata wrapper");
         }
         out.writeByte(0);
-        out.write(codec.encodeValue(value, limits.maxRecordBytes() - 1));
+        out.write(
+            preparedEncoding == null
+                ? codec.encodeValue(value, limits.maxRecordBytes() - 1)
+                : preparedEncoding.bytes());
       }
     }
     return checked(bytes.toByteArray(), limits.maxRecordBytes());

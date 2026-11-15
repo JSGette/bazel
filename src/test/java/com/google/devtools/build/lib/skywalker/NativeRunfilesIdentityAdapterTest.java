@@ -17,12 +17,14 @@ import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesSupport.RunfilesTreeImpl;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.serialization.AutoRegistry;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
+import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionNamespace;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionPublicationOwner;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Descriptor;
@@ -38,6 +40,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -185,6 +188,373 @@ public final class NativeRunfilesIdentityAdapterTest extends NativeRunfilesIdent
             rich,
             NestedSetBuilder.emptySet(Order.STABLE_ORDER)),
         children);
+  }
+
+  private NativeRunfilesValueCodec wideCodec() {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    return new NativeRunfilesValueCodec(
+        sharedArtifacts().toList().getFirst().getPath().getFileSystem(),
+        ImmutableList.of(CoreOptions.class),
+        "ab".repeat(32),
+        profile.serializationLimits(),
+        profile.maximumRecordBytes(),
+        profile);
+  }
+
+  private NativeRunfilesIdentityAdapter wideAdapter() throws IOException {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    return new NativeRunfilesIdentityAdapter(
+        wideCodec(),
+        NAMESPACE,
+        budget,
+        profile.maximumLivePartitions(),
+        profile.maximumPages(),
+        profile.maximumRecordBytes(),
+        profile);
+  }
+
+  private Shape largeShape(String name, int fileCount, int arrayDepth) {
+    var template = produce(name, sharedArtifacts());
+    var root = sharedArtifacts().toList().getFirst().getRoot();
+    var files = ImmutableList.<Artifact>builderWithExpectedSize(fileCount);
+    var metadata = ImmutableList.<FileArtifactValue>builderWithExpectedSize(fileCount);
+    for (int i = 0; i < fileCount; i++) {
+      files.add(
+          new SourceArtifact(
+              root, PathFragment.create("wide/input" + i), ArtifactOwner.NULL_OWNER));
+      metadata.add(
+          FileArtifactValue.createForNormalFile(
+              new byte[] {(byte) i, (byte) (i >>> 8)}, null, i + 1));
+    }
+    var inputs = files.build();
+    Object[] shared = inputs.toArray();
+    Object deep = shared;
+    for (int i = 0; i < arrayDepth - 2; i++) {
+      deep = new Object[] {deep, inputs.getFirst()};
+    }
+    Object[] children = {shared, deep};
+    var artifacts =
+        NestedSet.<Artifact>forDeserialization(
+            Order.COMPILE_ORDER, arrayDepth + 1, children, null, 0);
+    var cached =
+        NestedSet.<Artifact>forDeserialization(
+            Order.STABLE_ORDER, arrayDepth + 1, children, null, 0);
+    var runfiles =
+        Runfiles.fromSerializationData(
+            new Runfiles.SerializationData(
+                "workspace",
+                artifacts,
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                Runfiles.ConflictPolicy.WARN,
+                cached));
+    var treeData =
+        ((RunfilesTreeImpl) rich(template.value()).getRunfilesTree()).serializationData();
+    var tree =
+        RunfilesTreeImpl.fromSerializationData(
+            new RunfilesTreeImpl.SerializationData(
+                treeData.execPath(),
+                runfiles,
+                null,
+                null,
+                false,
+                true,
+                treeData.runfileSymlinksMode()));
+    var rich =
+        new RunfilesArtifactValue(
+            tree,
+            inputs,
+            metadata.build(),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of());
+    return new Shape(
+        template.key(),
+        ActionExecutionValue.create(
+            ImmutableMap.of(
+                template.value().getAllFileValues().keySet().iterator().next(),
+                FileArtifactValue.RUNFILES_TREE_MARKER),
+            ImmutableMap.of(),
+            rich,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER)),
+        children);
+  }
+
+  private record LargePage(
+      ActionLookupData key,
+      Descriptor descriptor,
+      int bytes,
+      WeakReference<ActionExecutionValue> envelope,
+      WeakReference<RunfilesArtifactValue> rich,
+      WeakReference<RunfilesTree> tree,
+      WeakReference<Artifact> firstInput,
+      WeakReference<Object[]> children) {}
+
+  private LargePage publishLarge(NativeRunfilesIdentityAdapter wide, java.nio.file.Path file)
+      throws Exception {
+    var shape = largeShape("wide-cold", 1928, 58);
+    var original = rich(shape.value());
+    var page = wide.publish(nextOwner(), shape.key(), shape.value());
+    Files.write(file, page.bytes());
+    return new LargePage(
+        shape.key(),
+        page.descriptor(),
+        page.bytes().length,
+        new WeakReference<>(shape.value()),
+        new WeakReference<>(original),
+        new WeakReference<>(original.getRunfilesTree()),
+        new WeakReference<>(original.serializationData().files().getFirst()),
+        new WeakReference<>(shape.children()));
+  }
+
+  @Test
+  public void widePhysicalRecordRestores1928InputsAndDeepAliasesAfterOriginalGc() throws Exception {
+    var file = Files.createTempFile("skywalker-wide-runfiles-", ".record");
+    try (var wide = wideAdapter()) {
+      var page = publishLarge(wide, file);
+      var publication = wide.measurement().lastSuccessfulPublication();
+      assertThat(publication.encodedBytes()).isEqualTo(page.bytes());
+      assertThat(publication.traversal().nodes()).isGreaterThan(3800);
+      assertThat(publication.traversal().examinedEdges()).isGreaterThan(5800);
+      assertThat(publication.traversal().maximumDepth()).isEqualTo(62);
+      assertThat(publication.serialization().memoReservations()).isGreaterThan(1928);
+      assertThat(publication.serialization().dagEdges()).isGreaterThan(1928);
+      assertThat(publication.serialization().allocationBytes())
+          .isAtMost(RunfilesAdmissionProfile.WIDE_CENSUS_V1.codecWorkBytes());
+      GcFinalization.awaitClear(page.envelope());
+      GcFinalization.awaitClear(page.rich());
+      GcFinalization.awaitClear(page.tree());
+      GcFinalization.awaitClear(page.firstInput());
+      GcFinalization.awaitClear(page.children());
+      wide.collect();
+      // Only the fixed page-owned weak mapping cell survives; no original map/artifact closure.
+      assertThat(wide.snapshot().livePartitions()).isEqualTo(1);
+      byte[] encoded = Files.readAllBytes(file);
+      assertThat(encoded).hasLength(page.bytes());
+      var restored =
+          wide.restore(page.descriptor().owner(), page.key(), page.descriptor(), encoded);
+      var data = rich(restored).serializationData();
+      assertThat(data.files()).hasSize(1928);
+      var tree = (RunfilesTreeImpl) data.runfilesTree();
+      var runfiles = tree.serializationData().runfiles().serializationData();
+      Object[] root = (Object[]) runfiles.artifacts().getChildren();
+      Object deep = root[1];
+      for (int i = 0; i < 56; i++) {
+        deep = ((Object[]) deep)[0];
+      }
+      assertThat(deep).isSameInstanceAs(root[0]);
+      assertThat(runfiles.cachedAllArtifacts().getChildren()).isSameInstanceAs(root);
+      assertThat(((Object[]) deep)[0]).isSameInstanceAs(data.files().getFirst());
+      var measurements = wide.measurement();
+      assertThat(measurements.profileDigest())
+          .isEqualTo(RunfilesAdmissionProfile.WIDE_CENSUS_V1.digest());
+      assertThat(measurements.lastSuccessfulRestore().traversal().nodes())
+          .isEqualTo(publication.traversal().nodes());
+      assertThat(measurements.lastSuccessfulRestore().traversal().examinedEdges())
+          .isEqualTo(publication.traversal().examinedEdges());
+      assertThat(measurements.lastSuccessfulRestore().traversal().reconstructionPasses())
+          .isEqualTo(1);
+      assertThat(measurements.current().pageEdges())
+          .isEqualTo(publication.traversal().examinedEdges());
+      assertThat(measurements.current().slotEdges())
+          .isEqualTo(publication.traversal().examinedEdges());
+      assertThat(measurements.committedPublications()).isEqualTo(1);
+      assertThat(measurements.committedRestores()).isEqualTo(1);
+      assertThat(measurements.firstRestoredPages()).isEqualTo(1);
+      assertThat(
+              wide.restore(page.descriptor().owner(), page.key(), page.descriptor(), encoded)
+                  .getRichArtifactData())
+          .isSameInstanceAs(restored.getRichArtifactData());
+      assertThat(wide.measurement().committedRestores()).isEqualTo(2);
+      assertThat(wide.measurement().firstRestoredPages()).isEqualTo(1);
+      Reference.reachabilityFence(restored);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  @Test
+  public void wideChargesActualPageAndWeakSlotEdgesAndKeepsThemAfterPageRetirement()
+      throws Exception {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    var shape = largeShape("wide-charges", 33, 4);
+    try (var wide = wideAdapter()) {
+      var page = wide.publish(nextOwner(), shape.key(), shape.value());
+      int nodes = page.descriptor().partitions().size();
+      int edges =
+          page.descriptor().partitions().stream().mapToInt(part -> part.children().size()).sum();
+      var measured = wide.measurement();
+      assertThat(measured.current().pageChargeBytes())
+          .isEqualTo(profile.pageCharge(nodes, edges, 1));
+      assertThat(measured.current().slotChargeBytes()).isEqualTo(1024L * nodes + 32L * edges);
+      assertThat(measured.current().pageEdges()).isEqualTo(edges);
+      assertThat(measured.current().slotEdges()).isEqualTo(edges);
+      wide.retire(page.descriptor());
+      measured = wide.measurement();
+      assertThat(measured.current().pages()).isEqualTo(0);
+      assertThat(measured.current().pageChargeBytes()).isEqualTo(0);
+      assertThat(measured.current().slotChargeBytes()).isEqualTo(1024L * nodes + 32L * edges);
+      assertThat(measured.peakPageEdges()).isEqualTo(edges);
+      assertThat(measured.peakSlotEdges()).isEqualTo(edges);
+      Reference.reachabilityFence(shape);
+    }
+  }
+
+  @Test
+  public void tinyAdmissionStillRejectsWideShapesWithoutAnyRetainedDebt() throws Exception {
+    var shape = largeShape("tiny-rejects-wide", 33, 4);
+    long before = budget.snapshot().usedBytes();
+    assertThrows(IOException.class, () -> adapter.publish(nextOwner(), shape.key(), shape.value()));
+    assertThat(adapter.snapshot().pages()).isEqualTo(0);
+    assertThat(adapter.snapshot().livePartitions()).isEqualTo(0);
+    assertThat(adapter.measurement().lastSuccessfulPublication()).isNull();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+  }
+
+  @Test
+  public void profileMismatchCannotReuseCodecBytesDescriptorOrConstructorAdmission()
+      throws Exception {
+    var produced = produce("profile-binding", sharedArtifacts());
+    try (var wide = wideAdapter()) {
+      var page = wide.publish(nextOwner(), produced.key(), produced.value());
+      assertThrows(SerializationException.class, () -> codec().read(produced.key(), page.bytes()));
+      var descriptor = page.descriptor();
+      var downgraded =
+          new Descriptor(
+              descriptor.namespace(),
+              descriptor.owner(),
+              descriptor.pageId(),
+              descriptor.codec(),
+              descriptor.candidate(),
+              descriptor.certificate(),
+              descriptor.encodedBytes(),
+              descriptor.partitions());
+      assertThrows(
+          IOException.class,
+          () -> wide.restore(descriptor.owner(), produced.key(), downgraded, page.bytes()));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              new NativeRunfilesIdentityAdapter(
+                  codec(),
+                  NAMESPACE,
+                  budget,
+                  256,
+                  16,
+                  4 << 20,
+                  RunfilesAdmissionProfile.WIDE_CENSUS_V1));
+      assertThat(wide.snapshot().pages()).isEqualTo(1);
+      assertThat(wide.snapshot().attempts()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void wideDepthAndFileCapsAreExactAndLongPathsStillFailWithoutAdmission() throws Exception {
+    var profile = RunfilesAdmissionProfile.WIDE_CENSUS_V1;
+    assertThat(
+            NativeRunfilesIdentityAdapter.inspectGraphForTesting(
+                    largeShape("depth64", 2, 60).value(), profile)
+                .maximumDepth())
+        .isEqualTo(64);
+    assertThrows(
+        IOException.class,
+        () ->
+            NativeRunfilesIdentityAdapter.inspectGraphForTesting(
+                largeShape("depth65", 2, 61).value(), profile));
+    assertThrows(
+        IOException.class,
+        () ->
+            NativeRunfilesIdentityAdapter.inspectGraphForTesting(
+                largeShape("files2049", 2049, 2).value(), profile));
+    var longPath = shape("wide-long-path", 2, "x".repeat(513), files -> files.toArray());
+    try (var wide = wideAdapter()) {
+      long before = budget.snapshot().usedBytes();
+      assertThrows(
+          IOException.class, () -> wide.publish(nextOwner(), longPath.key(), longPath.value()));
+      assertThat(wide.snapshot().livePartitions()).isEqualTo(0);
+      assertThat(wide.measurement().lastSuccessfulPublication()).isNull();
+      assertThat(budget.snapshot().usedBytes()).isEqualTo(before);
+    }
+  }
+
+  @Test
+  public void successfulComponentMaximaSurviveLaterSmallerPublicationWithoutKeepingItsInputs()
+      throws Exception {
+    try (var wide = wideAdapter()) {
+      var larger = largeShape("larger-measured", 33, 4);
+      wide.publish(nextOwner(), larger.key(), larger.value());
+      var first = wide.measurement().lastSuccessfulPublication();
+      var smaller = produce("smaller-measured", sharedArtifacts());
+      wide.publish(nextOwner(), smaller.key(), smaller.value());
+      var measured = wide.measurement();
+      assertThat(measured.lastSuccessfulPublication().traversal().nodes())
+          .isLessThan(first.traversal().nodes());
+      assertThat(measured.successfulOperationComponentMaxima().traversal().nodes())
+          .isEqualTo(first.traversal().nodes());
+      assertThat(measured.successfulOperationComponentMaxima().encodedBytes())
+          .isAtLeast(first.encodedBytes());
+      assertThat(measured.peakPages()).isEqualTo(2);
+      Reference.reachabilityFence(larger);
+      Reference.reachabilityFence(smaller);
+    }
+  }
+
+  @Test
+  public void postPublicationDiagnosticFailureKeepsInstalledOwnersChargedUntilClose()
+      throws Exception {
+    var produced = produce("diagnostic-failure", sharedArtifacts());
+    long before = budget.snapshot().usedBytes();
+    adapter.setFailPublicationMeasurementForTesting(true);
+    assertThat(
+            assertThrows(
+                OutOfMemoryError.class,
+                () -> adapter.publish(nextOwner(), produced.key(), produced.value())))
+        .hasMessageThat()
+        .contains("post-publication diagnostic");
+    var measured = adapter.measurement();
+    assertThat(adapter.snapshot().pages()).isEqualTo(1);
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(measured.current().weakSlots()).isGreaterThan(0);
+    assertThat(measured.lastSuccessfulPublication()).isNull();
+    assertThat(measured.committedPublications()).isEqualTo(1);
+    assertThat(budget.snapshot().usedBytes())
+        .isEqualTo(
+            before + measured.current().pageChargeBytes() + measured.current().slotChargeBytes());
+    adapter.setFailPublicationMeasurementForTesting(false);
+    adapter.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    Reference.reachabilityFence(produced);
+  }
+
+  @Test(timeout = 60000)
+  public void postRestoreSlotInstallationFailureKeepsInstalledOwnerChargedUntilClose()
+      throws Exception {
+    var orphan = orphan("restore-slot-failure");
+    awaitCollection(orphan);
+    adapter.collect();
+    var before = adapter.measurement();
+    long controlBytes =
+        budget.snapshot().usedBytes()
+            - before.current().pageChargeBytes()
+            - before.current().slotChargeBytes();
+    adapter.setFailRestoreSlotInstallationForTesting(true);
+    assertThat(assertThrows(OutOfMemoryError.class, () -> reload(orphan.page())))
+        .hasMessageThat()
+        .contains("post-restore-slot installation");
+    var after = adapter.measurement();
+    assertThat(adapter.snapshot().attempts()).isEqualTo(0);
+    assertThat(after.committedRestores()).isEqualTo(0);
+    assertThat(after.lastSuccessfulRestore()).isNull();
+    assertThat(budget.snapshot().usedBytes())
+        .isEqualTo(
+            controlBytes + after.current().pageChargeBytes() + after.current().slotChargeBytes());
+    adapter.setFailRestoreSlotInstallationForTesting(false);
+    var restored = reload(orphan.page());
+    assertThat(adapter.measurement().committedRestores()).isEqualTo(1);
+    adapter.close();
+    assertThat(budget.snapshot().usedBytes()).isEqualTo(0);
+    Reference.reachabilityFence(restored);
   }
 
   @Test

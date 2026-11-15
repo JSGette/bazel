@@ -635,6 +635,19 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerPageRunfilesValues();
 
   @Option(
+      name = "experimental_skywalker_runfiles_profile",
+      defaultValue = "tiny-v1",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.EXECUTION},
+      help =
+          "Immutable runfiles admission profile: tiny-v1 or wide-census-v1. The wide profile"
+              + " requires runfiles paging and an explicit shared budget of at least 1073741824"
+              + " bytes. A live identity authority cannot change profiles. Counts and declared"
+              + " allocations are finite admission limits, not a whole-native-heap qualification.")
+  public abstract String getSkyWalkerRunfilesProfile();
+
+  @Option(
       name = "experimental_skywalker_paging_budget_bytes",
       defaultValue = "8388608",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

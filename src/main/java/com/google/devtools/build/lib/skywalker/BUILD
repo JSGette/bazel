@@ -32,12 +32,19 @@ java_library(
 )
 
 java_library(
+    name = "runfiles_admission_profile",
+    srcs = ["RunfilesAdmissionProfile.java"],
+    deps = ["//src/main/java/com/google/devtools/build/lib/skyframe/serialization"],
+)
+
+java_library(
     name = "native_runfiles_identity_adapter",
     srcs = ["NativeRunfilesIdentityAdapter.java"],
     deps = [
         ":byte_budget",
         ":completion_store",
         ":native_runfiles_value_codec",
+        ":runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
         "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
@@ -62,6 +69,7 @@ java_library(
     deps = [
         ":native_analysis_object_codecs",
         ":native_build_options_codec",
+        ":runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
@@ -541,6 +549,7 @@ java_library(
         ":completion_store",
         ":native_runfiles_identity_adapter",
         ":native_runfiles_value_codec",
+        ":runfiles_admission_profile",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
         "//src/main/java/com/google/devtools/build/lib/actions:artifact_owner",

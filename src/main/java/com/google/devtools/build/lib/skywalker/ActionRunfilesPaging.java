@@ -5,7 +5,6 @@ package com.google.devtools.build.lib.skywalker;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
-import com.google.devtools.build.lib.skyframe.serialization.SerializationLimits;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionNamespace;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.ActionPublicationOwner;
 import com.google.devtools.build.lib.skywalker.NativeRunfilesIdentityAdapter.Descriptor;
@@ -24,15 +23,14 @@ import javax.annotation.Nullable;
 /** Finite action-publication ownership. Tickets contain no native values or encoded arrays. */
 final class ActionRunfilesPaging implements AutoCloseable {
   static final int MAX_RECORD_BYTES = 4 << 20;
-  static final long MINIMUM_ROOT_BYTES = 192L << 20;
-  private static final long RETAINED_BYTES = 2L << 20;
-  private static final int MAX_TICKETS = 16;
+  private final RunfilesAdmissionProfile profile;
   private final UUID epoch;
   private final ByteBudget.Lease retainedReservation;
   private final ByteBudget retained;
   private final NativeRunfilesIdentityAdapter authority;
   private final String codecIdentity;
   private final Set<Ticket> tickets = new HashSet<>();
+  private int peakTickets;
   private boolean closing;
   private boolean closed;
   @Nullable private IOException unreportedCleanupFailure;
@@ -42,27 +40,34 @@ final class ActionRunfilesPaging implements AutoCloseable {
       Iterable<Class<? extends FragmentOptions>> optionClasses,
       String runtimeIdentity,
       UUID epoch,
-      ByteBudget root)
+      ByteBudget root,
+      RunfilesAdmissionProfile profile)
       throws IOException {
-    if (root.snapshot().limitBytes() < MINIMUM_ROOT_BYTES) {
+    this.profile = java.util.Objects.requireNonNull(profile);
+    if (root.snapshot().limitBytes() < profile.minimumRootBytes()) {
       throw new IOException(
           "Finite runfiles paging requires at least "
-              + MINIMUM_ROOT_BYTES
+              + profile.minimumRootBytes()
               + " explicitly configured accounted working-set bytes");
     }
     this.epoch = epoch;
-    var reservation = root.tryAcquire(RETAINED_BYTES);
+    var reservation = root.tryAcquire(profile.retainedBytes());
     if (reservation == null) {
       throw new IOException("Finite runfiles identity authority capacity is unavailable");
     }
     retainedReservation = reservation;
-    retained = reservation.subBudget(RETAINED_BYTES);
     try {
+      retained = reservation.subBudget(profile.retainedBytes());
       // Strict options require a SHA-256 identity. This authority admits only the current process;
       // the pager epoch prevents reopening these bytes under another implementation/runtime.
       String runtimeSchemaIdentity =
           SqliteCompletionStore.digest(
-                  ("action-runfiles-owned-runtime-v1\n" + runtimeIdentity + "\n" + epoch)
+                  ("action-runfiles-owned-runtime-v2\n"
+                          + runtimeIdentity
+                          + "\n"
+                          + epoch
+                          + "\n"
+                          + profile.digest())
                       .getBytes(StandardCharsets.UTF_8),
                   List.of())
               .hex();
@@ -71,25 +76,37 @@ final class ActionRunfilesPaging implements AutoCloseable {
               fs,
               optionClasses,
               runtimeSchemaIdentity,
-              new SerializationLimits(200000, 100000, 128, 65536, 2000000, 64L << 20),
-              MAX_RECORD_BYTES);
+              profile.serializationLimits(),
+              MAX_RECORD_BYTES,
+              profile);
+      codecIdentity = "action-runfiles-owned-v2:" + codec.formatId();
       authority =
           new NativeRunfilesIdentityAdapter(
               codec,
               new ActionNamespace(epoch, UUID.randomUUID()),
               retained,
-              256,
-              MAX_TICKETS,
-              MAX_RECORD_BYTES);
-      codecIdentity = "action-runfiles-owned-v1:" + codec.formatId();
+              profile.maximumLivePartitions(),
+              profile.maximumPages(),
+              MAX_RECORD_BYTES,
+              profile);
     } catch (IOException | RuntimeException | Error failure) {
-      reservation.close();
+      try {
+        reservation.close();
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (cleanupFailure != failure) {
+          failure.addSuppressed(cleanupFailure);
+        }
+      }
       throw failure;
     }
   }
 
   String codecIdentity() {
     return codecIdentity;
+  }
+
+  RunfilesAdmissionProfile profile() {
+    return profile;
   }
 
   long workspaceBytes() {
@@ -100,17 +117,49 @@ final class ActionRunfilesPaging implements AutoCloseable {
     return authority.snapshot();
   }
 
-  synchronized Ticket admit(long generation) throws IOException {
-    if (closing || tickets.size() >= MAX_TICKETS) {
-      throw new IOException("Finite runfiles publication ticket capacity exhausted or retiring");
+  NativeRunfilesIdentityAdapter.Measurement measurement() {
+    return authority.measurement();
+  }
+
+  synchronized SkyWalkerActionValuePager.RunfilesTicketSnapshot ticketSnapshot() {
+    return new SkyWalkerActionValuePager.RunfilesTicketSnapshot(tickets.size(), peakTickets);
+  }
+
+  Ticket admit(long generation) throws IOException {
+    ByteBudget.Lease charge = null;
+    Ticket ticket = null;
+    try {
+      synchronized (this) {
+        if (closing || tickets.size() >= profile.maximumTickets()) {
+          throw new IOException(
+              "Finite runfiles publication ticket capacity exhausted or retiring");
+        }
+        charge = retained.tryAcquire(1024);
+        if (charge == null) {
+          throw new IOException("Finite runfiles ticket byte capacity exhausted");
+        }
+        ticket = new Ticket(generation, charge);
+        tickets.add(ticket);
+        peakTickets = Math.max(peakTickets, tickets.size());
+        return ticket;
+      }
+    } catch (IOException | RuntimeException | Error failure) {
+      synchronized (this) {
+        if (ticket != null) {
+          tickets.remove(ticket);
+        }
+      }
+      if (charge != null) {
+        try {
+          charge.close();
+        } catch (RuntimeException | Error cleanupFailure) {
+          if (cleanupFailure != failure) {
+            failure.addSuppressed(cleanupFailure);
+          }
+        }
+      }
+      throw failure;
     }
-    var charge = retained.tryAcquire(1024);
-    if (charge == null) {
-      throw new IOException("Finite runfiles ticket byte capacity exhausted");
-    }
-    var ticket = new Ticket(generation, charge);
-    tickets.add(ticket);
-    return ticket;
   }
 
   final class Ticket implements AutoCloseable {

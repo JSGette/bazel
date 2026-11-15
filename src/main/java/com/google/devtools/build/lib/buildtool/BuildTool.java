@@ -116,6 +116,7 @@ import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnaly
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServicesSupplier;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisMetadataWriter;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.SerializationDependenciesProvider;
+import com.google.devtools.build.lib.skywalker.RunfilesAdmissionProfile;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.CrashFailureDetails;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -285,6 +286,19 @@ public class BuildTool {
         throw new OptionsParsingException("Runfiles shape survey requires SkyWalker");
       }
       boolean runfilesPaging = request.getBuildOptions().getSkyWalkerPageRunfilesValues();
+      RunfilesAdmissionProfile runfilesProfile;
+      try {
+        runfilesProfile =
+            RunfilesAdmissionProfile.fromId(
+                request.getBuildOptions().getSkyWalkerRunfilesProfile());
+      } catch (IllegalArgumentException invalidProfile) {
+        throw new OptionsParsingException(invalidProfile.getMessage());
+      }
+      if (!runfilesPaging && runfilesProfile != RunfilesAdmissionProfile.TINY_V1) {
+        throw new OptionsParsingException(
+            "A nondefault runfiles admission profile requires"
+                + " --experimental_skywalker_page_runfiles_values");
+      }
       if (pagingBudget < (8L << 20)
           || (pagingBudget != (8L << 20) && !request.getBuildOptions().getSkyWalker())) {
         throw new OptionsParsingException(
@@ -293,10 +307,12 @@ public class BuildTool {
       }
       if (runfilesPaging
           && (!request.getBuildOptions().getSkyWalkerPageActionValues()
-              || pagingBudget < (192L << 20))) {
+              || pagingBudget < runfilesProfile.minimumRootBytes())) {
         throw new OptionsParsingException(
             "Finite runfiles paging requires action-value paging and"
-                + " at least 201326592 explicitly configured accounted working-set bytes");
+                + " at least "
+                + runfilesProfile.minimumRootBytes()
+                + " explicitly configured accounted working-set bytes");
       }
       if (actionPayloadTarget < 0
           || (actionPayloadTarget != Long.MAX_VALUE
@@ -402,7 +418,8 @@ public class BuildTool {
                     request.getBuildOptions().getSkyWalkerPageActionValues(),
                     env.getCommandId().toString(),
                     actionPayloadTarget,
-                    runfilesPaging);
+                    runfilesPaging,
+                    runfilesProfile);
             env.getSkyframeExecutor()
                 .configureSkyWalkerPackageValuePaging(
                     request.getBuildOptions().getSkyWalkerPagePackageValues(),
