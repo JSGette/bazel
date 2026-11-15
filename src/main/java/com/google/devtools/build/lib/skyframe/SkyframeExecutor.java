@@ -1006,6 +1006,24 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   }
 
   @Nullable private volatile NativeConfiguredTargetPublisher skyWalkerNativePublisher;
+  @Nullable private volatile SkyWalkerConfiguredTargetCensus skyWalkerConfiguredTargetCensus;
+
+  public void configureSkyWalkerConfiguredTargetCensus(boolean enabled, EventHandler reporter) {
+    finishSkyWalkerConfiguredTargetCensus();
+    if (enabled) {
+      skyWalkerConfiguredTargetCensus =
+          new SkyWalkerConfiguredTargetCensus(reporter, currentSkyWalkerPagingBuffers());
+    }
+  }
+
+  public void finishSkyWalkerConfiguredTargetCensus() {
+    var census = skyWalkerConfiguredTargetCensus;
+    skyWalkerConfiguredTargetCensus = null;
+    if (census != null) {
+      census.close();
+    }
+  }
+
   private volatile boolean skyWalkerNativePublicationActive;
   @Nullable private SqliteCompletionStore skyWalkerNativePublisherStore;
   @Nullable private SqliteCompletionStore.OpenFailure skyWalkerNativePublisherFailedOpen;
@@ -1840,7 +1858,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
             analysisProgress,
             this::getExistingPrerequisitePackage,
             this::getRemoteAnalysisCacheReaderDepsProvider,
-            () -> skyWalkerNativePublicationActive ? skyWalkerNativePublisher : null);
+            () -> skyWalkerNativePublicationActive ? skyWalkerNativePublisher : null,
+            () -> skyWalkerConfiguredTargetCensus);
     map.put(
         SkyFunctions.CONFIGURED_TARGET,
         new SkyFunction() {
@@ -1848,6 +1867,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
           public SkyValue compute(SkyKey key, Environment env)
               throws SkyFunctionException, InterruptedException {
             SkyValue value = configuredTargetFunction.compute(key, env);
+            var census = skyWalkerConfiguredTargetCensus;
+            if (census != null) {
+              census.observeCompletion(value);
+            }
             var decorator = configuredTargetValueDecoratorForTesting;
             return decorator != null && value instanceof ConfiguredTargetValue configuredValue
                 ? checkNotNull(decorator.apply((ConfiguredTargetKey) key, configuredValue))

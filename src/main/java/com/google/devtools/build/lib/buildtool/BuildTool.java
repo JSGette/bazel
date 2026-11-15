@@ -281,6 +281,12 @@ public class BuildTool {
       }
       long actionPayloadTarget = request.getBuildOptions().getSkyWalkerActionPayloadTargetBytes();
       long pagingBudget = request.getBuildOptions().getSkyWalkerPagingBudgetBytes();
+      if (request.getBuildOptions().getSkyWalkerConfiguredTargetCensus()
+          && (!request.getBuildOptions().getSkyWalker() || pagingBudget < (16L << 20))) {
+        throw new OptionsParsingException(
+            "Configured-target census requires SkyWalker and at least 16777216 paging-budget"
+                + " bytes");
+      }
       if (request.getBuildOptions().getSkyWalkerRunfilesShapeSurvey()
           && !request.getBuildOptions().getSkyWalker()) {
         throw new OptionsParsingException("Runfiles shape survey requires SkyWalker");
@@ -425,6 +431,10 @@ public class BuildTool {
                     request.getBuildOptions().getSkyWalkerPagePackageValues(),
                     env.getCommandId().toString(),
                     packagePayloadTarget);
+            env.getSkyframeExecutor()
+                .configureSkyWalkerConfiguredTargetCensus(
+                    request.getBuildOptions().getSkyWalkerConfiguredTargetCensus(),
+                    env.getReporter());
           } catch (IOException e) {
             String message = "Cannot open a SkyWalker payload store: " + e.getMessage();
             throw new BuildFailedException(
@@ -603,6 +613,11 @@ public class BuildTool {
       catastrophe = true;
       throw e;
     } finally {
+      try {
+        env.getSkyframeExecutor().finishSkyWalkerConfiguredTargetCensus();
+      } catch (RuntimeException diagnosticFailure) {
+        logger.atWarning().log("Configured-target census reporting failed after ownership release");
+      }
       if (!catastrophe && request.getBuildOptions().getSkyWalkerCommandDiskGraph()) {
         env.getSkyframeExecutor().reportSkyWalkerCommandDiskGraph(env.getReporter());
       }

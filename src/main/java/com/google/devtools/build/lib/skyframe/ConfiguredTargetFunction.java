@@ -143,6 +143,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
 
   private final Supplier<RemoteAnalysisCacheReaderDepsProvider> cachingDependenciesSupplier;
   private final Supplier<NativeConfiguredTargetPublisher> nativePublisherSupplier;
+  private final Supplier<SkyWalkerConfiguredTargetCensus> configuredTargetCensusSupplier;
 
   /**
    * Packages of prerequisites.
@@ -166,7 +167,8 @@ public final class ConfiguredTargetFunction implements SkyFunction {
       @Nullable AnalysisProgressReceiver analysisProgress,
       PrerequisitePackageFunction prerequisitePackages,
       Supplier<RemoteAnalysisCacheReaderDepsProvider> cachingDependenciesSupplier,
-      Supplier<NativeConfiguredTargetPublisher> nativePublisherSupplier) {
+      Supplier<NativeConfiguredTargetPublisher> nativePublisherSupplier,
+      Supplier<SkyWalkerConfiguredTargetCensus> configuredTargetCensusSupplier) {
     this.buildViewProvider = buildViewProvider;
     this.ruleClassProvider = ruleClassProvider;
     this.cpuBoundSemaphore = cpuBoundSemaphore;
@@ -176,6 +178,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
     this.prerequisitePackages = prerequisitePackages;
     this.cachingDependenciesSupplier = cachingDependenciesSupplier;
     this.nativePublisherSupplier = nativePublisherSupplier;
+    this.configuredTargetCensusSupplier = configuredTargetCensusSupplier;
   }
 
   private void maybeAcquireSemaphoreWithLogging(SkyKey key) throws InterruptedException {
@@ -411,6 +414,12 @@ public final class ConfiguredTargetFunction implements SkyFunction {
               /* crashIfExecutionPhase= */ !remoteCachingDependencies.mode().isRetrievalEnabled(),
               remoteCachingDependencies.mode());
       if (ans != null) {
+        // Observe the private factory result before publication binds native mutation ownership.
+        // This is independent of publishNativeFilegroup, so bypassed rule/provider families count.
+        var census = configuredTargetCensusSupplier.get();
+        if (census != null) {
+          census.observeFreshFactoryResult(ans);
+        }
         if (analysisProgress != null) {
           analysisProgress.doneConfigureTarget();
         }

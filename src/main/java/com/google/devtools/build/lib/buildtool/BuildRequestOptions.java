@@ -598,6 +598,20 @@ public abstract class BuildRequestOptions extends OptionsBase {
   public abstract boolean getSkyWalkerRunfilesShapeSurvey();
 
   @Option(
+      name = "experimental_skywalker_configured_target_census",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      metadataTags = OptionMetadataTag.EXPERIMENTAL,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.TERMINAL_OUTPUT},
+      help =
+          "Count bounded configured-target result classes and fresh native rule/provider"
+              + " signatures. Requires SkyWalker and an explicit paging budget of at least 16MiB;"
+              + " reserves 8MiB. Does not open lazy references or inspect provider fields. Counts"
+              + " completion observations, not unique graph nodes, serialized provider closure or"
+              + " retained heap.")
+  public abstract boolean getSkyWalkerConfiguredTargetCensus();
+
+  @Option(
       name = "experimental_skywalker_native_trace",
       defaultValue = "",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,

@@ -1347,3 +1347,21 @@ java_test(
         "//third_party/java/truth",
     ],
 )
+
+java_test(
+    name = "SkyWalkerConfiguredTargetCensusIntegrationTest",
+    size = "large",
+    timeout = "long",
+    srcs = ["SkyWalkerConfiguredTargetCensusIntegrationTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/buildtool:build_result",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:skyframe_core",
+        "//src/main/java/com/google/devtools/common/options",
+        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
+        "//src/test/java/com/google/devtools/build/lib/testutil",
+        "//third_party/java/gson",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
