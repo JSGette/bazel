@@ -1,0 +1,59 @@
+{
+  "additions": {
+    "skywalker_late_tools/BUILD.bazel": "6ffddbddfd936683371822dd51838735f3f220d6bc6d09825c76b8afa9439db5",
+    "skywalker_late_tools/defs.bzl": "30f98912427fbe9dd84664a5975d4b3e951e81d418b1e88432f3c273f46b9f9a"
+  },
+  "base_git_tree": "f8c826f2939c3e235da64e94dc374c7a2d856f33",
+  "base_inventory_sha256": "5008eceb1d088a27cd7716c2df0867e7faeb6d1404cdcecba55e40683f32a233",
+  "base_revision": "c20cfc1c158a71fab3be6e53515d1a18cfb0b220",
+  "base_source": "/mnt/skywalker-20261113/workloads/datadog-wide-three",
+  "derived_workspace_has_original_git_tree": false,
+  "exec_tools": [
+    "@@+http_archive+gcrypt//:gost-s-box",
+    "@@rules_cc_autoconf+//autoconf/private/module_parser:module_parser",
+    "@@rules_cc_autoconf+//autoconf/private/linkopts_gen:linkopts_gen",
+    "@@+http_archive+gpg-error//:gen-posix-lock-obj",
+    "@@+http_archive+gpg-error//:mkheader",
+    "@@rules_cc_autoconf+//autoconf/macros/AC_C_RESTRICT:restrict_resolver",
+    "@@rules_cc_autoconf+//autoconf/macros/AC_C_INLINE:inline_resolver",
+    "//tasks/schema:produce_byproduct",
+    "@@rules_cc_autoconf+//gnulib/private/conditional_hdrs:conditional_hdrs",
+    "//tasks/schema:codegen_settings_main",
+    "@@rules_cc_autoconf+//autoconf/private/checker:checker_bin",
+    "//tasks/schema:merge_schema",
+    "@@rules_cc_autoconf+//autoconf/private/src_gen:src_gen",
+    "@@rules_cc_autoconf+//autoconf/private/resolver:resolver_bin",
+    "@@bison+//:src/bison",
+    "@@gawk+//:gawk",
+    "@@+http_archive+gpg-error//:mkerrcodes",
+    "@@rules_go+//proto:go_grpc_v2_reset_plugin_",
+    "@@gazelle++go_deps+com_github_grpc_ecosystem_grpc_gateway_v2//:go_apiv2_reset_plugin_",
+    "@@rules_go+//proto:go_proto_reset_plugin_"
+  ],
+  "expected_extra_output": "skywalker-late-tools-v1:23\n",
+  "helper_sha256": "1eb4e46ca8bb383bd8ec02899ce9ab6568f6e1b7f34795787528d5cec8b1eca6",
+  "observation_sha256": "dddb43e16077a5fad76e7444c5ebca0fa2929700aff4d9f363d5b30cda2e37a1",
+  "performance_claim": false,
+  "purpose": "Demand all 23 native tool runfiles through a late real action after the three primary target windows.",
+  "qualification": "M3_HOLD",
+  "required_diagnostic_flag": "--nocheck_visibility",
+  "source": {
+    "inventory": "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/results/skywalker-m3-wide-late-tools/fixture-v1/source-inventory.json",
+    "inventory_sha256": "5e930c2741975b3bddd21e45399e2d4e979d12cded16802379fa6c25d2ca7260",
+    "readonly": true,
+    "snapshot": "/mnt/skywalker-20261113/workloads/datadog-wide-late-tools-v1"
+  },
+  "status": "DERIVED_READ_ONLY_FIXTURE_PREPARED_NOT_EXECUTED",
+  "target_order": [
+    "//cmd/cluster-agent:cluster-agent",
+    "//cmd/process-agent:process-agent",
+    "//cmd/trace-agent:trace-agent",
+    "//skywalker_late_tools:verify"
+  ],
+  "target_tools": [
+    "//cmd/cluster-agent:cluster-agent",
+    "//cmd/process-agent:process-agent",
+    "//cmd/trace-agent:trace-agent"
+  ],
+  "visibility_scope": "Some observed build tools are private. The diagnostic explicitly disables visibility checks; this is not a general Bazel-compatibility claim."
+}

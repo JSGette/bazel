@@ -1,0 +1,95 @@
+{
+  "revision": "244bc474d961dc6ef385b558de3efd9fe92c47e8",
+  "tree": "866eb064dffca21cccf17bcaef4032b070fd92a0",
+  "parent": "c0a5c4c48e95349e6c477799171d20549b38876f",
+  "snapshot": "paging42",
+  "overlay_chain": [
+    "paging37",
+    "paging38",
+    "paging39",
+    "paging40",
+    "paging41",
+    "paging42"
+  ],
+  "concurrent_worktree_edits_preserved": true,
+  "validation": {
+    "paging42-full-focused": {
+      "cases": 355,
+      "summary_sha256": "d9121855c22bd063ed6fd8c97cf496968883889c7aaca9ae4c194037df6dafb8"
+    },
+    "paging41-regression": {
+      "cases": 2051,
+      "summary_sha256": "90d31a9aba5fdde8161e6a3c3bf2acd8cb11e9edf87dc7092d4c4c6d2432dac0"
+    }
+  },
+  "snapshot_manifest_sha256": "f4df7ef5baa8051e8aa08706890d09baaceb266884ed4e7b287258e83ec241bc",
+  "binary": "/mnt/skywalker-20261113/binaries/skywalker-244bc474-linux-x86_64",
+  "binary_sha256": "02f44040e1febdd47fbc33fb67667822fb6baffe970de047192c024e2090d249",
+  "binary_bytes": 193379579,
+  "build_log": "/mnt/skywalker-20261113/logs/build-paging42.log",
+  "platform": "Linux x86_64 Ubuntu/WSL2",
+  "performance_claim": false,
+  "schema": "skywalker-local-build-provenance-v3",
+  "source_base": "86c127470f4b0ab25a066788d8436e5cde1e9a0d",
+  "source_revision": "244bc474d961dc6ef385b558de3efd9fe92c47e8",
+  "source_tree": "866eb064dffca21cccf17bcaef4032b070fd92a0",
+  "source_scope": "Exact immutable commit; concurrent shared worktree edits excluded",
+  "source_patch": "SkyWalker-244bc474.patch",
+  "source_patch_sha256": "77d0fbf5f3a3eee8278aa8091801618f6c55118219f972f43555cb8c0e669f89",
+  "build_mirror_verification": {
+    "tracked_entries": 14501,
+    "total_bytes": 244302927,
+    "git_blob_mismatches": [
+      [
+        "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java",
+        "073de8703fb799ae6b3e75e8dba2134da1b83539",
+        "31c2d0c415aa3f33924dfebf5da8bfacb0192796"
+      ]
+    ],
+    "line_ending_only_differences": [
+      "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java"
+    ],
+    "substantive_source_mismatches": [],
+    "revision": "244bc474d961dc6ef385b558de3efd9fe92c47e8"
+  },
+  "bootstrap_release": "Bazel 9.3.2",
+  "bootstrap_sha256": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+  "jdk": "Zulu Java 25.0.4",
+  "strict_native_executable_checks": 8,
+  "native_restore_progress_guard": "NO_PATHOLOGICAL_CHURN_OBSERVED",
+  "build_usage": [
+    "./skywalker-244bc474-linux-x86_64",
+    "build",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:target"
+  ],
+  "test_usage": [
+    "./skywalker-244bc474-linux-x86_64",
+    "test",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:explicit_test"
+  ],
+  "paging_flags": [
+    "--experimental_skywalker_page_action_values",
+    "--experimental_skywalker_action_payload_target_bytes=0"
+  ],
+  "limitations": [
+    "Experimental Linux x86_64 subset; M0-M3 gates remain incomplete.",
+    "Native graph metadata and frontend owners are not bounded by the target window.",
+    "Supported local ordinary-file/tree action paging uses a soft encoded-payload target, not a heap bound.",
+    "Strict native genrule/filegroup package paging is opt-in; arbitrary Starlark packages are visibly unsupported.",
+    "Experimental disk graph is not selected by production factories; configured-target paging remains test-only.",
+    "Package decoder requires checksum-verified same-runtime generated pages; arbitrary untrusted decoding is unsupported.",
+    "Test mode requires explicit positive main-repository tests; suites, recursive selection, selection filters and exclusive tests are rejected.",
+    "No aspects, coverage, PROJECT.scl enforcement, complete Bazel compatibility or performance claim.",
+    "SQLite action payload handles are session-scoped; restart reuse is the native action cache."
+  ],
+  "automatic_package_paging_supported": true,
+  "package_paging_flags": [
+    "--experimental_skywalker_page_package_values",
+    "--experimental_skywalker_package_payload_target_bytes=0"
+  ],
+  "diagnostic_flag": "--experimental_skywalker_graph_inventory"
+}

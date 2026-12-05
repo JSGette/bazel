@@ -1,0 +1,108 @@
+INFO: Analyzed 3 targets (0 packages loaded, 0 targets configured).
+FAIL: //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest (Exit 1) (see /home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/src/test/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodecTest/test.log)
+INFO: From Testing //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest:
+==================== Test output for //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest:
+JUnit4 Test Runner
+.WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by com.google.devtools.build.lib.jni.JniLoader in an unnamed module (file:/home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/bin/src/main/java/com/google/devtools/build/lib/jni/libjni.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E.Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E.Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E.Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E.Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:08 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E
+Time: 1.9
+There were 5 failures:
+1) rejectsUnregisteredFieldShapesAndOversizedTables(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.AssertionError: unexpected exception type thrown; expected:<com.google.devtools.build.lib.skyframe.serialization.SerializationException> but was:<java.lang.IllegalArgumentException>
+	at org.junit.Assert.assertThrows(Assert.java:1020)
+	at org.junit.Assert.assertThrows(Assert.java:981)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.rejectsUnregisteredFieldShapesAndOversizedTables(NativeStarlarkInfoCodecTest.java:166)
+	... 25 trimmed
+Caused by: java.lang.IllegalArgumentException: Strict native options require a pinned runtime SHA-256 identity
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.<init>(NativeBuildOptionsCodec.java:211)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:193)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:185)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodec.<init>(NativeStarlarkInfoCodec.java:90)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:44)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:38)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.lambda$rejectsUnregisteredFieldShapesAndOversizedTables$0(NativeStarlarkInfoCodecTest.java:166)
+	at org.junit.Assert.assertThrows(Assert.java:1001)
+	... 28 more
+2) nativeSchemaAndSchemalessFieldsRestoreWithFreshDefinitionAndAliases(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.IllegalArgumentException: Strict native options require a pinned runtime SHA-256 identity
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.<init>(NativeBuildOptionsCodec.java:211)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:193)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:185)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodec.<init>(NativeStarlarkInfoCodec.java:90)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:44)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:38)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.nativeSchemaAndSchemalessFieldsRestoreWithFreshDefinitionAndAliases(NativeStarlarkInfoCodecTest.java:95)
+3) missingAndChangedDefinitionsFailBeforeRestoringFields(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.IllegalArgumentException: Strict native options require a pinned runtime SHA-256 identity
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.<init>(NativeBuildOptionsCodec.java:211)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:193)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:185)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodec.<init>(NativeStarlarkInfoCodec.java:90)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:44)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:38)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.missingAndChangedDefinitionsFailBeforeRestoringFields(NativeStarlarkInfoCodecTest.java:132)
+4) codecDoesNotRetainOriginalProviderFieldsAndPreservesColdDiamond(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.IllegalArgumentException: Strict native options require a pinned runtime SHA-256 identity
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.<init>(NativeBuildOptionsCodec.java:211)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:193)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:185)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodec.<init>(NativeStarlarkInfoCodec.java:90)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:44)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:38)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codecDoesNotRetainOriginalProviderFieldsAndPreservesColdDiamond(NativeStarlarkInfoCodecTest.java:238)
+5) enforcesRecordAllocationDepthAndRuntimeBounds(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.IllegalArgumentException: Strict native options require a pinned runtime SHA-256 identity
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.<init>(NativeBuildOptionsCodec.java:211)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:193)
+	at com.google.devtools.build.lib.skywalker.NativeBuildOptionsCodec.forSnapshots(NativeBuildOptionsCodec.java:185)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodec.<init>(NativeStarlarkInfoCodec.java:90)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:44)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codec(NativeStarlarkInfoCodecTest.java:38)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.enforcesRecordAllocationDepthAndRuntimeBounds(NativeStarlarkInfoCodecTest.java:183)
+
+FAILURES!!!
+Tests run: 5,  Failures: 5
+
+
+BazelTestRunner exiting with a return value of 1
+JVM shutdown hooks (if any) will run now.
+The JVM will exit once they complete.
+
+-- JVM shutdown starting at 2026-11-15 09:57:09 --
+
+================================================================================
+INFO: Found 3 test targets...
+INFO: Elapsed time: 8.719s, Critical Path: 7.74s
+INFO: 27 processes: 6 action cache hit, 4 internal, 11 linux-sandbox, 12 worker.
+INFO: Build completed, 1 test FAILED, 27 total actions
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeAnalysisObjectCodecsTest PASSED in 0.7s
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeConfiguredTargetValueCodecTest PASSED in 3.2s
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest FAILED in 2.3s
+  /home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/src/test/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodecTest/test.log
+
+Executed 3 out of 3 tests: 2 tests pass and 1 fails locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

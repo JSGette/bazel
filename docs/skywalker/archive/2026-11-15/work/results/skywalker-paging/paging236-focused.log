@@ -1,0 +1,118 @@
+INFO: Analyzed 3 targets (0 packages loaded, 0 targets configured).
+FAIL: //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest (Exit 1) (see /home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/src/test/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodecTest/test.log)
+INFO: From Testing //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest:
+==================== Test output for //src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest:
+JUnit4 Test Runner
+.WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by com.google.devtools.build.lib.jni.JniLoader in an unnamed module (file:/home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/bin/src/main/java/com/google/devtools/build/lib/jni/libjni.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+.Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.concurrent.AbstractQueueVisitor maybeSaveUnhandledThrowable
+WARNING: Found critical error in queue visitor
+java.lang.RuntimeException: Unrecoverable error while evaluating node 'provider' (requested by nodes 'ConfiguredTargetKey{label=//provider:sample, config=BuildConfigurationKey[715fdbf5500d837bdee2f15d0c7381e61e2750a91134bf5ae381f58b42a19da4]}')
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:686)
+	at com.google.devtools.build.lib.concurrent.QuiescingTask.exec(QuiescingTask.java:79)
+	at java.base/java.util.concurrent.ForkJoinTask.doExec(ForkJoinTask.java:511)
+	at java.base/java.util.concurrent.ForkJoinPool$WorkQueue.topLevelExec(ForkJoinPool.java:1450)
+	at java.base/java.util.concurrent.ForkJoinPool.runWorker(ForkJoinPool.java:2019)
+	at java.base/java.util.concurrent.ForkJoinWorkerThread.run(ForkJoinWorkerThread.java:187)
+Caused by: java.lang.NullPointerException: Cannot invoke "com.google.devtools.build.lib.pkgcache.PackageOptions$LazyMacroExpansionPackages.contains(com.google.devtools.build.lib.cmdline.PackageIdentifier)" because the return value of "com.google.devtools.build.lib.skyframe.PrecomputedValue$Precomputed.get(com.google.devtools.build.skyframe.SkyFunction$Environment)" is null
+	at com.google.devtools.build.lib.skyframe.PackageFunction.compute(PackageFunction.java:392)
+	at com.google.devtools.build.lib.skyframe.SkyframeExecutor$1.compute(SkyframeExecutor.java:1814)
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:577)
+	... 5 more
+
+E.Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.concurrent.AbstractQueueVisitor maybeSaveUnhandledThrowable
+WARNING: Found critical error in queue visitor
+java.lang.RuntimeException: Unrecoverable error while evaluating node 'provider' (requested by nodes 'ConfiguredTargetKey{label=//provider:sample, config=BuildConfigurationKey[715fdbf5500d837bdee2f15d0c7381e61e2750a91134bf5ae381f58b42a19da4]}')
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:686)
+	at com.google.devtools.build.lib.concurrent.QuiescingTask.exec(QuiescingTask.java:79)
+	at java.base/java.util.concurrent.ForkJoinTask.doExec(ForkJoinTask.java:511)
+	at java.base/java.util.concurrent.ForkJoinPool$WorkQueue.topLevelExec(ForkJoinPool.java:1450)
+	at java.base/java.util.concurrent.ForkJoinPool.runWorker(ForkJoinPool.java:2019)
+	at java.base/java.util.concurrent.ForkJoinWorkerThread.run(ForkJoinWorkerThread.java:187)
+Caused by: java.lang.NullPointerException: Cannot invoke "com.google.devtools.build.lib.pkgcache.PackageOptions$LazyMacroExpansionPackages.contains(com.google.devtools.build.lib.cmdline.PackageIdentifier)" because the return value of "com.google.devtools.build.lib.skyframe.PrecomputedValue$Precomputed.get(com.google.devtools.build.skyframe.SkyFunction$Environment)" is null
+	at com.google.devtools.build.lib.skyframe.PackageFunction.compute(PackageFunction.java:392)
+	at com.google.devtools.build.lib.skyframe.SkyframeExecutor$1.compute(SkyframeExecutor.java:1814)
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:577)
+	... 5 more
+
+E.Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:30 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+E.Nov 15, 2026 9:57:41 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+Nov 15, 2026 9:57:41 AM com.google.devtools.build.lib.skyframe.SkyframeExecutor handleAnalysisInvalidatingChange
+INFO: Dropping configured target data
+
+Time: 12.118
+There were 3 failures:
+1) nativeSchemaAndSchemalessFieldsRestoreWithFreshDefinitionAndAliases(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.RuntimeException: Unrecoverable error while evaluating node 'provider' (requested by nodes 'ConfiguredTargetKey{label=//provider:sample, config=BuildConfigurationKey[715fdbf5500d837bdee2f15d0c7381e61e2750a91134bf5ae381f58b42a19da4]}')
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:686)
+	at com.google.devtools.build.lib.concurrent.QuiescingTask.exec(QuiescingTask.java:79)
+	at java.base/java.util.concurrent.ForkJoinTask.doExec(ForkJoinTask.java:511)
+	at java.base/java.util.concurrent.ForkJoinPool$WorkQueue.topLevelExec(ForkJoinPool.java:1450)
+	at java.base/java.util.concurrent.ForkJoinPool.runWorker(ForkJoinPool.java:2019)
+	at java.base/java.util.concurrent.ForkJoinWorkerThread.run(ForkJoinWorkerThread.java:187)
+Caused by: java.lang.NullPointerException: Cannot invoke "com.google.devtools.build.lib.pkgcache.PackageOptions$LazyMacroExpansionPackages.contains(com.google.devtools.build.lib.cmdline.PackageIdentifier)" because the return value of "com.google.devtools.build.lib.skyframe.PrecomputedValue$Precomputed.get(com.google.devtools.build.skyframe.SkyFunction$Environment)" is null
+	at com.google.devtools.build.lib.skyframe.PackageFunction.compute(PackageFunction.java:392)
+	at com.google.devtools.build.lib.skyframe.SkyframeExecutor$1.compute(SkyframeExecutor.java:1814)
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:577)
+	... 5 more
+2) missingAndChangedDefinitionsFailBeforeRestoringFields(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.RuntimeException: Unrecoverable error while evaluating node 'provider' (requested by nodes 'ConfiguredTargetKey{label=//provider:sample, config=BuildConfigurationKey[715fdbf5500d837bdee2f15d0c7381e61e2750a91134bf5ae381f58b42a19da4]}')
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:686)
+	at com.google.devtools.build.lib.concurrent.QuiescingTask.exec(QuiescingTask.java:79)
+	at java.base/java.util.concurrent.ForkJoinTask.doExec(ForkJoinTask.java:511)
+	at java.base/java.util.concurrent.ForkJoinPool$WorkQueue.topLevelExec(ForkJoinPool.java:1450)
+	at java.base/java.util.concurrent.ForkJoinPool.runWorker(ForkJoinPool.java:2019)
+	at java.base/java.util.concurrent.ForkJoinWorkerThread.run(ForkJoinWorkerThread.java:187)
+Caused by: java.lang.NullPointerException: Cannot invoke "com.google.devtools.build.lib.pkgcache.PackageOptions$LazyMacroExpansionPackages.contains(com.google.devtools.build.lib.cmdline.PackageIdentifier)" because the return value of "com.google.devtools.build.lib.skyframe.PrecomputedValue$Precomputed.get(com.google.devtools.build.skyframe.SkyFunction$Environment)" is null
+	at com.google.devtools.build.lib.skyframe.PackageFunction.compute(PackageFunction.java:392)
+	at com.google.devtools.build.lib.skyframe.SkyframeExecutor$1.compute(SkyframeExecutor.java:1814)
+	at com.google.devtools.build.skyframe.AbstractParallelEvaluator$Evaluate.runCore(AbstractParallelEvaluator.java:577)
+	... 5 more
+3) codecDoesNotRetainOriginalProviderFieldsAndPreservesColdDiamond(com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest)
+java.lang.RuntimeException: Predicate did not become true within 10 second timeout
+	at com.google.common.testing.GcFinalization.formatRuntimeException(GcFinalization.java:324)
+	at com.google.common.testing.GcFinalization.awaitDone(GcFinalization.java:190)
+	at com.google.common.testing.GcFinalization.awaitClear(GcFinalization.java:273)
+	at com.google.devtools.build.lib.skywalker.NativeStarlarkInfoCodecTest.codecDoesNotRetainOriginalProviderFieldsAndPreservesColdDiamond(NativeStarlarkInfoCodecTest.java:242)
+
+FAILURES!!!
+Tests run: 5,  Failures: 3
+
+
+BazelTestRunner exiting with a return value of 1
+JVM shutdown hooks (if any) will run now.
+The JVM will exit once they complete.
+
+-- JVM shutdown starting at 2026-11-15 09:57:41 --
+
+================================================================================
+INFO: Found 3 test targets...
+INFO: Elapsed time: 12.997s, Critical Path: 12.64s
+INFO: 5 processes: 2 action cache hit, 2 internal, 2 linux-sandbox, 1 worker.
+INFO: Build completed, 1 test FAILED, 5 total actions
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeAnalysisObjectCodecsTest (cached) PASSED in 0.7s
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeConfiguredTargetValueCodecTest (cached) PASSED in 3.2s
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest FAILED in 12.5s
+  /home/jgett/skywalker-validation-20261114/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/src/test/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodecTest/test.log
+
+Executed 1 out of 3 tests: 2 tests pass and 1 fails locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.

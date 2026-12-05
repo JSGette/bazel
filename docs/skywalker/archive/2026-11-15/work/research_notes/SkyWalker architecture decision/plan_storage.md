@@ -1,0 +1,87 @@
+# SkyWalker evaluator and storage implementation plan
+
+## Recommended order and first runnable system
+
+### Takeaway
+
+Implement the first executable demand evaluator with byte admission, immutable result handles, durable completion records and retention together. Do not first build an unbounded graph and add windows later. Use SQLite as the initial trustworthy local storage reference, including immutable BLOB records, rather than simultaneously inventing a database, blockstore and evaluator. Keep the interface narrow enough that packed payload storage can be compared and substituted later. These are development milestones; the running evaluator has one continuously progressing pipeline.
+
+### Proposed milestones
+
+**M0 — Capture representative work and freeze baseline.** Instrument the current pinned Bazel baseline with merged analysis/execution and relevant DFS configuration. Capture distributions of serialized value size, dependency count, fan-out, result lifetime/reuse distance, key-kind frequency, metadata-to-payload ratio, observed filesystem accesses, and ready/action timing. Record serializer support coverage explicitly. Collect explicit-target, wildcard, no-op, incremental and overlapping-request traces. If unsupported values dominate, fix capture coverage before deriving performance conclusions. Deliver reproducible traces, hardware/filesystem manifest and baseline command lines.
+
+**M1 — Runnable bounded evaluator plus SQLite reference store.** Implement one local daemon, a demand queue, blocked dependencies, one shared live promise per semantic computation instance, and result handles. Budget bytes for admitted work, hydrated values, dependency/waiter records, I/O buffers and pending durable publication; spill bounded metadata where necessary. Persist immutable result/certificate/adjacency chunks and completion references in SQLite. Consumers may resume as soon as their result is semantically ready and pinned. Group commit later makes it durable. Hydration eviction never triggers recomputation while the result's retained backing record exists. Demand requests fetch only required records/adjacency chunks; no eager graph load.
+
+Use an explicit bounded progress reserve so tasks holding ordinary budget cannot prevent the reads, publication or completion needed to free it. Resource admission must account for queued and suspended work as well as executing work. A count-only window is not an acceptable substitute. Initially prove the bound for a declared supported set of node/value types; expose unsupported or oversized nodes rather than silently reverting to unbounded execution. A large opaque Starlark result requires chunked representation, spill or a declared limitation before the hard-memory claim expands to it.
+
+**M2 — Pressure, retention and recovery proof.** Add late reuse after hydration eviction, repeated diamond dependencies, wide fan-out, deep chains, output expiry, one-consumer cancellation and restart recovery. Exercise the publication path under disk pressure and crash injection. Require durable records to remain usable through recovery, and document that semantically ready but uncommitted work may run again after a crash. Deliver a failure matrix and counters distinguishing reused results, decoded results, revalidated certificates, restarted partial evaluations and recomputed completed nodes.
+
+**M3 — Provisional packed-blockstore comparison.** First compare the SQLite reference with a one-file-per-object filesystem baseline under identical semantics. Add a segmented immutable payload contender only if measured metadata/file overhead or storage traffic provides a plausible integrated benefit, retaining SQLite for the small mutable catalog initially. Use stable digests and location generations; flushed append records precede publication of SQL references. Compare identical traces, crash durability, no-repeat/retention horizon, retained working set and RAM limit. Test one backing file divided into segments versus segment files only if file-management overhead is material. Buildbarn-style rotating-cache behavior is an optional policy for expendable cached data, not the authoritative retention policy for active completed work. Do not implement a custom lossy index merely to resemble Buildbarn. If captures at this milestone cover only native/minimal nodes, the winner is explicitly provisional; promotion waits for representative Go/Bzlmod/provider records and integrated replay.
+
+**M4 — Concurrent requests and coherent snapshots.** Expand from one invocation to N=3 and N=10 overlapping consumers, divergent source/configuration/repository snapshots, and cancellation/retry races. Preserve per-request errors/progress while sharing only validated computations. Local daemon singleflight owns live producer/subscriber state. Introduce leases and producer-generation fencing only where ownership outlives a connection or can move between processes/hosts; do not add distributed coordination to an exclusively local daemon without need.
+
+**M5 — Broaden frontend coverage and choose architecture.** Integrate more Bazel evaluation kinds and real repository workloads only after the storage/evaluator correctness gates pass. Preserve per-kind semantic coverage and incompatibility accounting. Capture a real Go slice, including relevant Bzlmod/provider/analysis objects, before the final storage promotion decision; rerun the same contest if M3 lacked that coverage. Decide whether the Bazel adapter can support the required handles/lifetimes or whether enough frontend representation must be rewritten to justify a new compatible frontend. The store alone cannot make that decision.
+
+### Sources already established
+
+SQLite WAL provides a compact reference with transactions and concurrent readers plus one writer; checkpoints and read-transaction lifetimes must be managed. Buildbarn demonstrates packed file/device storage and key-location indexing but also documents lossy eviction and periodic synchronization. [SQLite WAL](https://www.sqlite.org/wal.html), [Buildbarn local-store configuration](https://github.com/buildbarn/bb-storage/blob/8d2acac49b3b17bad8dade297ef98847685d3699/pkg/proto/configuration/blobstore/blobstore.proto).
+
+## Minimal storage contract and lifecycle
+
+### Takeaway
+
+Use one small typed storage interface, not a generalized graph-database framework. The evaluator owns demand, dependencies, validation, cycles, scheduling and subscribers. Storage owns immutable bytes, indexes, durable publication, retention and recovery.
+
+### Proposed operations
+
+1. `FindCandidates(semanticKey, namespace)` returns compact certificate/result references. A hit is only a candidate until its recorded premises are valid in the request's source/configuration context. Batch independent lookups.
+2. `ReadChunk(digest)` reads or streams immutable bytes into a budgeted buffer and verifies integrity. `ReadMany` can be added only when profiles justify batched reads. Result handles can refer to chunked values without hydrating the whole value.
+3. `PutImmutable(bytesOrStream)` stages immutable data and returns its digest/handle. Equal content shares storage identity. A staged result can serve pinned live consumers before durable commit.
+4. `PublishCompleted(key, certificateRef, resultRef, retentionRoot)` atomically publishes the durably reusable catalog record after the referenced closure is recoverable. In the SQLite reference, blobs and publication can share a transaction. In the packed backend, flush ordered payload records first, then commit the catalog. Group commit amortizes durability cost.
+5. `Pin(root, owner)` / `Release(root, owner)` preserve the required result/certificate/output closure for an invocation or other declared retention scope. Roots reference completed outputs explicitly; pinning the source snapshot alone does not retain derived results. Pin records are ordinary short updates, not database read transactions held for an action's entire lifetime.
+6. `Recover()` replays database/WAL state and verifies bounded manifests or segment tails necessary for recovery. It does not deserialize all graph nodes or scan all payloads on every startup. Deep repair/audit is a separate exceptional operation.
+
+Initial catalog can contain semantic candidate records, immutable object records, dependency/certificate references and retention roots. Store adjacency as ordered packed chunks to preserve dependency-validation order and avoid one SQL transaction per edge. Add reverse adjacency only where the selected invalidation strategy needs it. Request-local futures and waiter lists stay in daemon memory with accounted/spillable representation; do not serialize futures.
+
+**Lifecycle:** requested → runnable/blocked → semantically ready with pinned live result → durably reusable. These are per-item states, not global build phases. Completion wakes consumers immediately. A bounded publication buffer retains not-yet-durable live results; its pressure slows new admission without stopping work required to commit/free buffers. Once durable and unneeded in RAM, the hydrated object can be evicted while its handle remains. Durable reclamation follows explicit retention policy, separately from RAM eviction.
+
+**Recovery semantics:** after a crash, a durable result must either be available and integrity-valid or be reported as damaged/missing, never silently treated as success. A producer that finished computation but had not committed durably may execute again. External effects are not exactly-once merely because the result store is transactional. If a caller requests a strict no-recompute guarantee across crashes, acknowledge completion only after the chosen durable boundary and retain the necessary closure for that guarantee's duration.
+
+**Index corruption:** detect and fail closed for affected results. Rebuild only from verifiable record headers/checksums/manifests where supported; otherwise invalidate the affected cache or restore a verified backing copy. An offline full repair scan is permitted as exceptional repair, not normal startup work. Missing remote CAS outputs follow an explicit repair/recompute/fail policy according to retention guarantees; an ActionResult record alone is insufficient.
+
+## Benchmarks, proposed gates and failure campaign
+
+### Takeaway
+
+All numbers below are proposed engineering gates, not measured performance or universal constants. Calibrate noise and fixed overhead on the actual Linux/macOS/Windows hardware/filesystems before applying them. Evaluate total system cost, including database memory, OS-resident mapped pages, compaction and decoding, rather than counting graph nodes alone.
+
+### Benchmark design
+
+- **Captured distributions first:** replay real observed key/value sizes, adjacency counts, key-kind ratios and reuse distances. Include capture coverage in every result. Supplement with controlled pathological shapes, not only arbitrary 1 KB values.
+- **Read scenarios:** warm process/cache; restarted daemon with warm OS cache; genuinely cold storage; bounded-window pressure followed by late repeated reads; mixed tiny metadata and large chunked values. Separate certificate lookup, validation, bytes read and hydration/decode time.
+- **Write scenarios:** sustained result publication plus concurrent reads; short bursts; realistic read/write mixes from traces; active-retention growth; bounded group-commit latency; full disk; eventual reclamation. Compare identical fsync/durability and no-repeat/retention policy—an asynchronously lossy cache must not be presented as faster than a fully durable store without labeling the difference. Include a simple one-file-per-object baseline to isolate the benefit of packing from unrelated cache or batching changes.
+- **Packed-store scenarios:** reads from old blocks that trigger copying, rollover/compaction, hot objects spread or concentrated in blocks, catalog lookup pressure, stale generation references, and a pinned closure larger than a reclaimable segment. Measure refresh/compaction write amplification and tail latency.
+- **System scenarios:** explicit/wildcard targets, no-op, unrelated edit, shared dependency edit, N=3/N=10 concurrent builds, divergence/reconvergence of snapshots and mixed cancellation. Record first-action latency, total build time and execution utilization.
+
+### Proposed acceptance gates
+
+1. **Correctness:** zero false reuse, wrong-output results, missed dependencies, illegal output publication or durable dangling references in the specified differential/fault corpus. This is an absolute gate. Report unsupported identities separately; passing on a small supported fraction is not completion.
+2. **Memory accounting:** demonstrate that accounted evaluator allocations never exceed their configured byte budgets, including the explicit progress reserve. For same-depth/same-max-value controlled graphs of 1×, 4× and 16× work at fixed concurrency/window, request-dependent resident memory should plateau after warmup; propose no more than 10% increase above the established plateau between 4× and 16×, with repeated-run uncertainty reported. Persistent disk growth is allowed and reported. If larger individual values or intrinsic depth change the working-set lower bound, disclose that rather than misusing this test.
+3. **Reuse under pressure:** zero reevaluations of already-completed retained semantic computations caused solely by RAM eviction in uninterrupted runs; repeated hydration/validation is counted separately. With one daemon and matching validated identity, N=3/N=10 live consumers produce one active producer absent explicit hedging/failure. Crashed, not-yet-durable attempts are outside this exact count and separately measured.
+4. **Storage promotion:** retain SQLite as reference unless the packed backend produces repeatable integrated benefit larger than noise—propose at least 10% improvement in representative first-action/total-build latency or at least 15% reduction in evaluator/control CPU, or at least 20% reduction in total storage footprint/maintenance I/O that addresses an observed resource limit—with no correctness/durability loss, no more than 5% regression in representative end-to-end time or first-action latency, and no unexplained memory growth. Require representative Go-derived records before final promotion. A tiny-blob or isolated lookup throughput win is insufficient to justify custom storage ownership by itself. Report confidence intervals and implementation/repair complexity; revisit thresholds if baseline variability approaches them.
+5. **Recovery scale:** normal recovery must not enumerate every stored node/blob. For 1×, 4× and 16× retained stores with the same bounded dirty tail/WAL, require traced recovery reads to remain tied to that tail/manifests and live roots rather than total payload size. Propose restart latency regression no larger than 20% between 4× and 16× on the calibrated host; explain cache/system noise. Corruption repair is reported separately.
+6. **Liveness and latency:** zero deadlocks under tiny-but-valid budgets and pressure/cancellation tests. No global p99 millisecond promise without hardware calibration. Record the largest dependency expansion, publication stall and checkpoint/compaction pause; reject changes that consistently regress representative first-action or total-build p95 by more than 5% without an explicitly accepted resource tradeoff.
+
+### Systematic fault campaign
+
+For each backend, inject process termination before/after payload allocation, partial write, checksum completion, group flush, catalog commit, pin update, index relocation and segment reclamation. Check every deterministic injection point in test fixtures; supplement with at least 1,000 seeded randomized operation/crash schedules as a proposed first gate, retaining seeds and minimizing failures. This is test coverage, not a proof against every crash schedule.
+
+Inject truncated/torn payloads, checksum mismatches, corrupt catalog entries, missing remote CAS objects, I/O failures, disk-full during publication and during compaction, and failure to persist retention state. Expected outcomes are a verified durable result, a visible miss/recovery failure, or a permissible replay of uncommitted work. Never return a stale/corrupt result as completed.
+
+For N=3/N=10 demand, cancel the initial producer's subscriber while other consumers remain; cancel all consumers; reconnect; expire a producer lease; let an old generation attempt to publish after replacement; vary one source/configuration/repository premise; and invalidate a negative file/directory observation. Verify subscriber-specific cancellation, fencing, no cross-snapshot false reuse and no permanent poisoned completion from transient failure.
+
+### Optional escalation
+
+Only add RocksDB if profiling identifies the reference index's sustained write/batched-lookup throughput as a system bottleneck that simpler batching cannot resolve. Compare the same traces and count memtables, block cache, filters/indexes, pinned iterators, OS cache and compaction I/O. [RocksDB MultiGet](https://github.com/meta/rocksdb/wiki/MultiGet-Performance), [Memory accounting](https://github.com/meta/rocksdb/wiki/Memory-usage-in-RocksDB), [Write stalls](https://github.com/meta/rocksdb/wiki/Write-Stalls).
+
+No runtime phase barrier, distributed database, graph database, bespoke query engine or multi-host lease service is required for the first local prototype.

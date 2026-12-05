@@ -1,0 +1,34 @@
+INFO: Analyzed 3 targets (0 packages loaded, 0 targets configured).
+INFO: Multiplexer process for Javac has closed its output stream
+ERROR: /mnt/skywalker-20261113/candidate-source/src/main/java/com/google/devtools/build/lib/skywalker/BUILD:333:13: Building src/main/java/com/google/devtools/build/lib/skywalker/libnative_starlark_info_codec.jar (1 source file) failed: (Exit 1): java failed: error executing Javac command (from java_library rule target //src/main/java/com/google/devtools/build/lib/skywalker:native_starlark_info_codec) external/rules_java++toolchains+remotejdk25_linux/bin/java '--add-exports=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED' '--add-exports=jdk.compiler/com.sun.tools.javac.main=ALL-UNNAMED' ... (remaining 19 arguments skipped)
+src/main/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodec.java:330: error: method checkedNestedSet in class NativeAnalysisObjectCodecs cannot be applied to given types;
+    checkedNestedSet(c, value.getSet(), type == 0 ? String.class : ELEMENT_CLASSES[type]);
+    ^
+  required: SerializationDependencyProvider,NestedSet<?>,Class<T>
+  found:    SerializationContext,NestedSet<CAP#1>,type == 0 [...]type]
+  reason: inference variable T has incompatible equality constraints CAP#2,String
+  where T is a type-variable:
+    T extends Object declared in method <T>checkedNestedSet(SerializationDependencyProvider,NestedSet<?>,Class<T>)
+  where CAP#1,CAP#2 are fresh type-variables:
+    CAP#1 extends Object from capture of ?
+    CAP#2 extends Object from capture of ?
+src/main/java/com/google/devtools/build/lib/skywalker/NativeStarlarkInfoCodec.java:344: error: method wrapDepset in class NativeStarlarkInfoCodec cannot be applied to given types;
+    return wrapDepset(c, set, type == 0 ? String.class : ELEMENT_CLASSES[type]);
+           ^
+  required: DeserializationContext,NestedSet<?>,Class<T>
+  found:    DeserializationContext,NestedSet<CAP#1>,type == 0 [...]type]
+  reason: inference variable T has incompatible equality constraints CAP#2,String
+  where T is a type-variable:
+    T extends Object declared in method <T>wrapDepset(DeserializationContext,NestedSet<?>,Class<T>)
+  where CAP#1,CAP#2 are fresh type-variables:
+    CAP#1 extends Object from capture of ?
+    CAP#2 extends Object from capture of ?
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 11.778s, Critical Path: 5.53s
+INFO: 59 processes: 20 action cache hit, 3 internal, 15 linux-sandbox, 41 worker.
+ERROR: Build did NOT complete successfully
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeAnalysisObjectCodecsTest NO STATUS
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeConfiguredTargetValueCodecTest NO STATUS
+//src/test/java/com/google/devtools/build/lib/skywalker:NativeStarlarkInfoCodecTest FAILED TO BUILD
+
+Executed 0 out of 3 tests: 1 fails to build and 2 were skipped.

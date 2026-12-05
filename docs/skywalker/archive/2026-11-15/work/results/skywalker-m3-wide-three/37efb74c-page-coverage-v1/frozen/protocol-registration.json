@@ -1,0 +1,168 @@
+{
+  "arm_order": [
+    "candidate_action_paging_zero"
+  ],
+  "behavior": [
+    "<cluster-agent> version",
+    "<process-agent> version",
+    "<trace-agent> version"
+  ],
+  "cache_state": "repository-cold/application-cold",
+  "cache_topology": {
+    "fresh_per_arm": [
+      "output_user_root",
+      "output_base",
+      "repository_cache",
+      "repo_contents_cache",
+      "action cache",
+      "disk action cache",
+      "tmp"
+    ],
+    "os_cache": "warm/uncontrolled; no global cache flush",
+    "seeding": "none",
+    "shared": [],
+    "source_of_validity": "Bazel verifies repository downloads/recorded inputs; namespace isolation is not a hermetic closure proof"
+  },
+  "candidate_revision": "37efb74ca9479cfa0f5d36ee421a35f3cbc44ec5",
+  "changes_from_v5": [
+    "Recorded committed validation binary and fresh owned namespace",
+    "Exactly four explicit runfiles profile/activation/root/census flags",
+    "Complete fresh-factory scalar census; report cold-restoration counts separately"
+  ],
+  "configuration_correction": {
+    "all_other_build_flags_unchanged": true,
+    "candidate_specific_regression_ruled_out": false,
+    "classification": "Strongly source-supported configuration omission; correction untested",
+    "matched_added_flag": "--host_linkopt=-lstdc++",
+    "reason": "v3 candidate omitted the source's Linux exec-link runtime flag; upstream stopped earlier on a repository TLS timeout",
+    "source": "/mnt/skywalker-20261113/workloads/datadog-wide-three/.bazelrc",
+    "source_lines": {
+      "26": "common --enable_platform_specific_config # Supported OS identifiers are linux, macos, windows, freebsd, and openbsd",
+      "77": "common:linux --host_linkopt=-lstdc++ # to build `gawk`, hindered by https://github.com/f0rmiga/gcc-toolchain/issues/221"
+    },
+    "source_or_toolchain_modified": false,
+    "source_sha256": "652eee4e7be84685ca7a4ad8d82deb68a4e6b039dbfae1874f42bb623005801f"
+  },
+  "evidence_writing_intervention": {
+    "compiler_flags_changed": false,
+    "instrumentation_overhead_qualified": false,
+    "matched_added_flag": "--noexecution_log_sort",
+    "oom_retaining_owner_proven": false,
+    "oracle_limits": "Existing Python oracle still reads expanded JSON into memory; no claim that all evidence processing is bounded",
+    "oracle_order_independence": "Frozen producer oracle parses every record, checks all spawn statuses, counts uncached compilation, and selects each link by output identity/owner/digest; no check depends on record order",
+    "question": "Does bypassing final execution-log sorting permit complete evidence at the unchanged 1536 MiB heap?",
+    "replaces_proposed_heap_increase": {
+      "proposal_executed": false,
+      "proposed_jvm_heap_mib": 4096,
+      "selected_jvm_heap_mib": 1536,
+      "selected_minimum_available_memory_gib": 6
+    },
+    "source_evidence": "Expanded JSON is converted at close; sorted mode materializes all SpawnExec records plus dependency indexes; unsorted conversion writes records sequentially",
+    "source_or_toolchain_modified": false,
+    "source_revision": "86c127470f4b0ab25a066788d8436e5cde1e9a0d"
+  },
+  "expected_fields": {
+    "commit": "dev",
+    "go": "go1.26.10",
+    "serialization": "v5.0.215",
+    "version": "7.86.0-localbuild"
+  },
+  "gates": [
+    "exact reachable requested target BEP output closures",
+    "one uncached successful exact-target GoLink producer per executable",
+    "logged output SHA256 and byte-size equality",
+    "uncached GoCompilePkg evidence",
+    "exact version fields and binary display names, exit zero, empty stderr",
+    "owned HOME/TMP/CWD before-after equality",
+    "all executable and Bazel binary bytes unchanged",
+    "full pinned source membership/mode/content unchanged",
+    "owned daemon shutdown success",
+    "candidate trace has contiguous sequence, start/end endpoints, and exactly one admission/completion per target",
+    "trace never has more than one active target and ends with none",
+    "forced action paging emits exactly one parsed runtime snapshot with positive hydration/eviction, zero target bytes, and zero failure counters; unsupported counts remain visible",
+    "Three exact retained upstream executable hashes",
+    "Exactly 23 committed rich pages; no cold-restoration qualification in this census",
+    "Complete bounded fresh-factory provider/rule signatures with no omission",
+    "Zero unsupported, failure, synchronous-cold, pending serialization and cleanup debt",
+    "Exact native-tested profile digest and declared budget/shape accounting"
+  ],
+  "heap_qualification": false,
+  "not_proven": [
+    "daemon functionality",
+    "network functionality",
+    "global syscall or filesystem confinement",
+    "hermetic toolchain closure",
+    "native graph eviction",
+    "100 percent semantic persistence coverage",
+    "performance advantage",
+    "M1/M2/M3 completion",
+    "complete identity/observation denominator",
+    "all seven M3 cache/edit/newcomer cohorts",
+    "minimal-output unnecessary byte count",
+    "storage traces and aggregate memory/CPU qualification",
+    "Whole native or process heap bound",
+    "M1/M2/M3 completion",
+    "Paired performance improvement",
+    "Unobserved provider or shape closure"
+  ],
+  "performance_claim": false,
+  "post_failure_policy": "Preserve failed attempts; changed resources, toolchains, expected fields or flags require a new explicit registration. Never loosen the oracle to turn a prior run into a pass.",
+  "prior_bundle_sha256": "eae2ae09ab074c150c426f3a7383286a6d833301fc7bd44ab5aa06be7e17e396",
+  "prior_equality_sha256": "7f47b6dbe6e0c8f609a92c2d38edf931059ddc2fb1ada6aad8832561fa6a8860",
+  "protocol_version": "wide-configured-target-census-v1",
+  "qualification": "M3_HOLD",
+  "resource_envelope": {
+    "GOMAXPROCS_action_env": "1",
+    "GOMAXPROCS_client_env": "1",
+    "active_processor_count": 4,
+    "build_timeout_seconds": 3600,
+    "enforcement_scope": "Bazel scheduling/JVM flags, not hard CPU/memory cgroup limits",
+    "foreign_cc_enormous_cpu": 1,
+    "jobs": 4,
+    "jvm_heap_mib": 1536,
+    "local_cpu": 4,
+    "local_memory_mib": 4096,
+    "minimum_available_memory_gib": 6,
+    "minimum_free_disk_gib": 40,
+    "overlap": "no other native build/test client observed at admission",
+    "rc": "all rc files disabled",
+    "shutdown_timeout_seconds": 60,
+    "version_timeout_seconds_each": 30,
+    "worker_max_instances": 1
+  },
+  "runfiles_paging": {
+    "attempts": 4,
+    "census_binding_sha256": "1d7d1eb7b24f31a4b588057309558bd93941410c97ac25efc7d7e1de36bf6aff",
+    "cold_restoration_goal_pages": 23,
+    "cold_restoration_qualification_is_separate": true,
+    "expected_published_pages": 23,
+    "flags": [
+      "--experimental_skywalker_page_runfiles_values",
+      "--experimental_skywalker_runfiles_profile=wide-census-v1",
+      "--experimental_skywalker_paging_budget_bytes=1073741824",
+      "--experimental_skywalker_configured_target_census"
+    ],
+    "heap_qualification": false,
+    "performance_claim": false,
+    "profile": "wide-census-v1",
+    "profile_digest": "2984500a9c698170d4c6260ef833852b2c931183316b6153d0a46b239c0c7f80",
+    "qualification": "M3_HOLD",
+    "reconstruction_passes": 65,
+    "record_bytes": 4194304,
+    "retained_bytes": 201326592,
+    "root_bytes": 1073741824,
+    "survey_enabled": false,
+    "version": 1,
+    "workspace_bytes": 666894336
+  },
+  "scope": "Single fresh bounded configured-target scalar census; sealed v5 upstream output equality",
+  "source_git_tree": "f8c826f2939c3e235da64e94dc374c7a2d856f33",
+  "source_revision": "c20cfc1c158a71fab3be6e53515d1a18cfb0b220",
+  "status": "REGISTERED_BEFORE_WORKLOAD_EXECUTION",
+  "targets": [
+    "//cmd/cluster-agent:cluster-agent",
+    "//cmd/process-agent:process-agent",
+    "//cmd/trace-agent:trace-agent"
+  ],
+  "workload": "datadog_wide_three"
+}

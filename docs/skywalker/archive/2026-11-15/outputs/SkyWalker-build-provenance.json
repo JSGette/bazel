@@ -1,0 +1,50 @@
+{
+  "schema": "skywalker-local-build-provenance-v1",
+  "source_base": "86c127470f4b0ab25a066788d8436e5cde1e9a0d",
+  "source_revision": "16bbe8ef0468f4004713079409f65f8f4dde28cf",
+  "source_tree": "5494a957367f99fbf854bf4f4d0178f561e2593f",
+  "source_clean": true,
+  "build_mirror_verification": {
+    "tracked_entries": 14465,
+    "total_bytes": 243431984,
+    "git_blob_mismatches": [
+      [
+        "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java",
+        "073de8703fb799ae6b3e75e8dba2134da1b83539",
+        "31c2d0c415aa3f33924dfebf5da8bfacb0192796"
+      ]
+    ],
+    "line_ending_only_differences": [
+      "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java"
+    ],
+    "substantive_source_mismatches": []
+  },
+  "source_delta_manifest_sha256": "89ac9474caa2d556ea9c70d27e3e0d87ba17264070412a32d4fe8ecad07905f1",
+  "source_patch": "SkyWalker-16bbe8e.patch",
+  "source_patch_sha256": "0c0785adcca4980d1e8eb27c2cba75a2333e8df4fb57b7c23ce3209d9de96a3a",
+  "platform": "Linux x86_64; executed in Ubuntu under WSL2",
+  "binary_name": "skywalker-16bbe8e-linux-x86_64",
+  "binary_sha256": "24643579fb94c44de622dd1b048938509e2a6e3b10fd3b1fa31e1a00344cdb19",
+  "binary_size_bytes": 181129352,
+  "version_output": "bazel no_version; source identity above is authoritative",
+  "bootstrap_release": "Bazel 9.3.2",
+  "bootstrap_sha256": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+  "jdk": "Zulu Java 25.0.4",
+  "build_script": "build/build_candidate.sh",
+  "build_log": "build/build-final-14.log",
+  "experimental_usage": [
+    "./skywalker-16bbe8e-linux-x86_64",
+    "build",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "--experimental_skywalker_target_window=8",
+    "//your/package:target"
+  ],
+  "limitations": [
+    "The target window bounds active roots only, not native graph bytes.",
+    "SQLite completion store is a tested component, not connected native SkyValue eviction.",
+    "Build command only; declared recursive/explicit main-repository subset.",
+    "No test-command, aspects, lazy PROJECT.scl enforcement or complete Bazel conformance claim.",
+    "No M0 economic qualification or M1-M3 completion claim."
+  ]
+}

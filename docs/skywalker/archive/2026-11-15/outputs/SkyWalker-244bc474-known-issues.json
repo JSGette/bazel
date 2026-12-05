@@ -1,0 +1,14 @@
+{
+  "revision": "244bc474d961dc6ef385b558de3efd9fe92c47e8",
+  "status": "EXPERIMENTAL_PACKAGE_PAGING_REPLAY_FAILED",
+  "finding": "BuildDriverFunction.announceTopLevelConfiguredTargetAnalyzed assumes PackageValue is immediately resident. With package paging enabled from startup, asynchronous hydration may return null and the native announcement path crashes.",
+  "trigger": [
+    "--experimental_skywalker_page_package_values",
+    "--experimental_skywalker_package_payload_target_bytes=0"
+  ],
+  "native_replay": "/mnt/skywalker-20261113/evidence/native-dual-paging-zero-inventory-244bc474-v2",
+  "scope": "Standard eight action-paging replay checks passed. The first combined package/action-zero executable cohort failed; later cohorts did not run. Missing graph inventory is expected after this catastrophic native failure.",
+  "fix_status": "Readiness/restart fix and deterministic regression in progress; no fixed executable is claimed here.",
+  "M0_through_M3_complete": false,
+  "performance_claim": false
+}

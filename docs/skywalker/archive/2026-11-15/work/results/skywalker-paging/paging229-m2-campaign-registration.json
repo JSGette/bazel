@@ -1,0 +1,62 @@
+{
+  "schema": "m2-native-orders-registration-v1",
+  "status": "REGISTERED_NOT_EXECUTED",
+  "snapshot": "paging229",
+  "snapshot_manifest_sha256": "2a837c534d844e27d7e57ca3801ee52b388ce675325572633692fbb781dd79de",
+  "source_sha256": {
+    "src/test/java/com/google/devtools/build/skyframe/InvocationDependencyCampaignTest.java": "13f352dc1a2cf6ffb4734585d91d39e4f0608eb15555f157c3286bc0b1d88754",
+    "src/test/java/com/google/devtools/build/skyframe/BUILD": "defc4bc2255043d3c1015b6d06373fff16b7e0107a4269581b873840d9476fec"
+  },
+  "helpers_sha256": {
+    "run_m2_native_campaign.py": "2707312fc08ebe88b32e29ae61395eb320ac9d8a709582b3af94f552fd7ce538",
+    "run_logged.sh": "83a28e26279fb51752244ba1d091161240a729af07358a67983b23a8f76003ef",
+    "test_paging_ct.sh": "92ac4db05003ac5859587ca3b2a0940400c5b84ee3c8e7c872e5bc94e02aac01"
+  },
+  "argv": [
+    "bash",
+    "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/run_logged.sh",
+    "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/test_paging_ct.sh",
+    "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/results/skywalker-paging/paging229-m2-native-campaign.log",
+    "//src/test/java/com/google/devtools/build/skyframe:InvocationDependencyCampaignTest",
+    "--cache_test_results=no",
+    "--runs_per_test=1",
+    "--flaky_test_attempts=1"
+  ],
+  "environment": {
+    "SKYWALKER_VALIDATION_STATE": "/home/jgett/skywalker-validation-20261114",
+    "SKYWALKER_TEST_TIMEOUT": "900"
+  },
+  "seed_first": 0,
+  "seed_last": 9999,
+  "expected_cases": 10000,
+  "expected_evaluations": 20000,
+  "expected_edgeless_cases": 5000,
+  "expected_rewind_cases": 2500,
+  "expected_receipts_per_seed": 9,
+  "maximum_nodes": 48,
+  "maximum_declared_edges": 96,
+  "maximum_ledger_bytes": 4096,
+  "evaluator_workers": "one or two by fixed seed bit",
+  "ledger_workers": 1,
+  "evaluation_timeout_seconds": 5,
+  "cleanup_timeout_seconds": 5,
+  "campaign_timeout_seconds": 840,
+  "junit_timeout_seconds": 850,
+  "external_timeout_seconds": 900,
+  "attempts": 1,
+  "test_result_cache": false,
+  "local_test_jobs": 1,
+  "build_jobs": 2,
+  "local_cpu": 2,
+  "local_memory_mb": 3072,
+  "build_server_heap_mb": 1536,
+  "resource_scope": "Declared validation resources; not a hard whole-cohort memory limit",
+  "qualification": "M2_HOLD",
+  "performance_claim": false,
+  "limits": [
+    "Gated native reference readiness, not physical disk paging",
+    "Finite evaluator graph/request proof, not Bazel provider closure or whole heap",
+    "No retry, seed-count extension or timeout relaxation"
+  ],
+  "registered_unix_ns": 1794731308000082976
+}

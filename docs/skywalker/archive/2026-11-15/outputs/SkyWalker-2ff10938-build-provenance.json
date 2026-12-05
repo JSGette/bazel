@@ -1,0 +1,83 @@
+{
+  "revision": "2ff10938d46187dcf2d20748272236ad604ac81f",
+  "tree": "58bf0fa83f5922a58e353fceb7868867285528c9",
+  "parent": "7b1a5d775cfb32aa95a3c32fd42d20c967171eee",
+  "snapshot": "paging22",
+  "overlay_chain": [
+    "paging11",
+    "paging12",
+    "paging13",
+    "paging14",
+    "paging15",
+    "paging16",
+    "paging17",
+    "paging18",
+    "paging19",
+    "paging20",
+    "paging21",
+    "paging22"
+  ],
+  "concurrent_worktree_edits_preserved": true,
+  "validation": {
+    "focused_cases": 224,
+    "regression_cases": 2004,
+    "strict_native_executable_checks": 8
+  },
+  "snapshot_manifest_sha256": "d8c16920375b52c1059dae91ed406431f302c35c337c6f337600ec88ae10052f",
+  "binary": "/mnt/skywalker-20261113/binaries/skywalker-2ff10938-linux-x86_64",
+  "binary_sha256": "8a6897c8c646d0d1612857d1163bda01e60ff9f0ee0eaa381836dcc17ed5f8c3",
+  "binary_bytes": 193322329,
+  "build_log": "/mnt/skywalker-20261113/logs/build-paging22.log",
+  "platform": "Linux x86_64 Ubuntu/WSL2",
+  "performance_claim": false,
+  "schema": "skywalker-local-build-provenance-v2",
+  "source_base": "86c127470f4b0ab25a066788d8436e5cde1e9a0d",
+  "source_revision": "2ff10938d46187dcf2d20748272236ad604ac81f",
+  "source_tree": "58bf0fa83f5922a58e353fceb7868867285528c9",
+  "source_scope": "Exact immutable commit; subsequent shared worktree edits excluded",
+  "source_patch": "SkyWalker-2ff10938.patch",
+  "source_patch_sha256": "c89b0d119f8f1365fbf7081fab2d7f908c17220e19a324ac2d0b8a85b184dfe8",
+  "build_mirror_verification": {
+    "tracked_entries": 14485,
+    "total_bytes": 243879367,
+    "git_blob_mismatches": [
+      [
+        "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java",
+        "073de8703fb799ae6b3e75e8dba2134da1b83539",
+        "31c2d0c415aa3f33924dfebf5da8bfacb0192796"
+      ]
+    ],
+    "line_ending_only_differences": [
+      "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java"
+    ],
+    "substantive_source_mismatches": [],
+    "revision": "2ff10938d46187dcf2d20748272236ad604ac81f"
+  },
+  "bootstrap_release": "Bazel 9.3.2",
+  "bootstrap_sha256": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+  "jdk": "Zulu Java 25.0.4",
+  "build_usage": [
+    "./skywalker-2ff10938-linux-x86_64",
+    "build",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:target"
+  ],
+  "test_usage": [
+    "./skywalker-2ff10938-linux-x86_64",
+    "test",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:explicit_test"
+  ],
+  "limitations": [
+    "Experimental Linux x86_64 subset; M0-M3 gates remain incomplete.",
+    "Native graph metadata and frontend owners are not bounded by the target window.",
+    "Action paging is opt-in and uses a soft encoded-payload target, not a Java heap bound.",
+    "Package/configured-target eviction probes are test-only; no automatic production pager.",
+    "Test mode requires explicit positive main-repository test labels; suites, recursive selection, selection filters and exclusive tests are rejected.",
+    "No aspects, coverage, PROJECT.scl enforcement, complete Bazel compatibility or performance claim.",
+    "SQLite action payload handles are session-scoped; restart reuse is the native action cache.",
+    "Disk-backed graph prototype is later uncommitted work and is excluded from this binary."
+  ]
+}

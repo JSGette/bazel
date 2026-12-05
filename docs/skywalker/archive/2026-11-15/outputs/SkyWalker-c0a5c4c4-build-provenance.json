@@ -1,0 +1,91 @@
+{
+  "revision": "c0a5c4c48e95349e6c477799171d20549b38876f",
+  "tree": "4a222900f1ca66c85e3169eb6a4b677b383211b4",
+  "parent": "68209348951f6ec1d915d35bcb7b5d81f3002843",
+  "snapshot": "paging36",
+  "overlay_chain": [
+    "paging29",
+    "paging30",
+    "paging31",
+    "paging32",
+    "paging33",
+    "paging34",
+    "paging35",
+    "paging36"
+  ],
+  "concurrent_worktree_edits_preserved": true,
+  "validation": {
+    "paging36-full-focused": {
+      "cases": 305,
+      "summary_sha256": "511bed4824755807f41437c5d7b713b80106b3fb6e130698e03394b359ee135d"
+    },
+    "paging36-regression": {
+      "cases": 2034,
+      "summary_sha256": "8739cb4413968a643ada4a467e7a9c94434bcf6221d78bd11cdb33587120c443"
+    }
+  },
+  "snapshot_manifest_sha256": "5e1484a88bfedac16f948c125c955a8b61d5cd4f0b10eb71eeadb3618011643b",
+  "binary": "/mnt/skywalker-20261113/binaries/skywalker-c0a5c4c4-linux-x86_64",
+  "binary_sha256": "c10e7beecc430e0a52e6f7937a83249d3c25a7363f0621c74a9e9a671f7ba5ef",
+  "binary_bytes": 193333454,
+  "build_log": "/mnt/skywalker-20261113/logs/build-paging36.log",
+  "platform": "Linux x86_64 Ubuntu/WSL2",
+  "performance_claim": false,
+  "schema": "skywalker-local-build-provenance-v3",
+  "source_base": "86c127470f4b0ab25a066788d8436e5cde1e9a0d",
+  "source_revision": "c0a5c4c48e95349e6c477799171d20549b38876f",
+  "source_tree": "4a222900f1ca66c85e3169eb6a4b677b383211b4",
+  "source_scope": "Exact immutable commit; concurrent shared worktree edits excluded",
+  "source_patch": "SkyWalker-c0a5c4c4.patch",
+  "source_patch_sha256": "f43c48e6d470bc4b8c596bc63ab59b86d97e3c9799655a91f231642588894172",
+  "build_mirror_verification": {
+    "tracked_entries": 14496,
+    "total_bytes": 244133230,
+    "git_blob_mismatches": [
+      [
+        "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java",
+        "073de8703fb799ae6b3e75e8dba2134da1b83539",
+        "31c2d0c415aa3f33924dfebf5da8bfacb0192796"
+      ]
+    ],
+    "line_ending_only_differences": [
+      "src/test/java/com/google/devtools/build/lib/buildtool/SkyWalkerBuildIntegrationTest.java"
+    ],
+    "substantive_source_mismatches": [],
+    "revision": "c0a5c4c48e95349e6c477799171d20549b38876f"
+  },
+  "bootstrap_release": "Bazel 9.3.2",
+  "bootstrap_sha256": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+  "jdk": "Zulu Java 25.0.4",
+  "strict_native_executable_checks": 8,
+  "native_restore_progress_guard": "NO_PATHOLOGICAL_CHURN_OBSERVED",
+  "build_usage": [
+    "./skywalker-c0a5c4c4-linux-x86_64",
+    "build",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:target"
+  ],
+  "test_usage": [
+    "./skywalker-c0a5c4c4-linux-x86_64",
+    "test",
+    "--noenforce_project_configs",
+    "--experimental_skywalker",
+    "//your/package:explicit_test"
+  ],
+  "paging_flags": [
+    "--experimental_skywalker_page_action_values",
+    "--experimental_skywalker_action_payload_target_bytes=0"
+  ],
+  "limitations": [
+    "Experimental Linux x86_64 subset; M0-M3 gates remain incomplete.",
+    "Native graph metadata and frontend owners are not bounded by the target window.",
+    "Supported local ordinary-file/tree action paging uses a soft encoded-payload target, not a heap bound.",
+    "Native package codec and experimental disk graph are component work; production factories do not select them.",
+    "Package/configured-target eviction remains test-only; no automatic production pager.",
+    "Package decoder requires checksum-verified same-runtime generated pages; arbitrary untrusted decoding is unsupported.",
+    "Test mode requires explicit positive main-repository tests; suites, recursive selection, selection filters and exclusive tests are rejected.",
+    "No aspects, coverage, PROJECT.scl enforcement, complete Bazel compatibility or performance claim.",
+    "SQLite action payload handles are session-scoped; restart reuse is the native action cache."
+  ]
+}
