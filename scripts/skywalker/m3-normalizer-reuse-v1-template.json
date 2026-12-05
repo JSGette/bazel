@@ -1,0 +1,50 @@
+{
+  "schema": "skywalker-normalizer-reuse-v1",
+  "status": "PREPARED_NOT_EXECUTED",
+  "namespace": "/home/jgett/skywalker-m3-normalizer-reuse-20261115/REGISTER_VALIDATION_REVISION-v1",
+  "candidate": {
+    "revision": "REGISTER_FULL_COMMITTED_REVISION",
+    "binary": "/home/jgett/skywalker-binaries-20261114/REGISTER_VALIDATION_BINARY",
+    "binary_sha256": "REGISTER_SHA256",
+    "provenance": {"path": "REGISTER_IMMUTABLE_BINARY_PROOF", "sha256": "REGISTER_SHA256"}
+  },
+  "seed_bundle": {
+    "path": "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/results/skywalker-m3-normalizer-warm/f862b1ba-v1/frozen",
+    "sha256": "5b8cd56c3ef5b3bc0f08d8d21122fc1017d9e43d889f01763cca556d9646c23c"
+  },
+  "runtime_files": {
+    "benchmark.py": "REGISTER_SHA256",
+    "m3_normalizer.py": "REGISTER_SHA256",
+    "m3_normalizer_warm.py": "REGISTER_SHA256",
+    "workload_commands.py": "REGISTER_SHA256",
+    "workload_cache.py": "REGISTER_SHA256",
+    "m3_normalizer_reuse.py": "REGISTER_SHA256",
+    "test_m3_normalizer_reuse.py": "REGISTER_SHA256",
+    "m3-normalizer-reuse-v1-template.json": "REGISTER_SHA256"
+  },
+  "cases": [
+    "resident_noop-upstream-minimal", "resident_noop-upstream-toplevel",
+    "resident_noop-candidate-minimal", "resident_noop-candidate-toplevel",
+    "resident_noop-candidate_action_paging_zero-minimal", "resident_noop-candidate_action_paging_zero-toplevel",
+    "restart_reuse-upstream-minimal", "restart_reuse-upstream-toplevel",
+    "restart_reuse-candidate-minimal", "restart_reuse-candidate-toplevel",
+    "restart_reuse-candidate_action_paging_zero-minimal", "restart_reuse-candidate_action_paging_zero-toplevel"
+  ],
+  "timeouts": {"build_seconds": 900, "shutdown_seconds": 60, "behavior_seconds": 30},
+  "protocol": {
+    "reset": "Fresh independent case roots; immutable proven disk-cache byte copy, fresh repo caches, output base and daemon. No reset between preparation and measured command.",
+    "resident_noop": "Preparation then identical build options/target/output mode in the same PID/start_ticks/PID namespace and BEP daemon UUID; different invocation UUID, build counter1 then2.",
+    "restart_reuse": "Preparation then successful owned shutdown, exact old process gone, retained cache/output directory identities; next build has a different process identity and daemon UUID, build counter1.",
+    "preparation_oracle": "All16 frozen seeded spawn identities and exact output fingerprints are successful disk-cache hits; full normalizer BEP/digest/materialization oracle.",
+    "resident_oracle": "Zero spawn records and zero GoLink/GoCompilePkg executions; only at most one unconditional BazelWorkspaceStatusAction in logical action metrics.",
+    "restart_oracle": "Zero uncached spawns; only a duplicate-free subset of the16 exact seeded disk-cache identities/output fingerprints. Internal/logical action counts cannot exceed the proven seed.",
+    "outputs": "Minimal lstat absence is sealed after preparation and measured reuse before executable reads. Toplevel requires exact regular bytes. Final minimal retrieval is a separately charged same-daemon toplevel invocation with zero spawns; exact behavior/JSON bytes afterward.",
+    "accounting": "Seed creation proof, copy/verification, startup-inclusive client intervals, evidence capture, retrieval, behavior and shutdown are separate cost records within an inclusive lifecycle. No exclusive durable-publication endpoint exists; background publication may overlap spans.",
+    "resources": "Unchanged pinned normalizer flags: one job/CPU,1024MiB scheduling memory,512MiB JVM, one worker, GOMAXPROCS1. No hard cgroup or whole-heap claim. Require25GiB plus seed-copy bytes free.",
+    "selection": "Exact existing normalizer label only. Recursive/exclusion, edits, newcomer and wider workload cells remain unrun.",
+    "claims": "Capability only. Reusing action-cache/output state after a new daemon is not semantic graph persistence. Fresh independent registrations/runs are required; existing warm results are seed provenance only."
+  },
+  "unqualified": ["durable-publication-only endpoint", "semantic graph persistence", "whole-closure identity coverage", "performance", "M3 completion"],
+  "qualification": "M3_HOLD",
+  "performance_claim": false
+}

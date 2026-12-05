@@ -1,0 +1,52 @@
+{
+  "schema": "skywalker-normalizer-newcomer-v1",
+  "status": "PREPARED_NOT_EXECUTED",
+  "namespace": "/home/jgett/skywalker-m3-normalizer-newcomer-20261115/REGISTER_VALIDATION_REVISION-v1",
+  "candidate": {
+    "revision": "REGISTER_FULL_COMMITTED_REVISION",
+    "binary": "/home/jgett/skywalker-binaries-20261114/REGISTER_VALIDATION_BINARY",
+    "binary_sha256": "REGISTER_SHA256",
+    "provenance": {"path": "REGISTER_IMMUTABLE_BINARY_PROOF", "sha256": "REGISTER_SHA256"}
+  },
+  "seed_bundle": {
+    "path": "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/results/skywalker-m3-normalizer-warm/f862b1ba-v1/frozen",
+    "sha256": "5b8cd56c3ef5b3bc0f08d8d21122fc1017d9e43d889f01763cca556d9646c23c"
+  },
+  "reuse_bundle": {
+    "path": "/mnt/c/Users/jgett/Documents/Codex/2026-11-13/rea/work/results/skywalker-m3-normalizer-reuse/d7265b43-v1/frozen",
+    "sha256": "bb105c6cbd14ee8a552d1cdc95d914a147108afe1904038cc987c8065e86cf57"
+  },
+  "runtime_files": {
+    "benchmark.py": "REGISTER_SHA256",
+    "m3_normalizer.py": "REGISTER_SHA256",
+    "m3_normalizer_warm.py": "REGISTER_SHA256",
+    "workload_commands.py": "REGISTER_SHA256",
+    "workload_cache.py": "REGISTER_SHA256",
+    "m3_normalizer_reuse.py": "REGISTER_SHA256",
+    "test_m3_normalizer_reuse.py": "REGISTER_SHA256",
+    "m3-normalizer-reuse-v1-template.json": "REGISTER_SHA256",
+    "m3_normalizer_newcomer.py": "REGISTER_SHA256",
+    "test_m3_normalizer_newcomer.py": "REGISTER_SHA256",
+    "m3-normalizer-newcomer-v1-template.json": "REGISTER_SHA256"
+  },
+  "cases": [
+    "upstream-minimal", "upstream-toplevel", "candidate-minimal", "candidate-toplevel",
+    "candidate_action_paging_zero-minimal", "candidate_action_paging_zero-toplevel"
+  ],
+  "timeouts": {"build_seconds": 900, "shutdown_seconds": 60, "behavior_seconds": 30},
+  "protocol": {
+    "reset": "Fresh independent case roots. Copy the verified immutable seed once into case/shared-disk-cache; donor and newcomer have distinct fresh output/user/tmp/repository-cache roots and both use that exact shared disk-cache directory.",
+    "donor": "One preparation build in the requested output mode. Require all16 exact seeded disk-cache spawn identities/output fingerprints and full BEP/materialization oracle; then successful owned shutdown and exact old process gone. No donor behavior or minimal retrieval invocation.",
+    "attachment": "Bind the shared cache identity before donor launch, require it unchanged after donor shutdown, then seal its complete streaming file inventory. Newcomer role is absent until setup; directly before first invocation require absent output/user/private-cache roots, empty owned staging/evidence directories, no existing daemon or other Bazel process, and a process-start lower bound. No newcomer preparation build, donor-output copy or per-newcomer action-cache copy.",
+    "newcomer_oracle": "First newcomer invocation has a new PID/start_ticks/PID namespace tuple and BEP daemon/invocation UUID, numBuilds1. All16 successful spawn identities and output fingerprints equal the proven donor and seed; every spawn is an exact disk cache hit, none uncached. Logical action metrics cannot exceed the seed. Shared cache identity and full contents remain equal to the sealed donor cache.",
+    "outputs": "Minimal OS lstat absence is sealed before any executable read for both donor and newcomer. Toplevel requires exact regular bytes. Minimal final retrieval is a separately charged same-newcomer-daemon toplevel invocation with numBuilds2 and zero spawn records; exact behavior and JSON bytes follow only then. This covers the top-level executable, not all-closure or transient unnecessary output bytes.",
+    "resources": "Unchanged normalizer flags: one job/CPU,1024MiB scheduling memory,512MiB JVM, one worker, GOMAXPROCS1. Require25GiB plus seed-copy capacity free. No hard cgroup/whole-heap claim. Donor is stopped before newcomer starts; no overlapping native producer claim.",
+    "accounting": "Seed creation provenance, verification/copy, donor startup-inclusive native interval, shutdown, inventory sealing/attachment, first newcomer build, evidence/oracles, late retrieval, behavior and final retirement are separate spans inside an inclusive lifecycle. Background publication may overlap spans; no exclusive durable-publication endpoint or complete CPU/heap attribution is inferred.",
+    "provenance": "Candidate is a separately pinned validation executable. All8 runtime helpers match the immutable reuse-v1 bundle byte for byte; new runner/test/template are separately frozen. Source snapshot, seed, registration, helpers and binaries are reverified; only owned exact shutdown argv may run after failure.",
+    "selection": "Exact existing normalizer label only. Source/shared-dependency edits, recursive/exclusion parity, larger closure and concurrent active producer sharing remain unrun.",
+    "claims": "Standalone completed action-cache attachment capability only. No semantic graph persistence, performance advantage, executable promotion or M3 completion follows. Frozen prior reuse/warm evidence is provenance, never a result for this cohort."
+  },
+  "unqualified": ["durable-publication-only endpoint", "semantic graph persistence", "live producer sharing", "whole-closure identity coverage", "performance", "M3 completion"],
+  "qualification": "M3_HOLD",
+  "performance_claim": false
+}

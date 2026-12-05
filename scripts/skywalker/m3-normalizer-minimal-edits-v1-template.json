@@ -1,0 +1,51 @@
+{
+  "schema": "skywalker-normalizer-minimal-edits-v1",
+  "status": "PREPARED_NOT_EXECUTED",
+  "cases": [
+    "local-upstream",
+    "local-candidate",
+    "local-candidate_action_paging_zero",
+    "shared-upstream",
+    "shared-candidate",
+    "shared-candidate_action_paging_zero"
+  ],
+  "targets": [
+    "//pkg/networkdevice/profile/profiledefinition/normalize_cmd:normalize_cmd",
+    "//pkg/networkdevice/profile/profiledefinition/schema_cmd:schema_cmd"
+  ],
+  "phases": [
+    "baseline-minimal",
+    "baseline-toplevel-retrieval",
+    "edited-minimal",
+    "edited-noop-minimal"
+  ],
+  "timeouts": {
+    "build_seconds": 900,
+    "shutdown_seconds": 60,
+    "behavior_seconds": 30
+  },
+  "qualification": "M3_HOLD",
+  "performance_claim": false,
+  "unqualified": [
+    "performance",
+    "whole-closure unnecessary output bytes",
+    "remote execution output policy",
+    "durable publication endpoint",
+    "whole-closure identity",
+    "transitive native heap",
+    "M3 completion"
+  ],
+  "protocol": {
+    "source": "A fresh non-hardlinked byte copy of the pinned readonly source per cell, same cwd for every build; only the exact registered file bytes change, modes and membership remain fixed. Original source is never modified.",
+    "cache": "Independent byte clone of the immutable normalizer baseline seed for every cell; no upstream mutant cache or candidate result enters another cell. The enlarged two-target baseline is observed anew, never assumed wholly cached.",
+    "sequence": "Baseline minimal two-target build; separately charged same-daemon toplevel retrieval and behavior; exact source edit; edited minimal build; edited minimal no-op; mandatory owned shutdown. PID/start/namespace and daemon UUID stay fixed, invocation UUIDs differ, and counters are 1,2,3,4. No other invocation or preparation is allowed.",
+    "oracle": "Seal both upstream four-phase differentials before candidates. OS lstat both exact selected paths before and after every invocation, before reading either executable. The seed normalizer must be a disk-cache hit and absent at baseline minimal; any other cached baseline output must also be absent, whereas local link products must exist. Retrieval executes no spawn or action except optional workspace status, materializes both outputs, and preserves baseline digests. Only then run behavior. Edited local products must exist; unchanged/no-op files must be preexisting and stable. Require full registered JSON transformations, exact binary changes, native producers and unchanged source/cache/daemon identities.",
+    "scope": "Six minimal edit capability cells only. Classify two selected executable paths as cached-absent, local production, explicit retrieval, or preexisting. Logical and filesystem-allocated bytes are separate observations, not heap or unique device costs. Transient and other output writes, full-closure unnecessary bytes, remote execution policy, performance and M3 completion remain unqualified. All preparation, four invocations, retrieval, probes and shutdown remain charged."
+  },
+  "modes": {
+    "baseline-minimal": "minimal",
+    "baseline-toplevel-retrieval": "toplevel",
+    "edited-minimal": "minimal",
+    "edited-noop-minimal": "minimal"
+  }
+}

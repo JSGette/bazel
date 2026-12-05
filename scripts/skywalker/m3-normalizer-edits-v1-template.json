@@ -1,0 +1,19 @@
+{
+  "schema": "skywalker-normalizer-edits-v1",
+  "status": "PREPARED_NOT_EXECUTED",
+  "cases": ["local-upstream", "local-candidate", "local-candidate_action_paging_zero", "shared-upstream", "shared-candidate", "shared-candidate_action_paging_zero"],
+  "targets": ["//pkg/networkdevice/profile/profiledefinition/normalize_cmd:normalize_cmd", "//pkg/networkdevice/profile/profiledefinition/schema_cmd:schema_cmd"],
+  "phases": ["baseline", "edited", "edited-noop"],
+  "mode": "toplevel",
+  "timeouts": {"build_seconds": 900, "shutdown_seconds": 60, "behavior_seconds": 30},
+  "qualification": "M3_HOLD",
+  "performance_claim": false,
+  "unqualified": ["performance", "minimal output mode", "durable publication endpoint", "whole-closure identity", "transitive native heap", "M3 completion"],
+  "protocol": {
+    "source": "A fresh non-hardlinked byte copy of the pinned readonly source per cell, same cwd for every build; only the exact registered file bytes change, modes and membership remain fixed. Original source is never modified.",
+    "cache": "Independent byte clone of the immutable normalizer baseline seed for every cell; no upstream mutant cache or candidate result enters another cell. The enlarged two-target baseline is observed anew, never assumed wholly cached.",
+    "sequence": "Baseline two-target build, exact semantic source edit, measured same-daemon two-target build, identical mutant no-op, mandatory owned shutdown. PID/start/namespace and daemon UUID stay fixed; invocation UUIDs differ and build counters are 1,2,3.",
+    "oracle": "Strict full normalized JSON and generated schema transformations, exact changed/unchanged executable hashes, reachable BEP default outputs and normalized native action fingerprints. Seal both complete upstream differentials before any candidate cell.",
+    "scope": "Six toplevel capability cells only. No minimal-mode absence, whole-closure reclamation, performance, durable-publication-only endpoint or M3 completion claim. All lifecycle preparation/probe/shutdown costs retained."
+  }
+}
