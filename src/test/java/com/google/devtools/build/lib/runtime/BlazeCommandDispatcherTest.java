@@ -53,6 +53,8 @@ import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.ExitCode;
 import com.google.devtools.build.lib.util.io.OutErr;
 import com.google.devtools.build.lib.util.io.RecordingOutErr;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
@@ -869,6 +871,71 @@ public final class BlazeCommandDispatcherTest {
     assertThat(result.getDetailedExitCode()).isEqualTo(optionsParseFailure);
     assertThat(outErr.errAsLatin1())
         .contains("Config value 'UNDEFINED_CONFIG_VALUE' is not defined in any .rc file");
+  }
+
+  @Test
+  public void testNonProfilingCommandDoesNotClobberInheritedRcProfile() throws Exception {
+    Path buildProfile = scratch.file("build.profile.json", "original build profile");
+    runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+
+    BlazeCommandResult result =
+        dispatch.exec(
+            ImmutableList.of(
+                "wiz",
+                "--rc_source=/home/jrluser/.blazerc",
+                "--default_override=0:foo=--profile=" + buildProfile.getPathString()),
+            "test",
+            outErr);
+
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
+        .isEqualTo("original build profile\n");
+  }
+
+  @Test
+  public void testNonProfilingCommandDoesNotClobberConfigExpandedProfile() throws Exception {
+    Path buildProfile = scratch.file("build.profile.json", "original build profile");
+    runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+
+    BlazeCommandResult result =
+        dispatch.exec(
+            ImmutableList.of(
+                "wiz",
+                "--rc_source=/home/jrluser/.blazerc",
+                "--default_override=0:foo:ci=--profile=" + buildProfile.getPathString(),
+                "--config=ci"),
+            "test",
+            outErr);
+
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
+        .isEqualTo("original build profile\n");
+  }
+
+  @Test
+  public void testNonProfilingCommandWritesExplicitCommandLineProfile() throws Exception {
+    Path buildProfile = scratch.file("build.profile.json", "original build profile");
+    Path infoProfile = scratch.resolve("info.profile.json");
+    runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+
+    BlazeCommandResult result =
+        dispatch.exec(
+            ImmutableList.of(
+                "wiz",
+                "--rc_source=/home/jrluser/.blazerc",
+                "--default_override=0:foo=--profile=" + buildProfile.getPathString(),
+                "--profile=" + infoProfile.getPathString()),
+            "test",
+            outErr);
+
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
+        .isEqualTo("original build profile\n");
+    assertThat(infoProfile.exists()).isTrue();
+    assertThat(FileSystemUtils.readContent(infoProfile, US_ASCII)).contains("traceEvents");
   }
 
   @Command(

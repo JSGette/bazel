@@ -103,4 +103,33 @@ function test_no_negative_timestamps() {
   ! grep -q '"ts":-' /tmp/profile.log || fail "Found negative timestamps in profile"
 }
 
+function test_info_does_not_clobber_build_profile() {
+  local -r pkg=${FUNCNAME[0]}
+  mkdir "$pkg" || fail "mkdir $pkg"
+  echo 'filegroup(name = "foo")' > "$pkg/BUILD"
+
+  local -r rcfile="$TEST_TMPDIR/profile.bazelrc"
+  local -r build_profile="$TEST_TMPDIR/build.profile.json"
+  local -r build_profile_copy="$TEST_TMPDIR/build.profile.json.copy"
+  local -r info_profile="$TEST_TMPDIR/info.profile.json"
+  echo "build --profile=$build_profile" > "$rcfile"
+
+  bazel --bazelrc="$rcfile" build "//$pkg:foo" &> "$TEST_log" \
+    || fail "Expected build to succeed."
+  [[ -s "$build_profile" ]] || fail "Expected build profile to be written."
+  cp "$build_profile" "$build_profile_copy" || fail "cp build profile"
+
+  bazel --bazelrc="$rcfile" info output_path &> "$TEST_log" \
+    || fail "Expected info to succeed."
+  cmp "$build_profile" "$build_profile_copy" \
+    || fail "bazel info clobbered build --profile from .bazelrc."
+
+  bazel --bazelrc="$rcfile" info --profile="$info_profile" output_path &> "$TEST_log" \
+    || fail "Expected info --profile to succeed."
+  cmp "$build_profile" "$build_profile_copy" \
+    || fail "Explicit bazel info --profile clobbered build --profile."
+  grep -q '"traceEvents"' "$info_profile" \
+    || fail "Expected explicit bazel info --profile to write a profile."
+}
+
 run_suite "Integration tests for profiler data."
