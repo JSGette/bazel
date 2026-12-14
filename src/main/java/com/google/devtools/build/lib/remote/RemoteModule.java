@@ -554,12 +554,13 @@ public final class RemoteModule extends BlazeModule {
             ? ImmutableList.copyOf(remoteOptions.getRemoteDownloadRegex())
             : ImmutableList.of();
 
+    boolean isLoadingCommand = env.getCommand().buildPhase().loads();
     remoteOutputChecker =
         new RemoteOutputChecker(
             env.getCommandName(),
             remoteOptions.getRemoteOutputsMode(),
             downloadRegexes,
-            lastRemoteOutputChecker);
+            isLoadingCommand ? lastRemoteOutputChecker : null);
     remoteOutputChecker.maybeInvalidateSkyframeValues(env.getSkyframeExecutor().getEvaluator());
 
     env.getEventBus().register(this);
@@ -572,7 +573,9 @@ public final class RemoteModule extends BlazeModule {
 
     Path logDir =
         env.getOutputBase().getRelative(env.getRuntime().getProductName() + "-remote-logs");
-    cleanAndCreateRemoteLogsDir(logDir);
+    if (isLoadingCommand) {
+      cleanAndCreateRemoteLogsDir(logDir);
+    }
 
     BuildRequestOptions buildRequestOptions =
         env.getOptions().getOptions(BuildRequestOptions.class);
@@ -709,7 +712,7 @@ public final class RemoteModule extends BlazeModule {
     }
 
     ClientInterceptor loggingInterceptor = null;
-    if (remoteOptions.getRemoteGrpcLog() != null) {
+    if (isLoadingCommand && remoteOptions.getRemoteGrpcLog() != null) {
       try {
         rpcLogFile =
             openRpcLogFile(
@@ -1111,11 +1114,13 @@ public final class RemoteModule extends BlazeModule {
                   rpcLogFileRef));
     }
 
-    if (remoteOutputChecker != null) {
-      remoteOutputChecker.clearPreviousCommand();
+    if (Preconditions.checkNotNull(env).getCommand().buildPhase().loads()) {
+      if (remoteOutputChecker != null) {
+        remoteOutputChecker.clearPreviousCommand();
+      }
+      lastRemoteOutputChecker = remoteOutputChecker;
+      lastBuildId = env.getCommandId().toString();
     }
-    lastRemoteOutputChecker = remoteOutputChecker;
-    lastBuildId = Preconditions.checkNotNull(env).getCommandId().toString();
 
     buildEventArtifactUploaderFactoryDelegate.reset();
     repositoryRemoteHelpersFactoryDelegate.reset();

@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.extensions.proto.ProtoTruth.assertThat;
 import static com.google.devtools.build.lib.util.io.CommandExtensionReporter.NO_OP_COMMAND_EXTENSION_REPORTER;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -56,6 +57,7 @@ import com.google.devtools.build.lib.remote.disk.DiskCacheGarbageCollector.Colle
 import com.google.devtools.build.lib.remote.disk.DiskCacheGarbageCollectorIdleTask;
 import com.google.devtools.build.lib.remote.downloader.GrpcRemoteDownloader;
 import com.google.devtools.build.lib.remote.options.RemoteOptions;
+import com.google.devtools.build.lib.runtime.BlazeCommand;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BlazeServerStartupOptions;
@@ -68,6 +70,8 @@ import com.google.devtools.build.lib.runtime.CommandLinePathFactory;
 import com.google.devtools.build.lib.runtime.CommonCommandOptions;
 import com.google.devtools.build.lib.runtime.ConfigFlagDefinitions;
 import com.google.devtools.build.lib.runtime.commands.BuildCommand;
+import com.google.devtools.build.lib.runtime.commands.CleanCommand;
+import com.google.devtools.build.lib.runtime.commands.InfoCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestConstants;
@@ -75,6 +79,7 @@ import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
@@ -190,7 +195,10 @@ public final class RemoteModuleTest {
   }
 
   private static CommandEnvironment initCommand(
-      BlazeWorkspace workspace, RemoteOptions remoteOptions) throws AbruptExitException {
+      BlazeWorkspace workspace,
+      RemoteOptions remoteOptions,
+      Class<? extends BlazeCommand> commandClass)
+      throws AbruptExitException {
     CoreOptions coreOptions = Options.getDefaults(CoreOptions.class);
     CommonCommandOptions commonCommandOptions = Options.getDefaults(CommonCommandOptions.class);
     PackageOptions packageOptions = Options.getDefaults(PackageOptions.class);
@@ -210,7 +218,7 @@ public final class RemoteModuleTest {
     when(options.getOptions(ExecutionOptions.class)).thenReturn(executionOptions);
     when(options.getOptions(TestOptions.class)).thenReturn(testOptions);
 
-    Command command = BuildCommand.class.getAnnotation(Command.class);
+    Command command = commandClass.getAnnotation(Command.class);
     return workspace.initCommand(
         command,
         options,
@@ -279,7 +287,11 @@ public final class RemoteModuleTest {
     remoteModule.setChannelFactory(
         (target, proxy, options, interceptors, serviceConfig) -> {
           serviceConfigsByTarget.put(target, serviceConfig);
-          ManagedChannel channel = InProcessChannelBuilder.forName(target).directExecutor().build();
+          ManagedChannel channel =
+              InProcessChannelBuilder.forName(target)
+                  .directExecutor()
+                  .intercept(interceptors)
+                  .build();
           createdChannels.add(channel);
           return channel;
         });
@@ -753,7 +765,14 @@ public final class RemoteModuleTest {
 
   @CanIgnoreReturnValue
   private CommandEnvironment beforeCommand(BlazeWorkspace workspace) throws AbruptExitException {
-    CommandEnvironment env = initCommand(workspace, remoteOptions);
+    return beforeCommand(workspace, BuildCommand.class);
+  }
+
+  @CanIgnoreReturnValue
+  private CommandEnvironment beforeCommand(
+      BlazeWorkspace workspace, Class<? extends BlazeCommand> commandClass)
+      throws AbruptExitException {
+    CommandEnvironment env = initCommand(workspace, remoteOptions, commandClass);
     env.getRuntime().getBlazeModule(BlockWaitingModule.class).beforeCommand(env);
     remoteModule.beforeCommand(env);
     env.throwPendingException();
@@ -966,6 +985,91 @@ public final class RemoteModuleTest {
     }
     if (remoteOptions.getCircuitBreakerStrategy() == null) {
       assertThat(circuitBreaker).isEqualTo(Retrier.ALLOW_ALL_CALLS);
+    }
+  }
+
+  @Test
+  public void infoCommand_preservesRemoteLogsAndPreviousOutputChecker() throws Exception {
+    Server cacheServer = createFakeServer(CACHE_SERVER_NAME, new CapabilitiesImpl(CACHE_ONLY_CAPS));
+    cacheServer.start();
+
+    try {
+      BlazeWorkspace workspace = createTestWorkspace(remoteModule, scratch -> {});
+      remoteOptions =
+          parseRemoteOptions(
+              "--remote_cache=" + CACHE_SERVER_NAME,
+              "--remote_grpc_log=grpc.log",
+              "--remote_download_outputs=toplevel");
+
+      var buildEnv = beforeCommand(workspace, BuildCommand.class);
+      var firstChecker = remoteModule.getRemoteOutputChecker();
+      assertThat(
+              remoteModule
+                  .getActionContextProvider()
+                  .getCombinedCache()
+                  .getRemoteCacheCapabilities())
+          .isEqualTo(CACHE_ONLY_CAPS.getCacheCapabilities());
+      Path remoteLogFile =
+          buildEnv.getOutputBase().getRelative("bazel-remote-logs").getRelative("action.log");
+      FileSystemUtils.writeContentAsLatin1(remoteLogFile, "build remote log");
+      afterCommand(buildEnv);
+
+      Path grpcLog = buildEnv.getWorkingDirectory().getRelative("grpc.log");
+      byte[] buildGrpcLogBytes = FileSystemUtils.readContent(grpcLog);
+      assertThat(buildGrpcLogBytes).isNotEmpty();
+
+      var infoEnv = beforeCommand(workspace, InfoCommand.class);
+      assertThat(remoteModule.getRepositoryRemoteHelpersFactoryDelegate().createRepoContentsCache())
+          .isNotNull();
+      afterCommand(infoEnv);
+
+      assertThat(FileSystemUtils.readContent(grpcLog)).isEqualTo(buildGrpcLogBytes);
+      assertThat(FileSystemUtils.readContent(remoteLogFile, ISO_8859_1))
+          .isEqualTo("build remote log");
+
+      var nextBuildEnv = beforeCommand(workspace, BuildCommand.class);
+      assertThat(remoteModule.getRemoteOutputChecker().getLastRemoteOutputChecker())
+          .isSameInstanceAs(firstChecker);
+      afterCommand(nextBuildEnv);
+    } finally {
+      cacheServer.shutdownNow();
+      cacheServer.awaitTermination();
+    }
+  }
+
+  @Test
+  public void cleanCommand_withRemoteOutputService_preservesRemoteLogs() throws Exception {
+    Server cacheServer = createFakeServer(CACHE_SERVER_NAME, new CapabilitiesImpl(CACHE_ONLY_CAPS));
+    cacheServer.start();
+    Server outputServiceServer = createFakeServer(OUTPUT_SERVICE_SERVER_NAME);
+    outputServiceServer.start();
+
+    try {
+      BlazeWorkspace workspace = createTestWorkspace(remoteModule, scratch -> {});
+      Path grpcLog = workspace.getDirectories().getWorkspace().getRelative("grpc.log");
+      FileSystemUtils.writeContentAsLatin1(grpcLog, "existing grpc log");
+      Path remoteLogFile =
+          workspace.getOutputBase().getRelative("bazel-remote-logs").getRelative("action.log");
+      remoteLogFile.getParentDirectory().createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(remoteLogFile, "existing remote log");
+      remoteOptions =
+          parseRemoteOptions(
+              "--remote_cache=" + CACHE_SERVER_NAME,
+              "--remote_grpc_log=grpc.log",
+              "--experimental_remote_output_service=" + OUTPUT_SERVICE_SERVER_NAME);
+
+      var cleanEnv = beforeCommand(workspace, CleanCommand.class);
+      assertThat(remoteModule.getOutputService()).isInstanceOf(BazelOutputService.class);
+      afterCommand(cleanEnv);
+
+      assertThat(FileSystemUtils.readContent(grpcLog, ISO_8859_1)).isEqualTo("existing grpc log");
+      assertThat(FileSystemUtils.readContent(remoteLogFile, ISO_8859_1))
+          .isEqualTo("existing remote log");
+    } finally {
+      outputServiceServer.shutdownNow();
+      outputServiceServer.awaitTermination();
+      cacheServer.shutdownNow();
+      cacheServer.awaitTermination();
     }
   }
 
