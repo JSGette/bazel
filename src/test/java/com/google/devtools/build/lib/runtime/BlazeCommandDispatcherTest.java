@@ -874,12 +874,14 @@ public final class BlazeCommandDispatcherTest {
   }
 
   @Test
-  public void testNonProfilingCommandDoesNotClobberInheritedRcProfile() throws Exception {
+  public void testNonProfilingCommandIgnoresInheritedProfileUnlessExplicitOnCommandLine()
+      throws Exception {
     Path buildProfile = scratch.file("build.profile.json", "original build profile");
+    Path infoProfile = scratch.resolve("info.profile.json");
     runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
     BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
 
-    BlazeCommandResult result =
+    BlazeCommandResult rcResult =
         dispatch.exec(
             ImmutableList.of(
                 "wiz",
@@ -887,19 +889,11 @@ public final class BlazeCommandDispatcherTest {
                 "--default_override=0:foo=--profile=" + buildProfile.getPathString()),
             "test",
             outErr);
-
-    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(rcResult.getExitCode()).isEqualTo(ExitCode.SUCCESS);
     assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
         .isEqualTo("original build profile\n");
-  }
 
-  @Test
-  public void testNonProfilingCommandDoesNotClobberConfigExpandedProfile() throws Exception {
-    Path buildProfile = scratch.file("build.profile.json", "original build profile");
-    runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
-    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
-
-    BlazeCommandResult result =
+    BlazeCommandResult configResult =
         dispatch.exec(
             ImmutableList.of(
                 "wiz",
@@ -908,20 +902,11 @@ public final class BlazeCommandDispatcherTest {
                 "--config=ci"),
             "test",
             outErr);
-
-    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(configResult.getExitCode()).isEqualTo(ExitCode.SUCCESS);
     assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
         .isEqualTo("original build profile\n");
-  }
 
-  @Test
-  public void testNonProfilingCommandWritesExplicitCommandLineProfile() throws Exception {
-    Path buildProfile = scratch.file("build.profile.json", "original build profile");
-    Path infoProfile = scratch.resolve("info.profile.json");
-    runtime.overrideCommands(ImmutableList.of(foo, new WizCommand()));
-    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
-
-    BlazeCommandResult result =
+    BlazeCommandResult cliResult =
         dispatch.exec(
             ImmutableList.of(
                 "wiz",
@@ -930,11 +915,9 @@ public final class BlazeCommandDispatcherTest {
                 "--profile=" + infoProfile.getPathString()),
             "test",
             outErr);
-
-    assertThat(result.getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(cliResult.getExitCode()).isEqualTo(ExitCode.SUCCESS);
     assertThat(FileSystemUtils.readContent(buildProfile, US_ASCII))
         .isEqualTo("original build profile\n");
-    assertThat(infoProfile.exists()).isTrue();
     assertThat(FileSystemUtils.readContent(infoProfile, US_ASCII)).contains("traceEvents");
   }
 

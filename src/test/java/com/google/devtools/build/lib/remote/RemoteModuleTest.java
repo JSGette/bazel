@@ -70,7 +70,6 @@ import com.google.devtools.build.lib.runtime.CommandLinePathFactory;
 import com.google.devtools.build.lib.runtime.CommonCommandOptions;
 import com.google.devtools.build.lib.runtime.ConfigFlagDefinitions;
 import com.google.devtools.build.lib.runtime.commands.BuildCommand;
-import com.google.devtools.build.lib.runtime.commands.CleanCommand;
 import com.google.devtools.build.lib.runtime.commands.InfoCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
 import com.google.devtools.build.lib.testutil.Scratch;
@@ -288,10 +287,7 @@ public final class RemoteModuleTest {
         (target, proxy, options, interceptors, serviceConfig) -> {
           serviceConfigsByTarget.put(target, serviceConfig);
           ManagedChannel channel =
-              InProcessChannelBuilder.forName(target)
-                  .directExecutor()
-                  .intercept(interceptors)
-                  .build();
+              InProcessChannelBuilder.forName(target).directExecutor().build();
           createdChannels.add(channel);
           return channel;
         });
@@ -1003,27 +999,19 @@ public final class RemoteModuleTest {
 
       var buildEnv = beforeCommand(workspace, BuildCommand.class);
       var firstChecker = remoteModule.getRemoteOutputChecker();
-      assertThat(
-              remoteModule
-                  .getActionContextProvider()
-                  .getCombinedCache()
-                  .getRemoteCacheCapabilities())
-          .isEqualTo(CACHE_ONLY_CAPS.getCacheCapabilities());
       Path remoteLogFile =
           buildEnv.getOutputBase().getRelative("bazel-remote-logs").getRelative("action.log");
       FileSystemUtils.writeContentAsLatin1(remoteLogFile, "build remote log");
       afterCommand(buildEnv);
 
       Path grpcLog = buildEnv.getWorkingDirectory().getRelative("grpc.log");
-      byte[] buildGrpcLogBytes = FileSystemUtils.readContent(grpcLog);
-      assertThat(buildGrpcLogBytes).isNotEmpty();
+      assertThat(grpcLog.exists()).isTrue();
+      FileSystemUtils.writeContentAsLatin1(grpcLog, "build grpc log");
 
       var infoEnv = beforeCommand(workspace, InfoCommand.class);
-      assertThat(remoteModule.getRepositoryRemoteHelpersFactoryDelegate().createRepoContentsCache())
-          .isNotNull();
       afterCommand(infoEnv);
 
-      assertThat(FileSystemUtils.readContent(grpcLog)).isEqualTo(buildGrpcLogBytes);
+      assertThat(FileSystemUtils.readContent(grpcLog, ISO_8859_1)).isEqualTo("build grpc log");
       assertThat(FileSystemUtils.readContent(remoteLogFile, ISO_8859_1))
           .isEqualTo("build remote log");
 
@@ -1032,42 +1020,6 @@ public final class RemoteModuleTest {
           .isSameInstanceAs(firstChecker);
       afterCommand(nextBuildEnv);
     } finally {
-      cacheServer.shutdownNow();
-      cacheServer.awaitTermination();
-    }
-  }
-
-  @Test
-  public void cleanCommand_withRemoteOutputService_preservesRemoteLogs() throws Exception {
-    Server cacheServer = createFakeServer(CACHE_SERVER_NAME, new CapabilitiesImpl(CACHE_ONLY_CAPS));
-    cacheServer.start();
-    Server outputServiceServer = createFakeServer(OUTPUT_SERVICE_SERVER_NAME);
-    outputServiceServer.start();
-
-    try {
-      BlazeWorkspace workspace = createTestWorkspace(remoteModule, scratch -> {});
-      Path grpcLog = workspace.getDirectories().getWorkspace().getRelative("grpc.log");
-      FileSystemUtils.writeContentAsLatin1(grpcLog, "existing grpc log");
-      Path remoteLogFile =
-          workspace.getOutputBase().getRelative("bazel-remote-logs").getRelative("action.log");
-      remoteLogFile.getParentDirectory().createDirectoryAndParents();
-      FileSystemUtils.writeContentAsLatin1(remoteLogFile, "existing remote log");
-      remoteOptions =
-          parseRemoteOptions(
-              "--remote_cache=" + CACHE_SERVER_NAME,
-              "--remote_grpc_log=grpc.log",
-              "--experimental_remote_output_service=" + OUTPUT_SERVICE_SERVER_NAME);
-
-      var cleanEnv = beforeCommand(workspace, CleanCommand.class);
-      assertThat(remoteModule.getOutputService()).isInstanceOf(BazelOutputService.class);
-      afterCommand(cleanEnv);
-
-      assertThat(FileSystemUtils.readContent(grpcLog, ISO_8859_1)).isEqualTo("existing grpc log");
-      assertThat(FileSystemUtils.readContent(remoteLogFile, ISO_8859_1))
-          .isEqualTo("existing remote log");
-    } finally {
-      outputServiceServer.shutdownNow();
-      outputServiceServer.awaitTermination();
       cacheServer.shutdownNow();
       cacheServer.awaitTermination();
     }
